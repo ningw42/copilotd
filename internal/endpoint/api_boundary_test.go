@@ -108,6 +108,7 @@ func TestCanonicalAccessorsAreStableAndParameterless(t *testing.T) {
 	}{
 		{name: "Anthropic Messages", get: func() any { return endpoint.AnthropicMessages() }},
 		{name: "Anthropic Count Tokens", get: func() any { return endpoint.AnthropicCountTokens() }},
+		{name: "OpenAI Chat Completions", get: func() any { return endpoint.OpenAIChatCompletions() }},
 		{name: "OpenAI Responses HTTP", get: func() any { return endpoint.OpenAIResponsesHTTP() }},
 		{name: "OpenAI Responses WebSocket", get: func() any { return endpoint.OpenAIResponsesWS() }},
 		{name: "Models", get: func() any { return endpoint.Models() }},

@@ -46,13 +46,16 @@ const (
 	// NeverSSE marks a JSON-only endpoint. A text/event-stream upstream is
 	// buffered rather than pumped.
 	NeverSSE SSEMode = iota
+	// MessagesSSE uses named events; message_stop or error ends the stream.
 	MessagesSSE
+	// ResponsesSSE uses named events; response.completed, response.failed, response.incomplete or error ends the stream.
 	ResponsesSSE
+	// ChatCompletionsSSE uses data-only frames; data: [DONE] ends the stream.
 	ChatCompletionsSSE
 )
 
-// TerminalEvent recognizes named-event terminals, not Chat data sentinels.
-func (m SSEMode) TerminalEvent(event string) bool {
+// IsTerminalEventName reports whether this dialect identifies a terminal event by this name.
+func (m SSEMode) IsTerminalEventName(event string) bool {
 	switch m {
 	case MessagesSSE:
 		return event == "message_stop" || event == "error"
@@ -63,8 +66,8 @@ func (m SSEMode) TerminalEvent(event string) bool {
 	}
 }
 
-// DoneData is the single-line terminal payload for a data-only stream.
-func (m SSEMode) DoneData() string {
+// TerminalData returns the single data field value identifying a data-only terminal event.
+func (m SSEMode) TerminalData() string {
 	if m == ChatCompletionsSSE {
 		return "[DONE]"
 	}

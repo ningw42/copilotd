@@ -43,13 +43,13 @@ type Result struct {
 	Fallbacks int
 }
 
-// Policy supplies the surface-specific decisions while Pump owns only stream
+// Policy supplies the Endpoint-specific decisions while Pump owns only stream
 // mechanics. RenderError must write surface-native bytes to the supplied
 // deadline-bounded ResponseWriter.
 type Policy struct {
-	// DoneData, when nonempty, replaces named-event terminal detection. Flush
-	// this exact SSE data payload and close immediately, without awaiting EOF.
-	DoneData     string
+	// TerminalData is the single data field value that identifies a data-only
+	// terminal event. Flush it and close immediately, without awaiting EOF.
+	TerminalData string
 	Terminal     func(eventType string) bool
 	RenderError  func(http.ResponseWriter, Outcome) error
 	WriteTimeout time.Duration
@@ -106,22 +106,18 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 	readTimes := make(chan time.Time)
 	readerExited := make(chan struct{})
 	fallbacks := 0
-	var readFrame func() (Frame, error)
-	if policy.DoneData != "" {
-		readFrame = newDataReader(body, policy.DoneData).Read
-	} else {
-		readFrame = NewReader(body, func() {
-			fallbacks++
-			if policy.OnFallback != nil {
-				policy.OnFallback()
-			}
-		}).Read
-	}
+	reader := NewReader(body, func() {
+		fallbacks++
+		if policy.OnFallback != nil {
+			policy.OnFallback()
+		}
+	})
+	reader.dataOnly = policy.TerminalData != ""
 	go func() {
 		defer close(readerExited)
 		defer close(reads)
 		for {
-			frame, err := readFrame()
+			frame, err := reader.Read()
 			select {
 			case reads <- readResult{frame: frame, err: err}:
 			case <-ctx.Done():
@@ -145,7 +141,7 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 	}()
 
 	sawTerminal := false
-	// Return false when the stream is finished (disconnect or data sentinel).
+	// Return false when the stream is finished (disconnect or data-only terminal event).
 	writeFrames := func(frames []Frame) bool {
 		for _, frame := range frames {
 			if _, err := writer.Write(frame.Raw); err != nil {
@@ -157,8 +153,8 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 				return false
 			}
 			result.Frames++
-			if policy.DoneData != "" {
-				if frame.Type == policy.DoneData {
+			if reader.dataOnly {
+				if frame.hasSingleDataValue(policy.TerminalData) {
 					result.Outcome = OutcomeClean
 					return false
 				}

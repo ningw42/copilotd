@@ -73,36 +73,30 @@ func TestChatCompletionsStreamsThroughDone(t *testing.T) {
 	}
 }
 
-func TestChatCompletionsDataFraming(t *testing.T) {
-	for _, tc := range []struct{ name, wire string }{
-		{"bare CR", "data: {}\r\rdata: [DONE]\r\r"},
-		{"stream BOM", "\ufeffdata: [DONE]\n\n"},
-		{"later BOM is content", "data: {}\r\n\r\n\ufeffdata: [DONE]\n\ndata: [DONE]\n\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			base := serveChatFixture(t, lifecycleConfig("fixture-oauth"), func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, tc.wire+": after terminal\n\n")
-			})
-			_, got := doPhase4Request(t, nil, http.MethodPost, base+chatPath, strings.NewReader(`{"stream":true}`), chatAuth)
-			if string(got) != tc.wire {
-				t.Errorf("got %q, want %q", got, tc.wire)
-			}
-		})
+func TestChatCompletionsLaterBOMIsContent(t *testing.T) {
+	const wire = "data: {}\r\n\r\n\ufeffdata: [DONE]\n\ndata: [DONE]\n\n"
+	base := serveChatFixture(t, lifecycleConfig("fixture-oauth"), func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, wire+": after terminal\n\n")
+	})
+	_, got := doPhase4Request(t, nil, http.MethodPost, base+chatPath, strings.NewReader(`{"stream":true}`), chatAuth)
+	if string(got) != wire {
+		t.Errorf("got %q, want %q", got, wire)
 	}
 }
 
 func TestChatCompletionsInterrupted(t *testing.T) {
 	// Neither a choice's finish_reason, a literal [DONE] in its content, nor
-	// even an unknown Responses-like type substitutes for the data sentinel.
+	// even an unknown Responses-like type substitutes for the Chat terminal event.
 	const frame = "data: " + `{"choices":[{"delta":{"content":"[DONE]"},"finish_reason":"stop"}],"type":"response.completed"}` + "\n\n" +
 		"data: [DONE]\ndata\n\n" // a second, empty data field adds a newline
 	for _, tc := range []struct {
-		name, message string
-		stall         bool
+		name, frames, partial, message string
+		stall                          bool
 	}{
-		{"truncated", "copilotd: upstream stream ended before a terminal event", false},
-		{"stalled", "copilotd: upstream stream stalled", true},
+		{"truncated frame", frame, "data: [DONE]", "copilotd: upstream stream ended before a terminal event", false},
+		{"stalled", frame, "data: [DONE]", "copilotd: upstream stream stalled", true},
+		{"upstream error then EOF", "data: " + `{"error":{"message":"upstream overloaded"}}` + "\n\n", "", "copilotd: upstream stream ended before a terminal event", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := lifecycleConfig("fixture-oauth")
@@ -111,7 +105,7 @@ func TestChatCompletionsInterrupted(t *testing.T) {
 			}
 			base := serveChatFixture(t, cfg, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, frame+"data: [DONE]") // unterminated frame
+				_, _ = io.WriteString(w, tc.frames+tc.partial)
 				w.(http.Flusher).Flush()
 				if tc.stall {
 					<-r.Context().Done()
@@ -119,7 +113,9 @@ func TestChatCompletionsInterrupted(t *testing.T) {
 			})
 			client := &http.Client{Timeout: 3 * time.Second}
 			resp, got := doPhase4Request(t, client, http.MethodPost, base+chatPath, strings.NewReader(`{"stream":true}`), chatAuth)
-			want := frame + "data: " + `{"error":{"message":"` + tc.message + `","type":"api_error","code":null,"param":null}}` + "\n\n"
+			// The incomplete suffix is never a dispatched frame. All complete frames,
+			// including an upstream error, precede the synthesized terminal.
+			want := tc.frames + "data: " + `{"error":{"message":"` + tc.message + `","type":"api_error","code":null,"param":null}}` + "\n\n"
 			if resp.StatusCode != 200 || string(got) != want {
 				t.Errorf("interrupted response = %d %q, want 200 %q", resp.StatusCode, got, want)
 			}

@@ -36,5 +36,5 @@ with a **local exchange and Copilot fixture**, not a live subscription:
 
 In a separate run the fixture closed after a partial text chunk without
 `[DONE]`. Pi reported `error`, not `stop`, with the message
-`copilotd: upstream stream ended before a terminal event`. The committed tests
-exercise HTTP only; they need neither Pi nor subscription credentials.
+`copilotd: upstream stream ended before a terminal event`. The Go tests cover the HTTP route and its stream and Endpoint contracts;
+they need neither Pi nor subscription credentials.

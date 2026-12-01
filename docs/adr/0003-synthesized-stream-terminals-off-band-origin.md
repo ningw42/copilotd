@@ -4,10 +4,14 @@
 
 Once a Route whose contract includes SSE semantics commits a streamed `200
 text/event-stream` response, its HTTP status is locked, so a mid-stream upstream
-failure can only be signalled in-band. copilotd synthesizes a native-shaped
-terminal `error` event whenever that upstream stream dies without one
-(truncation, stall, or read error), so a client's SSE parser never hangs waiting
-for `message_stop` / `response.completed`. Every such copilotd-originated signal
+failure can only be signalled in-band. If the upstream stream truncates, stalls,
+or fails before its terminal event, copilotd synthesizes a native-shaped error.
+For Messages and Responses this is a named `error` event. For Chat it is an
+unnamed `data:` frame with the nested Chat error envelope. The Forwarder then
+closes the stream without sending `[DONE]`. It does not inspect Chat chunks
+for errors: an upstream in-band error is forwarded verbatim, so if EOF follows
+without `[DONE]`, the client sees that upstream error first and the synthesized
+truncation error second. Every such copilotd-originated signal
 keeps the provider's native wire shape and is identified **off-band** — a
 `copilotd:` message prefix, copilotd's resolved `X-Request-Id` response header,
 and structured logs/metrics — never by a nonstandard field on the wire. An

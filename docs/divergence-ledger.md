@@ -18,7 +18,7 @@ single place the divergence is defined, and this row is a pointer to it.
 | Divergence | Source of truth | What it diverges |
 |---|---|---|
 | copilotd-originated error signals | `internal/apierror` — the `Kind` enum ("every copilotd-originated error condition"): `Unauthorized`, `NotReady`, `BackgroundUnsupported`, `NotAWebSocketUpgrade`, `PayloadTooLarge`, `BadGateway`, `GatewayTimeout`, `ShimError`, `InvalidRequest` | copilotd returns its own surface-shaped error response instead of forwarding one from Copilot (missing/invalid API key, no credential, oversized body, unreachable/slow upstream, a shim rejection). |
-| Synthesized stream terminals | [ADR-0003](adr/0003-synthesized-stream-terminals-off-band-origin.md) + the SSE engine | copilotd appends a terminal error event when an upstream SSE stream on an SSE-semantic Route dies without one, so a client's SSE parser never hangs. |
+| Synthesized stream terminals | [ADR-0003](adr/0003-synthesized-stream-terminals-off-band-origin.md) + the SSE engine | If an upstream SSE stream dies before its terminal event, Messages and Responses receive a named `error` event. Chat receives an unnamed `data:` frame with the Chat error envelope, then closes without `[DONE]`. This also follows a verbatim upstream Chat error if EOF arrives without `[DONE]`. |
 
 ## Alteration — an existing value rewritten to another, fabricating nothing
 

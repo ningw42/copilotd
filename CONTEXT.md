@@ -338,8 +338,9 @@ _Avoid_: snapshot (unqualified) where ambiguous.
 **Terminal event**:
 The event that legitimately ends an SSE stream — Anthropic `message_stop`; OpenAI Responses
 `response.completed` / `response.failed` / `response.incomplete` (an upstream
-`error` event also ends these named-event streams); Chat Completions `data: [DONE]`. copilotd detects it to tell a clean end from a
-truncated one.
+`error` event also ends these named-event streams). The Chat Completions terminal
+event is identified by its single data field with value `[DONE]`, not by name.
+copilotd detects the terminal event to distinguish a clean end from truncation.
 _Avoid_: end event, stop event, final event
 
 **copilotd-originated signal**:
@@ -352,8 +353,8 @@ the only divergence: an **Alteration** may rewrite upstream data without fabrica
 _Avoid_: proxy error, internal error
 
 **Synthesized terminal**:
-A terminal error event copilotd originates when an upstream stream on a Route
-whose contract includes SSE semantics dies without one, so a client's SSE parser
+A native-shaped error copilotd originates when an upstream stream on a Route
+whose contract includes SSE semantics dies without a terminal event, so a client's SSE parser
 never hangs; a raw passthrough Route does not acquire SSE semantics from a
 `Content-Type` value alone. It is a copilotd-originated signal, never conflated
 with a forwarded upstream terminal.

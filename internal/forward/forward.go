@@ -315,8 +315,8 @@ func streamPolicy(ep endpoint.HTTPForward, writeTimeout, streamIdleTimeout, stre
 		keepaliveInterval = streamKeepaliveInterval
 	}
 	return sse.Policy{
-		Terminal: ep.SSEMode().TerminalEvent,
-		DoneData: ep.SSEMode().DoneData(),
+		Terminal:     ep.SSEMode().IsTerminalEventName,
+		TerminalData: ep.SSEMode().TerminalData(),
 		RenderError: func(w http.ResponseWriter, outcome sse.Outcome) error {
 			reason := apierror.StreamEnded
 			switch outcome {

@@ -1038,11 +1038,12 @@ func TestStreamPolicyMapsShimFailureToNativeTerminal(t *testing.T) {
 	}
 }
 
-func TestStreamPolicySelectsSurfaceTerminalAndKeepalive(t *testing.T) {
+func TestStreamPolicySelectsEndpointTerminalAndKeepalive(t *testing.T) {
 	tests := []struct {
 		name          string
 		ep            endpoint.HTTPForward
 		wantKeepalive time.Duration
+		terminalData  string
 		terminal      map[string]bool
 	}{
 		{
@@ -1052,7 +1053,13 @@ func TestStreamPolicySelectsSurfaceTerminalAndKeepalive(t *testing.T) {
 			terminal:      map[string]bool{"message_stop": true, "error": true},
 		},
 		{
-			name:          "OpenAI injects keepalive and recognizes every terminal",
+			name:          "Chat Completions injects keepalive and ends on data",
+			ep:            endpoint.OpenAIChatCompletions(),
+			wantKeepalive: 17 * time.Second,
+			terminalData:  "[DONE]",
+		},
+		{
+			name:          "Responses injects keepalive and recognizes named terminal events",
 			ep:            endpoint.OpenAIResponsesHTTP(),
 			wantKeepalive: 17 * time.Second,
 			terminal: map[string]bool{
@@ -1070,7 +1077,10 @@ func TestStreamPolicySelectsSurfaceTerminalAndKeepalive(t *testing.T) {
 			if policy.KeepaliveInterval != tc.wantKeepalive {
 				t.Errorf("KeepaliveInterval = %v, want %v", policy.KeepaliveInterval, tc.wantKeepalive)
 			}
-			for _, eventType := range []string{"message_stop", "response.completed", "response.failed", "response.incomplete", "error", "unknown"} {
+			if policy.TerminalData != tc.terminalData {
+				t.Errorf("TerminalData = %q, want %q", policy.TerminalData, tc.terminalData)
+			}
+			for _, eventType := range []string{"message_stop", "response.completed", "response.failed", "response.incomplete", "error", "[DONE]", "unknown"} {
 				if got, want := policy.Terminal(eventType), tc.terminal[eventType]; got != want {
 					t.Errorf("Terminal(%q) = %t, want %t", eventType, got, want)
 				}

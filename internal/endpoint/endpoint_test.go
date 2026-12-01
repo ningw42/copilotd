@@ -15,7 +15,10 @@ type servedContract interface {
 // TestServedEndpointContracts asserts the complete served set from one readable
 // table so an endpoint fact cannot drift without changing this golden contract.
 func TestServedEndpointContracts(t *testing.T) {
-	allowsSSE := func(allowed bool) *bool { return &allowed }
+	type httpFacts struct {
+		mode                                       SSEMode
+		rejectsBackground, streamsOK, streamsError bool
+	}
 	requiredRoute := func(route Route) *Route { return &route }
 
 	tests := []struct {
@@ -26,34 +29,43 @@ func TestServedEndpointContracts(t *testing.T) {
 		wantSurface       Surface
 		wantUpstream      Route
 		wantRequiredRoute *Route
-		wantAllowsSSE     *bool
+		wantHTTP          *httpFacts
 	}{
 		{
-			name:          "Anthropic Messages is an SSE-capable HTTP forward",
-			contract:      AnthropicMessages(),
-			wantKind:      reflect.TypeOf(HTTPForward{}),
-			wantPatterns:  []string{http.MethodPost + " /anthropic/v1/messages"},
-			wantSurface:   Anthropic,
-			wantUpstream:  RouteAnthropicMessages,
-			wantAllowsSSE: allowsSSE(true),
+			name:         "Anthropic Messages is an SSE-capable HTTP forward",
+			contract:     AnthropicMessages(),
+			wantKind:     reflect.TypeOf(HTTPForward{}),
+			wantPatterns: []string{http.MethodPost + " /anthropic/v1/messages"},
+			wantSurface:  Anthropic,
+			wantUpstream: RouteAnthropicMessages,
+			wantHTTP:     &httpFacts{mode: MessagesSSE, streamsOK: true, streamsError: true},
 		},
 		{
-			name:          "Anthropic Count Tokens is a JSON-only HTTP forward",
-			contract:      AnthropicCountTokens(),
-			wantKind:      reflect.TypeOf(HTTPForward{}),
-			wantPatterns:  []string{http.MethodPost + " /anthropic/v1/messages/count_tokens"},
-			wantSurface:   Anthropic,
-			wantUpstream:  RouteAnthropicCountTokens,
-			wantAllowsSSE: allowsSSE(false),
+			name:         "Anthropic Count Tokens is a JSON-only HTTP forward",
+			contract:     AnthropicCountTokens(),
+			wantKind:     reflect.TypeOf(HTTPForward{}),
+			wantPatterns: []string{http.MethodPost + " /anthropic/v1/messages/count_tokens"},
+			wantSurface:  Anthropic,
+			wantUpstream: RouteAnthropicCountTokens,
+			wantHTTP:     &httpFacts{mode: NeverSSE},
 		},
 		{
-			name:          "OpenAI Responses HTTP is an SSE-capable HTTP forward",
-			contract:      OpenAIResponsesHTTP(),
-			wantKind:      reflect.TypeOf(HTTPForward{}),
-			wantPatterns:  []string{http.MethodPost + " /openai/v1/responses"},
-			wantSurface:   OpenAI,
-			wantUpstream:  RouteOpenAIResponses,
-			wantAllowsSSE: allowsSSE(true),
+			name:         "OpenAI Responses HTTP is an SSE-capable HTTP forward",
+			contract:     OpenAIResponsesHTTP(),
+			wantKind:     reflect.TypeOf(HTTPForward{}),
+			wantPatterns: []string{http.MethodPost + " /openai/v1/responses"},
+			wantSurface:  OpenAI,
+			wantUpstream: RouteOpenAIResponses,
+			wantHTTP:     &httpFacts{mode: ResponsesSSE, rejectsBackground: true, streamsOK: true, streamsError: true},
+		},
+		{
+			name:         "OpenAI Chat Completions is an SSE-capable HTTP forward",
+			contract:     OpenAIChatCompletions(),
+			wantKind:     reflect.TypeOf(HTTPForward{}),
+			wantPatterns: []string{http.MethodPost + " /openai/v1/chat/completions"},
+			wantSurface:  OpenAI,
+			wantUpstream: RouteOpenAIChatCompletions,
+			wantHTTP:     &httpFacts{mode: ChatCompletionsSSE, streamsOK: true},
 		},
 		{
 			name:         "OpenAI Responses WebSocket is a WebSocket forward",
@@ -124,11 +136,19 @@ func TestServedEndpointContracts(t *testing.T) {
 			}
 
 			forward, isForward := tc.contract.(HTTPForward)
-			if wantForward := tc.wantAllowsSSE != nil; isForward != wantForward {
-				t.Fatalf("AllowsSSE() availability = %t, want %t", isForward, wantForward)
+			if wantForward := tc.wantHTTP != nil; isForward != wantForward {
+				t.Fatalf("HTTPForward = %t, want %t", isForward, wantForward)
 			}
-			if isForward && forward.AllowsSSE(http.StatusOK) != *tc.wantAllowsSSE {
-				t.Errorf("AllowsSSE() = %t, want %t", forward.AllowsSSE(http.StatusOK), *tc.wantAllowsSSE)
+			if isForward {
+				got := httpFacts{
+					mode:              forward.SSEMode(),
+					rejectsBackground: forward.RejectsBackground(),
+					streamsOK:         forward.AllowsSSE(http.StatusOK),
+					streamsError:      forward.AllowsSSE(http.StatusBadRequest),
+				}
+				if got != *tc.wantHTTP {
+					t.Errorf("HTTP facts = %+v, want %+v", got, *tc.wantHTTP)
+				}
 			}
 		})
 	}
@@ -142,6 +162,7 @@ func TestCanonicalAccessorsResolveToOnePackageFactsRecordPerOperation(t *testing
 	}{
 		{name: "Anthropic Messages", got: AnthropicMessages().resolved(), want: &anthropicMessages},
 		{name: "Anthropic Count Tokens", got: AnthropicCountTokens().resolved(), want: &anthropicCountTokens},
+		{name: "OpenAI Chat Completions", got: OpenAIChatCompletions().resolved(), want: &openAIChatCompletions},
 		{name: "OpenAI Responses HTTP", got: OpenAIResponsesHTTP().resolved(), want: &openAIResponsesHTTP},
 		{name: "OpenAI Responses WebSocket", got: OpenAIResponsesWS().resolved(), want: &openAIResponsesWS},
 		{name: "Models", got: Models().resolved(), want: &models},

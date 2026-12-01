@@ -202,7 +202,12 @@ func TestWriteStreamErrorShimFailureUsesNativeShape(t *testing.T) {
 			want: "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"copilotd: shim failed\"}}\n\n",
 		},
 		{
-			name: "OpenAI",
+			name: "Chat Completions",
+			ep:   endpoint.OpenAIChatCompletions(),
+			want: "data: {\"error\":{\"message\":\"copilotd: shim failed\",\"type\":\"api_error\",\"code\":null,\"param\":null}}\n\n",
+		},
+		{
+			name: "Responses",
 			ep:   endpoint.OpenAIResponsesHTTP(),
 			want: "event: error\ndata: {\"type\":\"error\",\"code\":null,\"message\":\"copilotd: shim failed\",\"param\":null}\n\n",
 		},
@@ -223,7 +228,7 @@ func TestWriteStreamErrorShimFailureUsesNativeShape(t *testing.T) {
 	}
 }
 
-func TestWriteStreamErrorOpenAIUsesBareNativeShape(t *testing.T) {
+func TestWriteStreamErrorResponsesUsesBareNativeShape(t *testing.T) {
 	tests := []struct {
 		name   string
 		reason StreamReason

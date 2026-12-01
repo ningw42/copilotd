@@ -12,7 +12,6 @@ package apierror
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 
 	"github.com/ningw42/copilotd/internal/endpoint"
@@ -113,10 +112,8 @@ func WriteStreamError(w http.ResponseWriter, ep endpoint.HTTPForward, reason Str
 		b.Type = "error"
 		b.Message = streamMessages[reason]
 		payload, _ = json.Marshal(b)
-	case endpoint.MessagesSSE:
+	default: // MessagesSSE; the Forwarder admits only SSE-capable Endpoints here.
 		payload = body(endpoint.Anthropic, entry{anthropicType: "api_error"}, streamMessages[reason])
-	default:
-		return errors.New("cannot render stream error for endpoint without a stream dialect")
 	}
 	if _, err := w.Write(append(append([]byte(prefix), payload...), '\n', '\n')); err != nil {
 		return err
