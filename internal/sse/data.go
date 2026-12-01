@@ -11,6 +11,25 @@ func (f Frame) Data() ([]byte, bool) {
 	return payload, len(fields) > 0
 }
 
+// hasSingleDataValue matches a one-line sentinel without decoding JSON or
+// assembling a payload. Repeated data fields (including bare "data", an
+// empty field) introduce a newline and cannot equal a single-line sentinel.
+func (f Frame) hasSingleDataValue(want string) bool {
+	found := false
+	for line := range bytes.Lines(f.Raw) {
+		line = bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))
+		field, value, _ := bytes.Cut(line, []byte(":"))
+		if string(field) != "data" {
+			continue
+		}
+		if found || string(bytes.TrimPrefix(value, []byte(" "))) != want {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 // WithData replaces data-field values while preserving Type and all other Raw
 // bytes, including field prefixes and line endings. Surplus fields remain empty,
 // so Data may return additional trailing joining newlines. Extra payload lines

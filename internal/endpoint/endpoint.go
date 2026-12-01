@@ -32,10 +32,11 @@ func (s Surface) String() string {
 type Route string
 
 const (
-	RouteAnthropicMessages    Route = "/v1/messages"
-	RouteAnthropicCountTokens Route = "/v1/messages/count_tokens"
-	RouteOpenAIResponses      Route = "/responses"
-	RouteModels               Route = "/models"
+	RouteAnthropicMessages     Route = "/v1/messages"
+	RouteAnthropicCountTokens  Route = "/v1/messages/count_tokens"
+	RouteOpenAIResponses       Route = "/responses"
+	RouteOpenAIChatCompletions Route = "/chat/completions"
+	RouteModels                Route = "/models"
 )
 
 // SSEMode declares whether an HTTP-forward endpoint may serve an SSE response.
@@ -120,6 +121,11 @@ var (
 		upstream: RouteOpenAIResponses,
 		sse:      JSONorSSE,
 	}
+	openAIChatCompletions = httpForwardFacts{
+		binding:  binding{surface: OpenAI, methods: []string{http.MethodPost}, path: "/openai/v1/chat/completions"},
+		upstream: RouteOpenAIChatCompletions,
+		sse:      JSONorSSE,
+	}
 	openAIResponsesWS = wsForwardFacts{
 		binding:  binding{surface: OpenAI, methods: []string{http.MethodGet}, path: "/openai/v1/responses"},
 		upstream: RouteOpenAIResponses,
@@ -174,6 +180,9 @@ func AnthropicCountTokens() HTTPForward { return HTTPForward{facts: &anthropicCo
 
 // OpenAIResponsesHTTP returns the canonical OpenAI Responses HTTP contract.
 func OpenAIResponsesHTTP() HTTPForward { return HTTPForward{facts: &openAIResponsesHTTP} }
+
+// OpenAIChatCompletions returns the canonical OpenAI Chat Completions HTTP contract.
+func OpenAIChatCompletions() HTTPForward { return HTTPForward{facts: &openAIChatCompletions} }
 
 // WSForward is the immutable OpenAI Responses WebSocket contract. Its zero value
 // is canonical; no other WebSocket forward is served.

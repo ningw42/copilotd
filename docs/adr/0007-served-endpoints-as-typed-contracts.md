@@ -17,7 +17,9 @@ dialect-derived facts`. This gives a single rule for where a fact belongs: a fac
 that can differ between two endpoints of the *same* Surface sits **directly on the
 Endpoint** (whether an HTTP-forward endpoint may stream at all — `AllowsSSE`; the
 upstream path; the inbound patterns); a fact uniform across a Surface is reached
-**through the owned Surface** (the event that ends a stream, the error dialect).
+**through the owned Surface** (for example, the pre-commit HTTP error dialect).
+OpenAI Responses and Chat Completions have different stream terminals and
+in-band error formats, so their streaming policies depend on the Endpoint.
 *Directly on the Endpoint iff it varies within a Surface, otherwise on the
 Surface* — that is how a future contributor decides where a new fact goes.
 

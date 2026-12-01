@@ -21,6 +21,8 @@ type Frame struct {
 type Reader struct {
 	source     *bufio.Reader
 	onFallback func()
+	// Data-only streams have no JSON event type to discover.
+	skipTypeFallback bool
 }
 
 // NewReader returns a frame reader over source. onFallback is called exactly
@@ -42,14 +44,14 @@ func (r *Reader) Read() (Frame, error) {
 		}
 		if bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
 			typeName := eventType(raw)
-			if typeName == "" {
+			if typeName == "" && !r.skipTypeFallback {
 				if r.onFallback != nil {
 					r.onFallback()
 				}
 				typeName = dataType(raw)
-				if typeName == "" {
-					typeName = "message"
-				}
+			}
+			if typeName == "" {
+				typeName = "message"
 			}
 			return Frame{Type: typeName, Raw: raw}, nil
 		}

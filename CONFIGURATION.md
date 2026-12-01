@@ -481,7 +481,8 @@ lookup. There are no wildcard, prefix, pattern, or per-Surface rules.
 
 - Anthropic Messages (`/anthropic/v1/messages`) and Count Tokens
   (`/anthropic/v1/messages/count_tokens`) requests;
-- OpenAI Responses HTTP requests (`/openai/v1/responses`), buffered or streaming;
+- OpenAI Responses (`/openai/v1/responses`) and Chat Completions
+  (`/openai/v1/chat/completions`) HTTP requests, buffered or streaming;
 - OpenAI Responses WebSocket Text Messages whose unique top-level `type` is
   `response.create`.
 
@@ -571,8 +572,10 @@ exposure. Protect the listener/path with binding, firewall, or reverse-proxy
 policy; inference-only reverse-proxy authentication does not automatically
 protect reports. See [`usage`](#usage) for supported selections and presentations.
 
-**Implemented coverage is all five supported paths: buffered and SSE Anthropic
-Messages plus buffered, SSE, and WebSocket OpenAI Responses.** Requested-model
+**The Usage meter covers buffered and SSE Anthropic Messages plus buffered, SSE,
+and WebSocket OpenAI Responses.** Chat Completions is unmetered even when this
+flag is enabled. Upstream usage passes through; copilotd neither adds
+`stream_options.include_usage` nor records Chat Turns. Requested-model
 attribution covers only the four HTTP buffered/SSE paths; WebSocket rows always
 have `requested_model IS NULL`. Each of the three OpenAI paths also observes the
 same completed Response's optional top-level `service_tier`.
