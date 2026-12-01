@@ -41,7 +41,6 @@
         git-hooks.lib.${system}.run {
           src = ./.;
           hooks = import ./git-hooks.nix {
-            pkgs = pkgsFor.${system};
             treefmtWrapper = treefmtEval.${system}.config.build.wrapper;
           };
         }
