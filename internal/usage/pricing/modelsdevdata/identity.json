@@ -1,14 +1,14 @@
 {
   "artifact": {
     "url": "https://models.dev/api.json",
-    "observed_at": "2026-11-10T05:06:49Z",
-    "size": 5986709,
-    "sha256": "c0d92ebca711203cc4365a69e4d833507dd32b5cbc85b7a1993436778d3e7da2"
+    "observed_at": "2026-12-01T03:14:08Z",
+    "size": 6622963,
+    "sha256": "bba6fa712c7f10d2603bdb2cfd6f0e3f8e8a91497ae3f6e9a94722b263d339da"
   },
   "source_audit": {
     "repository": "https://github.com/anomalyco/models.dev",
-    "audited_at": "2026-11-10T05:06:50Z",
-    "commit": "7d3fb3a91ceb130eda05a64fc858a0b947f99592",
+    "audited_at": "2026-12-01T03:14:39Z",
+    "commit": "10138cc20a10146b74a9d06129e732bd5a89a8dd",
     "schema_path": "packages/core/src/schema.ts",
     "license_path": "LICENSE",
     "license_sha256": "dc2dc41c9fea2fd3c41c21c6f484844cab367800b88ff24781f980ad3a9d160a"

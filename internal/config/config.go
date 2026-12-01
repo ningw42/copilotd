@@ -68,7 +68,7 @@ const (
 	// the exact header values from them. The discovery interval controls the
 	// runtime orchestration and zero disables discovery.
 	defaultCopilotIntegrationID         = "vscode-chat"
-	defaultVSCodeVersionFallback        = "1.145.2"
+	defaultVSCodeVersionFallback        = "1.148.0"
 	defaultPluginVersionFallback        = "0.48.1"
 	defaultGithubAPIVersion             = "2025-04-01"
 	defaultImpersonationRefreshInterval = 24 * time.Hour

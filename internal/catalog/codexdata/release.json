@@ -1,28 +1,28 @@
 {
   "release": {
     "repository": "openai/codex",
-    "tag": "rust-v0.167.0",
-    "peeled_commit": "086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a",
-    "audit_date": "2026-11-10",
-    "github_release_id": 435979892,
-    "published_at": "2026-11-06T01:40:00Z",
-    "tag_object": "cb41599ccbe371272892f156286a236aa097bada"
+    "tag": "rust-v0.172.0",
+    "peeled_commit": "3d86e43b075adeba2193ec5c22ac92f55afd82e6",
+    "audit_date": "2026-12-01",
+    "github_release_id": 456141969,
+    "published_at": "2026-11-24T00:03:55Z",
+    "tag_object": "fc3036dba44468096953f0e832f3fecd3adc0228"
   },
   "models": {
     "source_path": "codex-rs/models-manager/models.json",
-    "git_blob": "489ebe3f2483348641a16160ce8491dd077eabca",
-    "sha256": "1384625c0b6b3e67d3c60da29becea2b017f2c283fc1e2d05b8edafb4698eb10",
-    "size": 539696,
-    "audited_bundled_default": "gpt-6.1-sol"
+    "git_blob": "56e0f43cb66259e3b8d5a59d8ff12f41e1c8be06",
+    "sha256": "d50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068",
+    "size": 667893,
+    "audited_bundled_default": "gpt-6.2-sol"
   },
   "manifest": {
     "asset_name": "codex-package_SHA256SUMS",
-    "github_asset_id": 715502731,
-    "sha256": "5d8ef91a8b6396158fa135e4e890841535a601c113e087822b228b20166b9a4d"
+    "github_asset_id": 785025478,
+    "sha256": "a8ec955bfa912219452807052e2e590f86f794a2969741cba7b479f9cafb7b3e"
   },
   "executable_audit": {
     "asset_name": "codex-x86_64-unknown-linux-musl.zst",
-    "archive_sha256": "3911007fc94091b5eea2a10512b2b4fc52b673bc0cb3026e4cbff0cd518dd060",
-    "executable_sha256": "cdcb45aaa01d0f14e298985e09465aebccd47f64ecd298aea44814af7b62bbda"
+    "archive_sha256": "5144cc0854bacf5c10ee9b263ff119184e6dbd63b455a3c7233316c06f5d9d82",
+    "executable_sha256": "ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d"
   }
 }

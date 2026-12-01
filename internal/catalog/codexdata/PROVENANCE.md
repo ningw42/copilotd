@@ -37,76 +37,43 @@ they are not used as the vendored snapshot identity.
 
 ## Current snapshot audit delta
 
-The embedded floor advanced to [`rust-v0.167.0`][current-release] on 2026-11-10.
-GitHub reported the release as stable and mutable (`draft: false`,
-`prerelease: false`, `immutable: false`); its annotated tag and peeled commit
-were unsigned. The commit and individual Git blob IDs recorded in `release.json`
-are therefore the durable identities. The recorded manifest and standalone
-executable archive digests matched GitHub's release-asset digests, the
-decompressed binary matched the recorded executable digest, and the binary
-reported `codex-cli 0.167.0`. All three opt-in executable catalog checks passed
-against that binary, covering command-auth merging, wholesale replacement,
-default selection, and alias visibility.
+The embedded floor advanced from `rust-v0.167.0` to
+[`rust-v0.172.0`][current-release] on 2026-12-01. The [annotated tag][current-tag-object]
+peels to the [audited commit][current-commit]. GitHub reported a stable, mutable
+release and no verified signature on the tag or commit. The [catalog bytes][current-catalog-raw]
+match the Git blob and size from GitHub's contents API. `LICENSE` and `NOTICE`
+are byte-identical to their previous copies.
 
-Compared with the exact `rust-v0.164.0` bundle, the twelve-entry catalog adds
-`gpt-6.1-terra` without removing or changing any existing entry. New Terra is
-picker-visible, API-supported, and priority 7, with low default reasoning,
-xhigh multi-agent effort, reasoning-effort updates, and priority/Fast support.
-Its context and maximum context are 500,000 and 872,000 tokens. The
-[manager][current-manager] still sorts by ascending priority, and
-[default selection][current-model-types] still picks the first picker-visible
-entry, with a first-entry fallback. The bundled default remains `gpt-6.1-sol`.
-Explicit model names remain preserved by the dynamic manager.
+The fourteen-entry bundle adds `gpt-6.2-sol` and `gpt-6.2-astra` without
+removing any slugs. They take priorities 1 and 2. Several existing entries
+change priority, descriptions, or model messages; `gpt-6.1-sol`'s context
+window increases from 272,000 to 500,000. The [manager][current-manager] still
+sorts by ascending priority and filters by auth before [marking the first
+picker-visible entry as default][current-model-types]. The bundled default is
+now `gpt-6.2-sol`, previously `gpt-6.1-sol`.
 
-The required `ModelInfo` fields, wire defaults, token-budget structure, and
-`ModelsResponse` instruction promotion/serialization remain unchanged. The
-removed `used_fallback_model_metadata` field was already excluded from both
-serialization and deserialization; source attribution now lives outside the
-wire entry. New optional message members cover Apps usage, Memento
-history/notes/context-management tools, approval presentation, and permission
-presentation. [Types][current-model-types] [Memento messages][current-memento]
-Copilotd preserves these additions through raw-entry fidelity, but does not
-validate every new member's type. For example, malformed numeric `apps` or
-`permissions.writable_root` values can pass the local gate while failing Rust
-deserialization. The exact new bundle passes the existing gate; this audit does
-not claim complete validation of every current upstream optional member.
+The required [`ModelInfo` fields][current-model-types] and instruction promotion
+are unchanged. New optional members include `web_search_provider`,
+`multi_agent_tools_in_code_mode`, and `model_messages.plugins`. Copilotd
+preserves these through raw-entry fidelity; accepting this exact bundle is
+not a claim that the local gate validates every optional Rust type. The gate
+also still type-checks legacy `instructions_variables`, which Codex ignores.
 
-The previous audit's legacy `instructions_variables` limitation also remains:
-current Codex ignores that removed member and treats instruction templates
-literally, while copilotd retains its conservative legacy type check. Retiring
-that obsolete check or extending validation is a separate acceptance-contract
-change, not part of this data bump; the historical schema evidence below remains
-dated.
+With ordinary command auth, remote entries still replace matching bundled
+slugs wholesale and append unknown slugs; an empty response retains the bundle.
+Explicit provider catalogs do not use that bundled fallback. [Manager][current-manager]
+The [provider][current-provider] still prefers `gpt-5.6-luna` for command auth
+and `codex-auto-review` for ChatGPT auth. [Guardian selection][current-guardian]
+now returns the lowest-priority-number matching entry and its metadata from
+the same eligible snapshot. An override still takes precedence over the
+provider default.
 
-Without an explicit `model_catalog_url`, command-auth catalogs still replace
-matching bundled entries wholesale, append unknown slugs, and keep the bundle
-for empty responses. Explicit-URL catalogs remain provider-only, with exact-slug
-lookup and no bundled seed/fallback; successful empty catalogs stay empty,
-transient errors hold last-good data, and access rejection clears it. The
-manager adds source attribution, an in-memory refresh strategy, and isolated
-originator catalogs without changing these merge rules. [Manager][current-manager]
-The endpoint's five-second bound now includes authentication resolution, and
-explicit catalogs lose the former endpoint-specific 1 MiB response cap while
-retaining blank/duplicate-slug rejection. This does not change copilotd's 8 MiB
-GitHub-loader cap. [Endpoint][current-models-endpoint]
-The executable checks above exercise ordinary command auth, not explicit-URL
-catalog mode or all new upstream features.
-
-[Synchronous Guardian selection][current-guardian] is byte-identical. Provider
-reviewer defaults remain `gpt-5.6-luna` for API-key/command auth and
-`codex-auto-review` for ChatGPT auth, with the existing override and fallback
-behavior. [Provider][current-provider] Broader Guardian behavior is not entirely
-unchanged: namespace-aware classification routes four state-changing multi-agent
-tools through synchronous native-tool review, and Guardian V2 now documents its
-classifier mode as ignored while retaining both legacy wire variants.
-[Guardian policy][current-guardian-policy] [Guardian V2][current-guardian-v2]
-
-`LICENSE` and `NOTICE` are byte-identical to the previous vendored copies.
-First-party evidence is the GitHub [release response][current-release],
-[tag object][current-tag-object], [peeled commit][current-commit], current
-[`models.json` bytes][current-catalog-raw], [`ModelInfo` source][current-model-types],
-[manager source][current-manager], [provider source][current-provider], and
-[executable asset][current-codex-binary].
+Both the manifest and [standalone executable archive][current-codex-binary]
+matched GitHub's release-asset digests. The decompressed binary reported
+`codex-cli 0.172.0` and passed all three opt-in catalog checks: an unknown
+remote slug wins selection, a remote entry replaces a bundled one, and an
+alias appears in the model list without displacing its equal-priority source.
+These checks exercise ordinary command auth, not explicit provider catalogs.
 
 ## Historical contract-audit baseline
 
@@ -347,19 +314,15 @@ the independent literal `defaultConfig` expectations in
 default rows in [`CONFIGURATION.md`](../../../CONFIGURATION.md). Synthetic test
 fixture versions remain unchanged; a fallback bump alone does not retarget them.
 
-[current-release]: https://api.github.com/repos/openai/codex/releases/435979892
-[current-tag-object]: https://api.github.com/repos/openai/codex/git/tags/cb41599ccbe371272892f156286a236aa097bada
-[current-commit]: https://github.com/openai/codex/commit/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a
-[current-catalog-raw]: https://raw.githubusercontent.com/openai/codex/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/models-manager/models.json
-[current-model-types]: https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/protocol/src/openai_models.rs
-[current-memento]: https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/protocol/src/openai_models/memento_v2.rs#L9-L48
-[current-manager]: https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/models-manager/src/manager.rs
-[current-models-endpoint]: https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/model-provider/src/models_endpoint.rs
-[current-provider]: https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/model-provider/src/provider.rs
-[current-guardian]: https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/ext/guardian-reviewer/src/model.rs#L17-L76
-[current-guardian-policy]: https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/protocol/src/openai_models/guardian.rs#L67-L158
-[current-guardian-v2]: https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/protocol/src/openai_models/guardian_v2.rs#L8-L26
-[current-codex-binary]: https://github.com/openai/codex/releases/download/rust-v0.167.0/codex-x86_64-unknown-linux-musl.zst
+[current-release]: https://api.github.com/repos/openai/codex/releases/456141969
+[current-tag-object]: https://api.github.com/repos/openai/codex/git/tags/fc3036dba44468096953f0e832f3fecd3adc0228
+[current-commit]: https://github.com/openai/codex/commit/3d86e43b075adeba2193ec5c22ac92f55afd82e6
+[current-catalog-raw]: https://raw.githubusercontent.com/openai/codex/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/models-manager/models.json
+[current-model-types]: https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/protocol/src/openai_models.rs
+[current-manager]: https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/models-manager/src/manager.rs
+[current-provider]: https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/model-provider/src/provider.rs
+[current-guardian]: https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/ext/guardian-reviewer/src/model.rs
+[current-codex-binary]: https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-x86_64-unknown-linux-musl.zst
 [audit-release]: https://api.github.com/repos/openai/codex/releases/383061770
 [audit-tag-object]: https://api.github.com/repos/openai/codex/git/tags/042fb41b7c813ac7999105e886b2b7aa715b5081
 [audit-commit]: https://github.com/openai/codex/commit/3d2ee51ca2d5db578f328aa75e20aa22c0197c9a
