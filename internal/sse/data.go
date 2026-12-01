@@ -11,6 +11,41 @@ func (f Frame) Data() ([]byte, bool) {
 	return payload, len(fields) > 0
 }
 
+// hasSingleDataValue tests the complete terminal event without decoding a chunk.
+func (f Frame) hasSingleDataValue(want string) bool {
+	if !bytes.Contains(f.Raw, []byte(want)) {
+		return false
+	}
+	found := false
+	for line := range bytes.Lines(f.Raw) {
+		line = bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))
+		// A bare data field has an empty value; alone or joined to another
+		// field, it cannot match the nonempty single-line terminal value.
+		if string(line) == "data" {
+			return false
+		}
+		if start, ok := dataValueStart(line); ok {
+			if found || string(line[start:]) != want {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
+// dataValueStart skips the data: prefix and at most one optional space.
+func dataValueStart(line []byte) (int, bool) {
+	if !bytes.HasPrefix(line, []byte("data:")) {
+		return 0, false
+	}
+	start := len("data:")
+	if start < len(line) && line[start] == ' ' {
+		start++
+	}
+	return start, true
+}
+
 // WithData replaces data-field values while preserving Type and all other Raw
 // bytes, including field prefixes and line endings. Surplus fields remain empty,
 // so Data may return additional trailing joining newlines. Extra payload lines
@@ -60,11 +95,8 @@ func parseData(raw []byte) ([]byte, []dataField) {
 		}
 
 		line := raw[lineStart:contentEnd]
-		if bytes.HasPrefix(line, []byte("data:")) {
-			valueStart := lineStart + len("data:")
-			if valueStart < contentEnd && raw[valueStart] == ' ' {
-				valueStart++
-			}
+		if start, ok := dataValueStart(line); ok {
+			valueStart := lineStart + start
 			if len(fields) > 0 {
 				payload = append(payload, '\n')
 			}

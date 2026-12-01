@@ -18,6 +18,29 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+func TestPumpDataOnlyTerminalEvent(t *testing.T) {
+	const wire = "data: {\"type\":\"response.completed\",\"content\":\"[DONE]\"}\n\n" +
+		"data: [DONE]\ndata:\n\n" + "data: [DONE]\ndata\n\n" + "id: 42\r\ndata:[DONE]\r\n\r\n"
+	// After the trailing comment the body blocks forever, rather than returning EOF.
+	body := newBlockingAfterFrameBody(wire + ": trailing\n\n")
+	dst := &deadlineResponseWriter{header: make(http.Header)}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	inspect := frameTransformerFuncs{transform: func(_ context.Context, f Frame) []Frame {
+		if f.Type != "message" {
+			t.Errorf("data-only frame type = %q; want message, not payload text", f.Type)
+		}
+		return []Frame{f}
+	}}
+	result := Pump(ctx, cancel, body, dst, discardLogger(), Policy{
+		TerminalData: "[DONE]",
+		OnFallback:   func() { t.Error("data-only frame triggered fallback") },
+	}, inspect)
+	if result != (Result{Outcome: OutcomeClean, Frames: 4}) || dst.flushes != 4 || string(dst.written) != wire {
+		t.Errorf("result=%+v flushes=%d wire=%q; want four flushed frames through [DONE]", result, dst.flushes, dst.written)
+	}
+}
+
 func TestPumpSilentUpstreamStallsAndJoinsReader(t *testing.T) {
 	body := newBlockingAfterFrameBody("")
 	dst := &deadlineResponseWriter{header: make(http.Header)}

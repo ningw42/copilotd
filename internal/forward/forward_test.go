@@ -1010,7 +1010,7 @@ func forwardSSEData(t *testing.T, raw []byte) []byte {
 }
 
 func TestStreamPolicyMapsStallToNativeTerminal(t *testing.T) {
-	policy := streamPolicy(endpoint.Anthropic, time.Minute, 90*time.Second, 15*time.Second, sse.RealClock{}, nil)
+	policy := streamPolicy(endpoint.AnthropicMessages(), time.Minute, 90*time.Second, 15*time.Second, sse.RealClock{}, nil)
 	if policy.IdleTimeout != 90*time.Second {
 		t.Fatalf("IdleTimeout = %v, want 90s", policy.IdleTimeout)
 	}
@@ -1025,7 +1025,7 @@ func TestStreamPolicyMapsStallToNativeTerminal(t *testing.T) {
 }
 
 func TestStreamPolicyMapsShimFailureToNativeTerminal(t *testing.T) {
-	policy := streamPolicy(endpoint.Anthropic, time.Minute, 90*time.Second, 15*time.Second, sse.RealClock{}, nil)
+	policy := streamPolicy(endpoint.AnthropicMessages(), time.Minute, 90*time.Second, 15*time.Second, sse.RealClock{}, nil)
 	rec := httptest.NewRecorder()
 
 	if err := policy.RenderError(rec, sse.OutcomeShimError); err != nil {
@@ -1038,22 +1038,29 @@ func TestStreamPolicyMapsShimFailureToNativeTerminal(t *testing.T) {
 	}
 }
 
-func TestStreamPolicySelectsSurfaceTerminalAndKeepalive(t *testing.T) {
+func TestStreamPolicySelectsEndpointTerminalAndKeepalive(t *testing.T) {
 	tests := []struct {
 		name          string
-		surface       endpoint.Surface
+		ep            endpoint.HTTPForward
 		wantKeepalive time.Duration
+		terminalData  string
 		terminal      map[string]bool
 	}{
 		{
 			name:          "Anthropic forwards upstream pings without injection",
-			surface:       endpoint.Anthropic,
+			ep:            endpoint.AnthropicMessages(),
 			wantKeepalive: 0,
 			terminal:      map[string]bool{"message_stop": true, "error": true},
 		},
 		{
-			name:          "OpenAI injects keepalive and recognizes every terminal",
-			surface:       endpoint.OpenAI,
+			name:          "Chat Completions injects keepalive and ends on data",
+			ep:            endpoint.OpenAIChatCompletions(),
+			wantKeepalive: 17 * time.Second,
+			terminalData:  "[DONE]",
+		},
+		{
+			name:          "Responses injects keepalive and recognizes named terminal events",
+			ep:            endpoint.OpenAIResponsesHTTP(),
 			wantKeepalive: 17 * time.Second,
 			terminal: map[string]bool{
 				"response.completed":  true,
@@ -1066,11 +1073,14 @@ func TestStreamPolicySelectsSurfaceTerminalAndKeepalive(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			policy := streamPolicy(tc.surface, time.Minute, 90*time.Second, 17*time.Second, sse.RealClock{}, nil)
+			policy := streamPolicy(tc.ep, time.Minute, 90*time.Second, 17*time.Second, sse.RealClock{}, nil)
 			if policy.KeepaliveInterval != tc.wantKeepalive {
 				t.Errorf("KeepaliveInterval = %v, want %v", policy.KeepaliveInterval, tc.wantKeepalive)
 			}
-			for _, eventType := range []string{"message_stop", "response.completed", "response.failed", "response.incomplete", "error", "unknown"} {
+			if policy.TerminalData != tc.terminalData {
+				t.Errorf("TerminalData = %q, want %q", policy.TerminalData, tc.terminalData)
+			}
+			for _, eventType := range []string{"message_stop", "response.completed", "response.failed", "response.incomplete", "error", "[DONE]", "unknown"} {
 				if got, want := policy.Terminal(eventType), tc.terminal[eventType]; got != want {
 					t.Errorf("Terminal(%q) = %t, want %t", eventType, got, want)
 				}

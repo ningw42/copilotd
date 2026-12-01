@@ -15,16 +15,18 @@ identity types live here too.
 An Endpoint **owns its Surface**, so governance runs `Endpoint → Surface →
 dialect-derived facts`. This gives a single rule for where a fact belongs: a fact
 that can differ between two endpoints of the *same* Surface sits **directly on the
-Endpoint** (whether an HTTP-forward endpoint may stream at all — `AllowsSSE`; the
-upstream path; the inbound patterns); a fact uniform across a Surface is reached
-**through the owned Surface** (the event that ends a stream, the error dialect).
+Endpoint** (the HTTP-forward stream dialect, `SSEMode()`; whether the upstream
+status may stream, `AllowsSSE(status)`; the upstream path; the inbound patterns); a fact uniform across a Surface is reached
+**through the owned Surface** (for example, the pre-commit HTTP error dialect).
+OpenAI Responses and Chat Completions have different stream terminals and
+in-band error formats, so their streaming policies depend on the Endpoint.
 *Directly on the Endpoint iff it varies within a Surface, otherwise on the
 Surface* — that is how a future contributor decides where a new fact goes.
 
 The boundary is the point of this decision. `internal/endpoint` answers *what is
 served and with what facts*; it never answers *how the bytes are produced*. Pure
 projections of those facts belong here (`Surface.String()`, `Endpoint.Patterns()`,
-`HTTPForward.AllowsSSE()`); request handlers, HTTP clients, authentication,
+`HTTPForward.AllowsSSE(status)`); request handlers, HTTP clients, authentication,
 rendering, and logging do not. Consumers (`server`, `forward`, `wsforward`,
 `catalog`, `apierror`, metrics) depend on the contract, combine it with their own
 implementation, and never re-derive the facts it already states. The package is a
@@ -63,7 +65,7 @@ taxonomy's growth stays auditable in one place.
   (chosen): opaque concrete kinds preserve typed consumer boundaries. Each
   operation is one private package-level facts record; opaque handles can select
   only those records, every externally constructible zero value is canonical,
-  and parameterless accessors expose the seven named contracts without mutable
+  and parameterless accessors expose the eight named contracts without mutable
   package variables. Consumers supply implementation at registration.
 
 ## Consequences
@@ -84,10 +86,11 @@ taxonomy's growth stays auditable in one place.
   point concrete.
 - The `Surface → string → index` metric round-trip collapses to a single
   `Surface.String()` projection, consumed by metrics, logs, and correlation alike.
-- Streaming eligibility is a fact on the `HTTPForward` kind (`AllowsSSE`) — the one
-  kind where it varies within a Surface — so a JSON-only route such as Anthropic
-  Count Tokens can never be pumped as a stream by a mislabeled upstream response.
-  This is the forward-path realization of ADR-0003.
+- On `HTTPForward`, `SSEMode()` identifies the stream dialect (or `NeverSSE`).
+  `AllowsSSE(status)` gates streaming before the Forwarder checks `Content-Type`:
+  Count Tokens never streams, and Chat streams only 2xx responses. A mislabeled
+  Chat HTTP error therefore stays opaque. Messages and Responses retain their
+  existing status-independent eligibility. This implements ADR-0003.
 - The placement rule binds future work: a new fact goes directly on the Endpoint
   only if it varies between endpoints of the same Surface; otherwise it belongs on
   the Surface (or its consumer).

@@ -43,10 +43,13 @@ type Result struct {
 	Fallbacks int
 }
 
-// Policy supplies the surface-specific decisions while Pump owns only stream
+// Policy supplies the Endpoint-specific decisions while Pump owns only stream
 // mechanics. RenderError must write surface-native bytes to the supplied
 // deadline-bounded ResponseWriter.
 type Policy struct {
+	// TerminalData is the single data field value that identifies a data-only
+	// terminal event. Flush it and close immediately, without awaiting EOF.
+	TerminalData string
 	Terminal     func(eventType string) bool
 	RenderError  func(http.ResponseWriter, Outcome) error
 	WriteTimeout time.Duration
@@ -109,6 +112,7 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 			policy.OnFallback()
 		}
 	})
+	reader.dataOnly = policy.TerminalData != ""
 	go func() {
 		defer close(readerExited)
 		defer close(reads)
@@ -137,6 +141,7 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 	}()
 
 	sawTerminal := false
+	// Return false when the stream is finished (disconnect or data-only terminal event).
 	writeFrames := func(frames []Frame) bool {
 		for _, frame := range frames {
 			if _, err := writer.Write(frame.Raw); err != nil {
@@ -148,7 +153,12 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 				return false
 			}
 			result.Frames++
-			if policy.Terminal(frame.Type) {
+			if reader.dataOnly {
+				if frame.hasSingleDataValue(policy.TerminalData) {
+					result.Outcome = OutcomeClean
+					return false
+				}
+			} else if policy.Terminal(frame.Type) {
 				sawTerminal = true
 			}
 			if keepalive != nil {

@@ -29,13 +29,14 @@ var (
 )
 
 // modelOverrideScope selects the supported inference request inputs: the two
-// Anthropic HTTP operations and OpenAI Responses over HTTP and WebSocket.
+// Anthropic HTTP operations, OpenAI Chat Completions over HTTP, and OpenAI
+// Responses over HTTP and WebSocket.
 func modelOverrideScope(surface endpoint.Surface, route endpoint.Route) bool {
 	switch surface {
 	case endpoint.Anthropic:
 		return route == endpoint.RouteAnthropicMessages || route == endpoint.RouteAnthropicCountTokens
 	case endpoint.OpenAI:
-		return route == endpoint.RouteOpenAIResponses
+		return route == endpoint.RouteOpenAIResponses || route == endpoint.RouteOpenAIChatCompletions
 	default:
 		return false
 	}

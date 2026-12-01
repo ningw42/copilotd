@@ -1,7 +1,7 @@
 # copilotd
 
-copilotd is a single-binary proxy that serves the Anthropic Messages API and the
-OpenAI Responses API off a GitHub Copilot subscription. This glossary fixes the
+copilotd is a single-binary proxy that serves Anthropic Messages, OpenAI Responses,
+and OpenAI Chat Completions off a GitHub Copilot subscription. This glossary fixes the
 vocabulary — above all the credential-like things, whose confusion is the
 project's chief hazard.
 
@@ -75,7 +75,7 @@ _Avoid_: provider, endpoint (unqualified)
 
 **Route**:
 The registered upstream path a Surface exposes — `/v1/messages`,
-`/v1/messages/count_tokens`, `/responses`, or `/models`. Unique within a Surface,
+`/v1/messages/count_tokens`, `/responses`, `/chat/completions`, or `/models`. Unique within a Surface,
 not assumed globally unique (a later Surface may reuse a path).
 Modeled as the single `endpoint.Route` type, shared by HTTP forwarding, catalog
 required-route membership, and shim dispatch; the earlier separate `shim.Route`
@@ -87,10 +87,10 @@ How copilotd serves one operation — an inbound binding paired with an upstream
 (outbound) dependency, modeled as a typed served *contract* (one of: HTTP
 forward, WebSocket forward, raw passthrough, or Catalog). A route with an
 inbound side but no outbound dependency (`/healthz`, `/readyz`) is not an
-Endpoint. An Endpoint owns its Surface, so Surface-level facts (the terminal
-event, the error dialect) are governed through it; a fact sits directly on the
+Endpoint. An Endpoint owns its Surface, so Surface-level facts (such as the HTTP
+error dialect) are governed through it; a fact sits directly on the
 Endpoint only when it can differ between two endpoints of the same Surface (for
-example, whether it may stream). Lives in `internal/endpoint`; rendering,
+example, whether it may stream and what ends that stream). Lives in `internal/endpoint`; rendering,
 handlers, authentication, clients, and logging are kept out. Replaces the
 earlier `(Surface, Route)`-pair sense.
 _Avoid_: "valid Endpoint identities", "valid (Surface, Route) pair"
@@ -336,10 +336,11 @@ _Avoid_: snapshot (unqualified) where ambiguous.
 ### Streaming
 
 **Terminal event**:
-The event that legitimately ends an SSE stream — Anthropic `message_stop`; OpenAI
+The event that legitimately ends an SSE stream — Anthropic `message_stop`; OpenAI Responses
 `response.completed` / `response.failed` / `response.incomplete` (an upstream
-`error` event also ends it). copilotd detects it to tell a clean end from a
-truncated one.
+`error` event also ends these named-event streams). The Chat Completions terminal
+event is identified by its single data field with value `[DONE]`, not by name.
+copilotd detects the terminal event to distinguish a clean end from truncation.
 _Avoid_: end event, stop event, final event
 
 **copilotd-originated signal**:
@@ -352,8 +353,8 @@ the only divergence: an **Alteration** may rewrite upstream data without fabrica
 _Avoid_: proxy error, internal error
 
 **Synthesized terminal**:
-A terminal error event copilotd originates when an upstream stream on a Route
-whose contract includes SSE semantics dies without one, so a client's SSE parser
+A native-shaped error copilotd originates when an upstream stream on a Route
+whose contract includes SSE semantics dies without a terminal event, so a client's SSE parser
 never hangs; a raw passthrough Route does not acquire SSE semantics from a
 `Content-Type` value alone. It is a copilotd-originated signal, never conflated
 with a forwarded upstream terminal.

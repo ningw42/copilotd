@@ -4,10 +4,9 @@
 
 copilotd must stream GitHub Copilot's Server-Sent Events to clients while staying
 a faithful passthrough. The streaming engine splits the upstream byte stream into
-SSE frames and classifies each frame by its `event:` line — falling back to a
-minimal decode of only the `data` JSON `type` field when that line is absent — but
-it never deserializes the event payload. It re-emits the original frame bytes
-verbatim.
+LF- or CRLF-delimited frames and re-emits their original bytes verbatim.
+Named-event streams are classified by `event:` or, if absent, by the JSON
+`data.type`. Data-only streams need no JSON decoding.
 
 ## Considered options
 
@@ -25,12 +24,17 @@ verbatim.
 
 ## Consequences
 
-- Identification is `event:`-line-first. This is grounded: Anthropic Messages
+- On named-event streams identification is `event:`-line-first. This is grounded: Anthropic Messages
   normatively guarantees the event name (and that it matches the data `type`);
   OpenAI Responses only shows the event line in examples; the WHATWG SSE standard
   makes it optional. So a minimal `data.type` fallback runs when the line is
   absent, and a **fallback-fired counter** turns a Copilot regression that drops the
   event line into an observable signal rather than a silent misclassification.
+- Chat Completions uses the same framer in data-only mode. There is no separate
+  handling for bare CR or a leading BOM. Every frame has advisory type `message`;
+  there is no `data.type` fallback or counter increment. The terminal event is
+  identified by exactly one data field with value `[DONE]`, not by event name
+  or choice `finish_reason`. The Forwarder flushes it and closes without waiting for EOF.
 - The engine stays payload-opaque: unknown fields and unknown event types pass
   through untouched, and a future middleware pays the full
   unmarshal/mutate/re-marshal cost only for the specific events it rewrites.

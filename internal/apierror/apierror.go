@@ -54,7 +54,7 @@ type Kind int
 const (
 	Unauthorized          Kind = iota // 401 — missing or invalid API key
 	NotReady                          // 503 — identity cannot supply a credential or local prerequisites are absent
-	BackgroundUnsupported             // 400 — background:true (OpenAI surface only)
+	BackgroundUnsupported             // 400 — background:true (OpenAI Responses only)
 	NotAWebSocketUpgrade              // 426 — OpenAI Responses Route called without a WebSocket upgrade
 	PayloadTooLarge                   // 413 — inbound body over the cap
 	BadGateway                        // 502 — could not reach the upstream
@@ -99,17 +99,23 @@ func Write(w http.ResponseWriter, surface endpoint.Surface, kind Kind, msg strin
 }
 
 // WriteStreamError writes and flushes one native-shaped terminal SSE error.
-func WriteStreamError(w http.ResponseWriter, surface endpoint.Surface, reason StreamReason) error {
+func WriteStreamError(w http.ResponseWriter, ep endpoint.HTTPForward, reason StreamReason) error {
+	prefix := "event: error\ndata: "
 	var payload []byte
-	if surface == endpoint.OpenAI {
+	switch ep.SSEMode() {
+	case endpoint.ChatCompletionsSSE:
+		// Chat clients recognize an unnamed data frame with an error envelope.
+		prefix = "data: "
+		payload = body(endpoint.OpenAI, entry{openaiType: "api_error"}, streamMessages[reason])
+	case endpoint.ResponsesSSE:
 		var b openaiStreamError
 		b.Type = "error"
 		b.Message = streamMessages[reason]
 		payload, _ = json.Marshal(b)
-	} else {
+	default: // MessagesSSE; the Forwarder admits only SSE-capable Endpoints here.
 		payload = body(endpoint.Anthropic, entry{anthropicType: "api_error"}, streamMessages[reason])
 	}
-	if _, err := w.Write(append(append([]byte("event: error\ndata: "), payload...), '\n', '\n')); err != nil {
+	if _, err := w.Write(append(append([]byte(prefix), payload...), '\n', '\n')); err != nil {
 		return err
 	}
 	return http.NewResponseController(w).Flush()

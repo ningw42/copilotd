@@ -37,7 +37,7 @@ responsibility; changing its ID never translates the request protocol.
 The Shim replaces only a unique top-level string `model` value in these inputs:
 
 - Anthropic Messages and Count Tokens HTTP request bodies;
-- OpenAI Responses HTTP request bodies, regardless of response streaming;
+- OpenAI Responses and Chat Completions HTTP request bodies, regardless of response streaming;
 - OpenAI Responses WebSocket Text Messages with an unambiguous top-level
   `type: "response.create"`.
 

@@ -96,8 +96,7 @@ func (f *Forwarder) SuppressedShimErrorCount() uint64 {
 
 // Handler returns the handler for one HTTP-forward endpoint contract. The
 // contract supplies both the upstream route and the Surface error dialect.
-// Anthropic requests are forwarded without a peek; the OpenAI surface peeks
-// only background:true, which remains unsupported.
+// Only the Responses route peeks for the unsupported background:true mode.
 func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 	upstreamRoute := ep.Upstream()
 	surface := ep.Surface()
@@ -112,7 +111,7 @@ func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 			writeShimError(w, surface, err)
 			return
 		}
-		if surface == endpoint.OpenAI && peekBackground(body) {
+		if ep.RejectsBackground() && peekBackground(body) {
 			apierror.Write(w, surface, apierror.BackgroundUnsupported, "background responses are not supported")
 			return
 		}
@@ -239,7 +238,7 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.
 
 	// A synchronous completion keeps the existing total-duration backstop. SSE
 	// responses deliberately do not have a total-duration cap.
-	eventStream := ep.AllowsSSE() && isEventStream(resp.Header.Get("Content-Type"))
+	eventStream := ep.AllowsSSE(resp.StatusCode) && isEventStream(resp.Header.Get("Content-Type"))
 	var outboundTimer *time.Timer
 	if !eventStream {
 		outboundTimer = time.AfterFunc(f.outboundTimeout, func() {
@@ -266,7 +265,7 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.
 		upstream.CopyResponseHeaders(w.Header(), preludeHeader)
 		w.Header().Del("Content-Length")
 		w.WriteHeader(status)
-		policy := streamPolicy(ep.Surface(), f.writeTimeout, f.streamIdleTimeout, f.streamKeepaliveInterval, f.clock, f.fallbacks.Increment)
+		policy := streamPolicy(ep, f.writeTimeout, f.streamIdleTimeout, f.streamKeepaliveInterval, f.clock, f.fallbacks.Increment)
 		policy.SuppressedShimErrors = f.suppressedShimErrors
 		result := sse.Pump(responseCtx, cancel, resp.Body, w, f.sseLogger, policy, chain.StreamAdapter(responseCtx, f.shimMonitor))
 		requestsummary.RecordStream(r.Context(), requestsummary.StreamResult{
@@ -309,21 +308,15 @@ func isEventStream(contentType string) bool {
 	return err == nil && strings.EqualFold(mediaType, "text/event-stream")
 }
 
-func streamPolicy(surface endpoint.Surface, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, clock sse.Clock, onFallback func()) sse.Policy {
+func streamPolicy(ep endpoint.HTTPForward, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, clock sse.Clock, onFallback func()) sse.Policy {
+	surface := ep.Surface()
 	keepaliveInterval := time.Duration(0)
 	if surface == endpoint.OpenAI {
 		keepaliveInterval = streamKeepaliveInterval
 	}
 	return sse.Policy{
-		Terminal: func(eventType string) bool {
-			if eventType == "error" {
-				return true
-			}
-			if surface == endpoint.Anthropic {
-				return eventType == "message_stop"
-			}
-			return eventType == "response.completed" || eventType == "response.failed" || eventType == "response.incomplete"
-		},
+		Terminal:     ep.SSEMode().IsTerminalEventName,
+		TerminalData: ep.SSEMode().TerminalData(),
 		RenderError: func(w http.ResponseWriter, outcome sse.Outcome) error {
 			reason := apierror.StreamEnded
 			switch outcome {
@@ -334,7 +327,7 @@ func streamPolicy(surface endpoint.Surface, writeTimeout, streamIdleTimeout, str
 			case sse.OutcomeShimError:
 				reason = apierror.StreamShimFailed
 			}
-			return apierror.WriteStreamError(w, surface, reason)
+			return apierror.WriteStreamError(w, ep, reason)
 		},
 		WriteTimeout:      writeTimeout,
 		IdleTimeout:       streamIdleTimeout,

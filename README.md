@@ -1,6 +1,6 @@
 # copilotd
 
-A single-binary proxy for the Anthropic Messages and OpenAI Responses APIs,
+A single-binary proxy for Anthropic Messages, OpenAI Responses, and OpenAI Chat Completions,
 backed by one GitHub Copilot subscription and protected by an operator-managed
 API key. Requests stay within their API family; copilotd does not translate
 between Anthropic and OpenAI.
@@ -30,6 +30,7 @@ settings, and supplying a GitHub OAuth token without login.
 | --- | --- | --- |
 | POST | `/anthropic/v1/messages` | Anthropic Messages, JSON or SSE |
 | POST | `/anthropic/v1/messages/count_tokens` | Anthropic token counting |
+| POST | `/openai/v1/chat/completions` | OpenAI Chat Completions, JSON or SSE; unmetered |
 | POST | `/openai/v1/responses` | OpenAI Responses, JSON or SSE |
 | GET (WebSocket upgrade) | `/openai/v1/responses` | OpenAI Responses over WebSocket |
 | GET / HEAD | `/models` | Raw GitHub Copilot model data |
@@ -40,10 +41,16 @@ Provider-shaped catalogs use provider schemas with Copilot's values, not a
 promise of direct-provider capabilities. The [Codex catalog](CONFIGURATION.md#--codex-catalog-enabled)
 is selected by `?client_version=` when enabled.
 
-Chat Completions, embeddings, multi-tenant keys/quotas/billing, and multi-account
+For Pi, configure a custom provider with `api: "openai-completions"`, a base URL
+such as `http://127.0.0.1:8080/openai/v1`, the copilotd API key, and an explicit
+model ID that accepts `/chat/completions` on Copilot. Chat-only models are not
+added to the OpenAI catalog. This route does not translate Google-native requests
+or support WebSockets. See the [Pi configuration and fixture check](docs/verification/chat-completions.md).
+
+Embeddings, multi-tenant keys/quotas/billing, and multi-account
 pooling are not supported. Responses retrieve, delete, cancel, and input-item
 operations are [out of scope](.out-of-scope/responses-management-operations.md);
-HTTP `background: true` requests are rejected.
+Responses HTTP requests with `background: true` are rejected.
 
 `GET /healthz` reports liveness. `GET /readyz` checks local serving prerequisites,
 not GitHub or Copilot reachability.
@@ -53,7 +60,8 @@ not GitHub or Copilot reachability.
 The opt-in Usage meter records best-effort completion history in local SQLite
 for Anthropic Messages (JSON/SSE) and OpenAI Responses (JSON/SSE/WebSocket).
 It stores native token counts and completion metadata, not prompts or generated
-content.
+content. **Chat Completions is unmetered**: copilotd forwards any usage Copilot
+sends but does not request usage on the client’s behalf or record a Turn.
 
 **Enabling metering exposes `/usage/v1/report` without authentication on the
 same listener.** Anyone who can reach it can read model identities, activity

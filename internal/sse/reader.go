@@ -10,8 +10,8 @@ import (
 
 // Frame is one SSE event: its identified type and the exact bytes to re-emit
 // downstream, including the terminating blank line. Type is the non-empty event
-// name, the data.type fallback, or the SSE-default "message". Raw is
-// authoritative; Type is advisory for routing and terminal detection only.
+// name, the data.type fallback, or "message". Data-only frames always have
+// type "message"; their terminal event is recognized from Raw, not Type.
 type Frame struct {
 	Type string
 	Raw  []byte
@@ -21,6 +21,7 @@ type Frame struct {
 type Reader struct {
 	source     *bufio.Reader
 	onFallback func()
+	dataOnly   bool
 }
 
 // NewReader returns a frame reader over source. onFallback is called exactly
@@ -41,6 +42,9 @@ func (r *Reader) Read() (Frame, error) {
 			return Frame{}, err
 		}
 		if bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
+			if r.dataOnly {
+				return Frame{Type: "message", Raw: raw}, nil
+			}
 			typeName := eventType(raw)
 			if typeName == "" {
 				if r.onFallback != nil {

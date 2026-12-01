@@ -149,7 +149,7 @@ func TestRejectCarriesKindAndMessageAsAnError(t *testing.T) {
 func TestWriteStreamErrorAnthropicEnded(t *testing.T) {
 	rec := httptest.NewRecorder()
 
-	WriteStreamError(rec, endpoint.Anthropic, StreamEnded)
+	WriteStreamError(rec, endpoint.AnthropicMessages(), StreamEnded)
 
 	const want = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"copilotd: upstream stream ended before a terminal event\"}}\n\n"
 	if got := rec.Body.String(); got != want {
@@ -163,7 +163,7 @@ func TestWriteStreamErrorAnthropicEnded(t *testing.T) {
 func TestWriteStreamErrorAnthropicFailed(t *testing.T) {
 	rec := httptest.NewRecorder()
 
-	WriteStreamError(rec, endpoint.Anthropic, StreamFailed)
+	WriteStreamError(rec, endpoint.AnthropicMessages(), StreamFailed)
 
 	const want = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"copilotd: upstream stream failed\"}}\n\n"
 	if got := rec.Body.String(); got != want {
@@ -177,7 +177,7 @@ func TestWriteStreamErrorAnthropicFailed(t *testing.T) {
 func TestWriteStreamErrorAnthropicStalled(t *testing.T) {
 	rec := httptest.NewRecorder()
 
-	if err := WriteStreamError(rec, endpoint.Anthropic, StreamStalled); err != nil {
+	if err := WriteStreamError(rec, endpoint.AnthropicMessages(), StreamStalled); err != nil {
 		t.Fatalf("WriteStreamError() error = %v", err)
 	}
 
@@ -192,25 +192,30 @@ func TestWriteStreamErrorAnthropicStalled(t *testing.T) {
 
 func TestWriteStreamErrorShimFailureUsesNativeShape(t *testing.T) {
 	tests := []struct {
-		name    string
-		surface endpoint.Surface
-		want    string
+		name string
+		ep   endpoint.HTTPForward
+		want string
 	}{
 		{
-			name:    "Anthropic",
-			surface: endpoint.Anthropic,
-			want:    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"copilotd: shim failed\"}}\n\n",
+			name: "Anthropic",
+			ep:   endpoint.AnthropicMessages(),
+			want: "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"copilotd: shim failed\"}}\n\n",
 		},
 		{
-			name:    "OpenAI",
-			surface: endpoint.OpenAI,
-			want:    "event: error\ndata: {\"type\":\"error\",\"code\":null,\"message\":\"copilotd: shim failed\",\"param\":null}\n\n",
+			name: "Chat Completions",
+			ep:   endpoint.OpenAIChatCompletions(),
+			want: "data: {\"error\":{\"message\":\"copilotd: shim failed\",\"type\":\"api_error\",\"code\":null,\"param\":null}}\n\n",
+		},
+		{
+			name: "Responses",
+			ep:   endpoint.OpenAIResponsesHTTP(),
+			want: "event: error\ndata: {\"type\":\"error\",\"code\":null,\"message\":\"copilotd: shim failed\",\"param\":null}\n\n",
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			if err := WriteStreamError(rec, tc.surface, StreamShimFailed); err != nil {
+			if err := WriteStreamError(rec, tc.ep, StreamShimFailed); err != nil {
 				t.Fatalf("WriteStreamError: %v", err)
 			}
 			if got := rec.Body.String(); got != tc.want {
@@ -223,7 +228,7 @@ func TestWriteStreamErrorShimFailureUsesNativeShape(t *testing.T) {
 	}
 }
 
-func TestWriteStreamErrorOpenAIUsesBareNativeShape(t *testing.T) {
+func TestWriteStreamErrorResponsesUsesBareNativeShape(t *testing.T) {
 	tests := []struct {
 		name   string
 		reason StreamReason
@@ -249,7 +254,7 @@ func TestWriteStreamErrorOpenAIUsesBareNativeShape(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			if err := WriteStreamError(rec, endpoint.OpenAI, tc.reason); err != nil {
+			if err := WriteStreamError(rec, endpoint.OpenAIResponsesHTTP(), tc.reason); err != nil {
 				t.Fatalf("WriteStreamError() error = %v", err)
 			}
 			if got := rec.Body.String(); got != tc.want {

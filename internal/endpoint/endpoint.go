@@ -32,25 +32,47 @@ func (s Surface) String() string {
 type Route string
 
 const (
-	RouteAnthropicMessages    Route = "/v1/messages"
-	RouteAnthropicCountTokens Route = "/v1/messages/count_tokens"
-	RouteOpenAIResponses      Route = "/responses"
-	RouteModels               Route = "/models"
+	RouteAnthropicMessages     Route = "/v1/messages"
+	RouteAnthropicCountTokens  Route = "/v1/messages/count_tokens"
+	RouteOpenAIResponses       Route = "/responses"
+	RouteOpenAIChatCompletions Route = "/chat/completions"
+	RouteModels                Route = "/models"
 )
 
-// SSEMode declares whether an HTTP-forward endpoint may serve an SSE response.
+// SSEMode identifies the stream protocol of an HTTP-forward Endpoint.
 type SSEMode int
 
 const (
 	// NeverSSE marks a JSON-only endpoint. A text/event-stream upstream is
 	// buffered rather than pumped.
 	NeverSSE SSEMode = iota
-	// JSONorSSE marks an endpoint that may stream when its upstream response is
-	// text/event-stream.
-	JSONorSSE
+	// MessagesSSE uses named events; message_stop or error ends the stream.
+	MessagesSSE
+	// ResponsesSSE uses named events; response.completed, response.failed, response.incomplete or error ends the stream.
+	ResponsesSSE
+	// ChatCompletionsSSE uses data-only frames; data: [DONE] ends the stream.
+	ChatCompletionsSSE
 )
 
-func (m SSEMode) allowsSSE() bool { return m == JSONorSSE }
+// IsTerminalEventName reports whether this dialect identifies a terminal event by this name.
+func (m SSEMode) IsTerminalEventName(event string) bool {
+	switch m {
+	case MessagesSSE:
+		return event == "message_stop" || event == "error"
+	case ResponsesSSE:
+		return event == "response.completed" || event == "response.failed" || event == "response.incomplete" || event == "error"
+	default:
+		return false
+	}
+}
+
+// TerminalData returns the single data field value identifying a data-only terminal event.
+func (m SSEMode) TerminalData() string {
+	if m == ChatCompletionsSSE {
+		return "[DONE]"
+	}
+	return ""
+}
 
 // binding is the inbound half shared by every served contract. Its fields stay
 // private so callers can observe patterns and Surface without mutating either.
@@ -82,8 +104,9 @@ type Endpoint interface {
 
 type httpForwardFacts struct {
 	binding
-	upstream Route
-	sse      SSEMode
+	upstream          Route
+	sse               SSEMode
+	rejectsBackground bool
 }
 
 type wsForwardFacts struct {
@@ -108,7 +131,7 @@ var (
 	anthropicMessages = httpForwardFacts{
 		binding:  binding{surface: Anthropic, methods: []string{http.MethodPost}, path: "/anthropic/v1/messages"},
 		upstream: RouteAnthropicMessages,
-		sse:      JSONorSSE,
+		sse:      MessagesSSE,
 	}
 	anthropicCountTokens = httpForwardFacts{
 		binding:  binding{surface: Anthropic, methods: []string{http.MethodPost}, path: "/anthropic/v1/messages/count_tokens"},
@@ -116,9 +139,15 @@ var (
 		sse:      NeverSSE,
 	}
 	openAIResponsesHTTP = httpForwardFacts{
-		binding:  binding{surface: OpenAI, methods: []string{http.MethodPost}, path: "/openai/v1/responses"},
-		upstream: RouteOpenAIResponses,
-		sse:      JSONorSSE,
+		binding:           binding{surface: OpenAI, methods: []string{http.MethodPost}, path: "/openai/v1/responses"},
+		upstream:          RouteOpenAIResponses,
+		sse:               ResponsesSSE,
+		rejectsBackground: true,
+	}
+	openAIChatCompletions = httpForwardFacts{
+		binding:  binding{surface: OpenAI, methods: []string{http.MethodPost}, path: "/openai/v1/chat/completions"},
+		upstream: RouteOpenAIChatCompletions,
+		sse:      ChatCompletionsSSE,
 	}
 	openAIResponsesWS = wsForwardFacts{
 		binding:  binding{surface: OpenAI, methods: []string{http.MethodGet}, path: "/openai/v1/responses"},
@@ -163,8 +192,24 @@ func (h HTTPForward) Patterns() []string { return h.resolved().Patterns() }
 // Upstream returns the exact path forwarded upstream.
 func (h HTTPForward) Upstream() Route { return h.resolved().upstream }
 
-// AllowsSSE reports whether the endpoint may serve an SSE response.
-func (h HTTPForward) AllowsSSE() bool { return h.resolved().sse.allowsSSE() }
+// SSEMode returns the Endpoint's streaming protocol (NeverSSE for JSON only).
+func (h HTTPForward) SSEMode() SSEMode { return h.resolved().sse }
+
+// AllowsSSE reports whether the given upstream status can start this stream.
+// Chat HTTP rejections are opaque bodies, even if labeled text/event-stream.
+func (h HTTPForward) AllowsSSE(status int) bool {
+	switch h.SSEMode() {
+	case MessagesSSE, ResponsesSSE:
+		return true
+	case ChatCompletionsSSE:
+		return status >= 200 && status < 300
+	default:
+		return false
+	}
+}
+
+// RejectsBackground reports whether the unsupported background mode is checked.
+func (h HTTPForward) RejectsBackground() bool { return h.resolved().rejectsBackground }
 
 // AnthropicMessages returns the canonical Anthropic Messages HTTP contract.
 func AnthropicMessages() HTTPForward { return HTTPForward{} }
@@ -174,6 +219,9 @@ func AnthropicCountTokens() HTTPForward { return HTTPForward{facts: &anthropicCo
 
 // OpenAIResponsesHTTP returns the canonical OpenAI Responses HTTP contract.
 func OpenAIResponsesHTTP() HTTPForward { return HTTPForward{facts: &openAIResponsesHTTP} }
+
+// OpenAIChatCompletions returns the canonical OpenAI Chat Completions HTTP contract.
+func OpenAIChatCompletions() HTTPForward { return HTTPForward{facts: &openAIChatCompletions} }
 
 // WSForward is the immutable OpenAI Responses WebSocket contract. Its zero value
 // is canonical; no other WebSocket forward is served.
