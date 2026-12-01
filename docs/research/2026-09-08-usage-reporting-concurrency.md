@@ -46,12 +46,14 @@ HTTP/SSE or WebSocket upstreams. They do not replace `Reporter.Query` with a stu
   receive the complete report, then release the SSE completion. Graceful shutdown
   and fresh finalization succeed, and the completion observed during drain is
   persisted. It is not misclassified as late after cutoff.
-- `TestUsageForcedDrainCancelsRealSQLiteReadAndInference`: a 250,000-row selection
-  holds an actual read snapshot, established by an independent committed write
-  whose WAL pages cannot yet be checkpointed. With SSE also in flight, forced
-  shutdown returns boundedly, cancels the report and inference connections, and
-  allows `TRUNCATE` to return `0/0/0` after the report access record. This is not
-  merely entry/cancellation of a controlled Query function.
+- `TestUsageForcedDrainCancelsRealSQLiteReadAndInference`: an independent commit
+  leaves WAL pages pinned by an actual report read. The original 250,000-row
+  scan could finish before the observer saw it. The current fixture selects one
+  stored row through a test-only view whose recursive predicate waits for a
+  SQLite interrupt. With SSE also in flight, forced shutdown must close both
+  connections and release the snapshot: an independent `TRUNCATE` checkpoint
+  must return `0/0/0` without waiting for the report work deadline. Neither the
+  report handler nor the query is replaced.
 
 The retained `usage_meter_e2e_test.go` tests
 `TestRunBoundServeForcedWebSocketDrainAndFreshUsageFinalizationAreBounded` and

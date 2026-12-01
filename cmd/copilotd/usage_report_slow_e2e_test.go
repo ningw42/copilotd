@@ -355,9 +355,18 @@ func TestUsageForcedDrainCancelsRealSQLiteReadAndInference(t *testing.T) {
 	logs := newUsageReportLogs()
 	h := startUsageMeterServeHarness(t, upstream.URL, newPhase4Logger(t, logs), func(cfg *config.ServeConfig) {
 		cfg.ShutdownTimeout = 20 * time.Millisecond
-		prepareUsageReportHistory(t, cfg.UsageDBPath, "UTF-8", `WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<250000)
+		// Keep the real SQLite read in flight until interrupted, regardless of
+		// how late the checkpoint observer runs. Only this fixture's view is
+		// special: UNION ALL streams the same row in constant space and EXISTS
+		// never finds a 1. No progress hook or replacement report handler.
+		prepareUsageReportHistory(t, cfg.UsageDBPath, "UTF-8", `
 			INSERT INTO openai_turn(at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens)
-			SELECT 1788220800000,'','',0,'scan-in-flight','buffered',1,2 FROM n`)
+			VALUES(1788220800000,'','',0,'scan-in-flight','buffered',1,2);
+			ALTER TABLE openai_turn RENAME TO recorded_turn;
+			CREATE VIEW openai_turn AS SELECT * FROM recorded_turn WHERE EXISTS (
+				WITH RECURSIVE waiting(n) AS (VALUES(0) UNION ALL SELECT n FROM waiting)
+				SELECT 1 FROM waiting WHERE n=1
+			)`)
 	}, nil)
 	writer := openReportWriter(t, h.cfg.UsageDBPath)
 	req, _ := http.NewRequest("POST", h.baseURL+"/openai/v1/responses", strings.NewReader(`{"stream":true}`))
@@ -367,22 +376,37 @@ func TestUsageForcedDrainCancelsRealSQLiteReadAndInference(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stream.Body.Close()
-	reportDone := make(chan error, 1)
+	type reportResult struct {
+		status int
+		err    error
+	}
+	reportDone := make(chan reportResult, 1)
 	go func() {
 		request, _ := http.NewRequest("GET", h.baseURL+reporthttp.Path+largeReportQuery, nil)
 		request.Header.Set("X-Request-Id", "forced-real-sqlite-read")
 		response, err := (&http.Client{Timeout: 4 * time.Second}).Do(request)
-		if err == nil {
-			_, err = io.Copy(io.Discard, response.Body)
-			_ = response.Body.Close()
+		if err != nil {
+			reportDone <- reportResult{err: err}
+			return
 		}
-		reportDone <- err
+		_, err = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+		reportDone <- reportResult{status: response.StatusCode, err: err}
 	}()
 	// An appended commit that PASSIVE cannot checkpoint establishes a real
 	// older SQLite read snapshot, not merely entry into a controlled QueryFunc.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.After(2 * time.Second)
+	probe := time.NewTicker(5 * time.Millisecond)
+	defer probe.Stop()
 	var pinnedPages int
-	for {
+	for pinnedPages <= 0 {
+		select {
+		case got := <-reportDone:
+			t.Fatalf("report completed before native read overlap was established: HTTP status=%d err=%v", got.status, got.err)
+		case <-deadline:
+			t.Fatal("never observed a real pinned read snapshot")
+		case <-probe.C:
+		}
 		if _, err := writer.Exec(`INSERT INTO anthropic_turn(at_ms,request_id,message_id,turn_index,model,transport,input_tokens,output_tokens) VALUES(0,'','',0,'outside-selection','buffered',0,0)`); err != nil {
 			t.Fatal(err)
 		}
@@ -390,18 +414,7 @@ func TestUsageForcedDrainCancelsRealSQLiteReadAndInference(t *testing.T) {
 		if err := writer.QueryRow("PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &pages, &checkpointed); err != nil {
 			t.Fatal(err)
 		}
-		if pages > checkpointed {
-			pinnedPages = pages - checkpointed
-			break
-		}
-		select {
-		case err := <-reportDone:
-			t.Fatalf("report completed before native read overlap was established: %v", err)
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("never observed a real pinned read snapshot")
-		}
+		pinnedPages = pages - checkpointed
 	}
 	started := time.Now()
 	result := h.stop()
@@ -413,23 +426,26 @@ func TestUsageForcedDrainCancelsRealSQLiteReadAndInference(t *testing.T) {
 		t.Fatalf("forced shutdown waited on report work: %s", elapsed)
 	}
 	select {
-	case err := <-reportDone:
-		if err == nil {
-			t.Fatal("forced read unexpectedly produced complete report")
+	case got := <-reportDone:
+		if got.err == nil || errors.Is(got.err, context.DeadlineExceeded) {
+			t.Fatalf("expected forced connection close: HTTP status=%d err=%v", got.status, got.err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("report connection not canceled")
 	}
-	logs.await(t, "msg=access", "request_id=forced-real-sqlite-read")
+	// The writer's one-second busy timeout is shorter than the report work
+	// deadline. Check now, not after waiting for the handler's access log:
+	// ordinary deadline expiry must not stand in for shutdown cancellation.
 	var busy, pages, checkpointed int
 	if err := writer.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &pages, &checkpointed); err != nil || busy != 0 || pages != 0 || checkpointed != 0 {
 		t.Fatalf("canceled read cleanup: %d/%d/%d %v", busy, pages, checkpointed, err)
 	}
+	logs.await(t, "msg=access", "request_id=forced-real-sqlite-read")
 	if _, err := io.ReadAll(stream.Body); err == nil {
 		t.Fatal("forced inference connection remained complete")
 	}
 	assertCleanUsageReport(t, result.Report)
-	t.Logf("250000-row native read pinned %d WAL pages; forced report/inference close returned in %s, then checkpoint=0/0/0", pinnedPages, elapsed)
+	t.Logf("native read pinned %d WAL pages; forced report/inference close returned in %s, then checkpoint=0/0/0", pinnedPages, elapsed)
 }
 
 func TestUsageSlowTCPReportsHoldSlotsReleaseSQLiteAndDoNotDeadlineSSE(t *testing.T) {
