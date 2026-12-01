@@ -16,7 +16,7 @@ import (
 // review gate: bump the driver with `go get modernc.org/sqlite@<version>`, then
 // update both together.
 const (
-	pinnedDriverVersion = "v1.62.0"
+	pinnedDriverVersion = "v1.64.0"
 	requiredLibcVersion = "v1.80.1"
 )
 

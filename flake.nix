@@ -68,7 +68,7 @@
           # Non-vendored: go.mod/go.sum are the source of truth; a single
           # vendorHash covers the whole fetched dependency set. It changes only
           # when dependencies change.
-          vendorHash = "sha256-MEb5YtVhT/ZdsYGF1fRRn+XXuEK9sfdIWM/EAmp1jcY=";
+          vendorHash = "sha256-YMwvVBHlAIB5i/mp1BK9XkuPTFUNi8hpLUqnAqKxX/M=";
 
           # CGO off -> a truly static binary on Linux. On Darwin, Go always links
           # libSystem (Apple ships no fully-static binaries), so the aarch64-darwin
