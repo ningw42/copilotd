@@ -12,6 +12,7 @@ package apierror
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/ningw42/copilotd/internal/endpoint"
@@ -54,7 +55,7 @@ type Kind int
 const (
 	Unauthorized          Kind = iota // 401 — missing or invalid API key
 	NotReady                          // 503 — identity cannot supply a credential or local prerequisites are absent
-	BackgroundUnsupported             // 400 — background:true (OpenAI surface only)
+	BackgroundUnsupported             // 400 — background:true (OpenAI Responses only)
 	NotAWebSocketUpgrade              // 426 — OpenAI Responses Route called without a WebSocket upgrade
 	PayloadTooLarge                   // 413 — inbound body over the cap
 	BadGateway                        // 502 — could not reach the upstream
@@ -102,18 +103,20 @@ func Write(w http.ResponseWriter, surface endpoint.Surface, kind Kind, msg strin
 func WriteStreamError(w http.ResponseWriter, ep endpoint.HTTPForward, reason StreamReason) error {
 	prefix := "event: error\ndata: "
 	var payload []byte
-	switch ep {
-	case endpoint.OpenAIChatCompletions():
+	switch ep.SSEMode() {
+	case endpoint.ChatCompletionsSSE:
 		// Chat clients recognize an unnamed data frame with an error envelope.
 		prefix = "data: "
 		payload = body(endpoint.OpenAI, entry{openaiType: "api_error"}, streamMessages[reason])
-	case endpoint.OpenAIResponsesHTTP():
+	case endpoint.ResponsesSSE:
 		var b openaiStreamError
 		b.Type = "error"
 		b.Message = streamMessages[reason]
 		payload, _ = json.Marshal(b)
-	default:
+	case endpoint.MessagesSSE:
 		payload = body(endpoint.Anthropic, entry{anthropicType: "api_error"}, streamMessages[reason])
+	default:
+		return errors.New("cannot render stream error for endpoint without a stream dialect")
 	}
 	if _, err := w.Write(append(append([]byte(prefix), payload...), '\n', '\n')); err != nil {
 		return err

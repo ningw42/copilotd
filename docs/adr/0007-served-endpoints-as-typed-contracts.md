@@ -26,7 +26,7 @@ Surface* — that is how a future contributor decides where a new fact goes.
 The boundary is the point of this decision. `internal/endpoint` answers *what is
 served and with what facts*; it never answers *how the bytes are produced*. Pure
 projections of those facts belong here (`Surface.String()`, `Endpoint.Patterns()`,
-`HTTPForward.AllowsSSE()`); request handlers, HTTP clients, authentication,
+`HTTPForward.AllowsSSE(status)`); request handlers, HTTP clients, authentication,
 rendering, and logging do not. Consumers (`server`, `forward`, `wsforward`,
 `catalog`, `apierror`, metrics) depend on the contract, combine it with their own
 implementation, and never re-derive the facts it already states. The package is a

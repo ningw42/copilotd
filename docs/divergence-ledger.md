@@ -39,4 +39,5 @@ Copilot with an explicit operator-configured one.
 
 | Divergence | Source of truth | What it diverges |
 |---|---|---|
+| Bytes after Chat completion | [SSE framing](adr/0002-frame-aware-payload-opaque-sse-engine.md) | The Forwarder closes after flushing the upstream `[DONE]` data frame rather than waiting for EOF. Any trailing upstream frames or comments are not forwarded. |
 | Unprovable WebSocket handshake-rejection body | [WebSocket forwarding design §4](design/2026-07-19-openai-responses-websocket-forwarding-design.md#4-error-and-close-code-handling) (amended by [#269](https://github.com/ningw42/copilotd/issues/269)) + `internal/wsforward` | When Copilot answers the upstream WebSocket handshake with a final non-101, copilotd relays its status and filtered headers but omits the body, sending `Content-Length: 0`, whenever the body is **not provably complete**: its declared length (`Response.ContentLength`) must equal the at most 1024 bytes coder/websocket retained. The omission covers bodies over 1024 bytes and truncated ones, and deliberately also complete bodies of unknown length (chunked or close-delimited) and bodies the dial transport decompressed. |

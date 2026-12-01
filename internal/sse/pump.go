@@ -106,18 +106,22 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 	readTimes := make(chan time.Time)
 	readerExited := make(chan struct{})
 	fallbacks := 0
-	reader := NewReader(body, func() {
-		fallbacks++
-		if policy.OnFallback != nil {
-			policy.OnFallback()
-		}
-	})
-	reader.skipTypeFallback = policy.DoneData != ""
+	var readFrame func() (Frame, error)
+	if policy.DoneData != "" {
+		readFrame = newDataReader(body, policy.DoneData).Read
+	} else {
+		readFrame = NewReader(body, func() {
+			fallbacks++
+			if policy.OnFallback != nil {
+				policy.OnFallback()
+			}
+		}).Read
+	}
 	go func() {
 		defer close(readerExited)
 		defer close(reads)
 		for {
-			frame, err := reader.Read()
+			frame, err := readFrame()
 			select {
 			case reads <- readResult{frame: frame, err: err}:
 			case <-ctx.Done():
@@ -154,7 +158,7 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 			}
 			result.Frames++
 			if policy.DoneData != "" {
-				if frame.hasSingleDataValue(policy.DoneData) {
+				if frame.Type == policy.DoneData {
 					result.Outcome = OutcomeClean
 					return false
 				}

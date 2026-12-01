@@ -15,7 +15,7 @@ type embeddedForgedHTTPForward struct{ endpoint.HTTPForward }
 func (embeddedForgedHTTPForward) Surface() endpoint.Surface { return endpoint.OpenAI }
 func (embeddedForgedHTTPForward) Patterns() []string        { return []string{"POST /forged"} }
 func (embeddedForgedHTTPForward) Upstream() endpoint.Route  { return endpoint.RouteAnthropicMessages }
-func (embeddedForgedHTTPForward) AllowsSSE() bool           { return true }
+func (embeddedForgedHTTPForward) AllowsSSE(int) bool        { return true }
 
 func TestEmbeddingAContractKindCannotForgeAnHTTPForward(t *testing.T) {
 	forged := embeddedForgedHTTPForward{}
@@ -130,7 +130,7 @@ func TestContractKindsExposeNoMutatorMethods(t *testing.T) {
 		typeOf      reflect.Type
 		wantMethods []string
 	}{
-		{name: "HTTPForward", typeOf: reflect.TypeOf(endpoint.HTTPForward{}), wantMethods: []string{"AllowsSSE", "Patterns", "Surface", "Upstream"}},
+		{name: "HTTPForward", typeOf: reflect.TypeOf(endpoint.HTTPForward{}), wantMethods: []string{"AllowsSSE", "Patterns", "RejectsBackground", "SSEMode", "Surface", "Upstream"}},
 		{name: "WSForward", typeOf: reflect.TypeOf(endpoint.WSForward{}), wantMethods: []string{"Patterns", "Surface", "Upstream"}},
 		{name: "Passthrough", typeOf: reflect.TypeOf(endpoint.Passthrough{}), wantMethods: []string{"Patterns", "Surface", "Upstream"}},
 		{name: "Catalog", typeOf: reflect.TypeOf(endpoint.Catalog{}), wantMethods: []string{"Patterns", "RequiredRoute", "Surface", "Upstream"}},

@@ -127,8 +127,8 @@ func TestServedEndpointContracts(t *testing.T) {
 			if wantForward := tc.wantAllowsSSE != nil; isForward != wantForward {
 				t.Fatalf("AllowsSSE() availability = %t, want %t", isForward, wantForward)
 			}
-			if isForward && forward.AllowsSSE() != *tc.wantAllowsSSE {
-				t.Errorf("AllowsSSE() = %t, want %t", forward.AllowsSSE(), *tc.wantAllowsSSE)
+			if isForward && forward.AllowsSSE(http.StatusOK) != *tc.wantAllowsSSE {
+				t.Errorf("AllowsSSE() = %t, want %t", forward.AllowsSSE(http.StatusOK), *tc.wantAllowsSSE)
 			}
 		})
 	}

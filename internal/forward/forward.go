@@ -111,7 +111,7 @@ func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 			writeShimError(w, surface, err)
 			return
 		}
-		if ep == endpoint.OpenAIResponsesHTTP() && peekBackground(body) {
+		if ep.RejectsBackground() && peekBackground(body) {
 			apierror.Write(w, surface, apierror.BackgroundUnsupported, "background responses are not supported")
 			return
 		}
@@ -238,11 +238,7 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.
 
 	// A synchronous completion keeps the existing total-duration backstop. SSE
 	// responses deliberately do not have a total-duration cap.
-	eventStream := ep.AllowsSSE() && isEventStream(resp.Header.Get("Content-Type"))
-	// A Chat HTTP rejection is opaque, not a stream waiting for [DONE].
-	if ep == endpoint.OpenAIChatCompletions() && resp.StatusCode >= 300 {
-		eventStream = false
-	}
+	eventStream := ep.AllowsSSE(resp.StatusCode) && isEventStream(resp.Header.Get("Content-Type"))
 	var outboundTimer *time.Timer
 	if !eventStream {
 		outboundTimer = time.AfterFunc(f.outboundTimeout, func() {
@@ -318,7 +314,9 @@ func streamPolicy(ep endpoint.HTTPForward, writeTimeout, streamIdleTimeout, stre
 	if surface == endpoint.OpenAI {
 		keepaliveInterval = streamKeepaliveInterval
 	}
-	policy := sse.Policy{
+	return sse.Policy{
+		Terminal: ep.SSEMode().TerminalEvent,
+		DoneData: ep.SSEMode().DoneData(),
 		RenderError: func(w http.ResponseWriter, outcome sse.Outcome) error {
 			reason := apierror.StreamEnded
 			switch outcome {
@@ -337,15 +335,4 @@ func streamPolicy(ep endpoint.HTTPForward, writeTimeout, streamIdleTimeout, stre
 		Clock:             clock,
 		OnFallback:        onFallback,
 	}
-	switch ep {
-	case endpoint.OpenAIChatCompletions():
-		policy.DoneData = "[DONE]"
-	case endpoint.OpenAIResponsesHTTP():
-		policy.Terminal = func(event string) bool {
-			return event == "response.completed" || event == "response.failed" || event == "response.incomplete" || event == "error"
-		}
-	default:
-		policy.Terminal = func(event string) bool { return event == "message_stop" || event == "error" }
-	}
-	return policy
 }

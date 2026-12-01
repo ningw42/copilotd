@@ -25,12 +25,15 @@ verbatim.
 
 ## Consequences
 
-- Identification is `event:`-line-first. This is grounded: Anthropic Messages
+- On named-event streams identification is `event:`-line-first. This is grounded: Anthropic Messages
   normatively guarantees the event name (and that it matches the data `type`);
   OpenAI Responses only shows the event line in examples; the WHATWG SSE standard
   makes it optional. So a minimal `data.type` fallback runs when the line is
   absent, and a **fallback-fired counter** turns a Copilot regression that drops the
   event line into an observable signal rather than a silent misclassification.
+- Chat Completions uses data-only frames instead. There is no `data.type`
+  classification or fallback count: only an exact `[DONE]` data payload is
+  a terminal. The Forwarder flushes it and closes without waiting for EOF.
 - The engine stays payload-opaque: unknown fields and unknown event types pass
   through untouched, and a future middleware pays the full
   unmarshal/mutate/re-marshal cost only for the specific events it rewrites.

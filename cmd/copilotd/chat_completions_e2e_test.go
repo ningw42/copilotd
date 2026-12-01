@@ -30,7 +30,7 @@ func chatAuth(req *http.Request) {
 
 // The fixture withholds the rest of the response until the client reads the
 // first tool-call fragment. After [DONE] it keeps the connection open: the
-// proxy must finish without waiting for EOF or an idle timer.
+// Forwarder must finish without waiting for EOF or an idle timer.
 func TestChatCompletionsStreamsThroughDone(t *testing.T) {
 	const first = "id: 42\r\ndata: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\""}}]}}]}` + "\r\n\r\n"
 	const rest = "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"path\":\"README.md\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
@@ -70,6 +70,25 @@ func TestChatCompletionsStreamsThroughDone(t *testing.T) {
 	close(next)
 	if tail, err := io.ReadAll(resp.Body); err != nil || string(tail) != rest {
 		t.Fatalf("stream after first fragment = %q, %v; want %q followed by EOF", tail, err, rest)
+	}
+}
+
+func TestChatCompletionsDataFraming(t *testing.T) {
+	for _, tc := range []struct{ name, wire string }{
+		{"bare CR", "data: {}\r\rdata: [DONE]\r\r"},
+		{"stream BOM", "\ufeffdata: [DONE]\n\n"},
+		{"later BOM is content", "data: {}\r\n\r\n\ufeffdata: [DONE]\n\ndata: [DONE]\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := serveChatFixture(t, lifecycleConfig("fixture-oauth"), func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, tc.wire+": after terminal\n\n")
+			})
+			_, got := doPhase4Request(t, nil, http.MethodPost, base+chatPath, strings.NewReader(`{"stream":true}`), chatAuth)
+			if string(got) != tc.wire {
+				t.Errorf("got %q, want %q", got, tc.wire)
+			}
+		})
 	}
 }
 

@@ -39,19 +39,37 @@ const (
 	RouteModels                Route = "/models"
 )
 
-// SSEMode declares whether an HTTP-forward endpoint may serve an SSE response.
+// SSEMode identifies the stream protocol of an HTTP-forward Endpoint.
 type SSEMode int
 
 const (
 	// NeverSSE marks a JSON-only endpoint. A text/event-stream upstream is
 	// buffered rather than pumped.
 	NeverSSE SSEMode = iota
-	// JSONorSSE marks an endpoint that may stream when its upstream response is
-	// text/event-stream.
-	JSONorSSE
+	MessagesSSE
+	ResponsesSSE
+	ChatCompletionsSSE
 )
 
-func (m SSEMode) allowsSSE() bool { return m == JSONorSSE }
+// TerminalEvent recognizes named-event terminals, not Chat data sentinels.
+func (m SSEMode) TerminalEvent(event string) bool {
+	switch m {
+	case MessagesSSE:
+		return event == "message_stop" || event == "error"
+	case ResponsesSSE:
+		return event == "response.completed" || event == "response.failed" || event == "response.incomplete" || event == "error"
+	default:
+		return false
+	}
+}
+
+// DoneData is the single-line terminal payload for a data-only stream.
+func (m SSEMode) DoneData() string {
+	if m == ChatCompletionsSSE {
+		return "[DONE]"
+	}
+	return ""
+}
 
 // binding is the inbound half shared by every served contract. Its fields stay
 // private so callers can observe patterns and Surface without mutating either.
@@ -83,8 +101,9 @@ type Endpoint interface {
 
 type httpForwardFacts struct {
 	binding
-	upstream Route
-	sse      SSEMode
+	upstream          Route
+	sse               SSEMode
+	rejectsBackground bool
 }
 
 type wsForwardFacts struct {
@@ -109,7 +128,7 @@ var (
 	anthropicMessages = httpForwardFacts{
 		binding:  binding{surface: Anthropic, methods: []string{http.MethodPost}, path: "/anthropic/v1/messages"},
 		upstream: RouteAnthropicMessages,
-		sse:      JSONorSSE,
+		sse:      MessagesSSE,
 	}
 	anthropicCountTokens = httpForwardFacts{
 		binding:  binding{surface: Anthropic, methods: []string{http.MethodPost}, path: "/anthropic/v1/messages/count_tokens"},
@@ -117,14 +136,15 @@ var (
 		sse:      NeverSSE,
 	}
 	openAIResponsesHTTP = httpForwardFacts{
-		binding:  binding{surface: OpenAI, methods: []string{http.MethodPost}, path: "/openai/v1/responses"},
-		upstream: RouteOpenAIResponses,
-		sse:      JSONorSSE,
+		binding:           binding{surface: OpenAI, methods: []string{http.MethodPost}, path: "/openai/v1/responses"},
+		upstream:          RouteOpenAIResponses,
+		sse:               ResponsesSSE,
+		rejectsBackground: true,
 	}
 	openAIChatCompletions = httpForwardFacts{
 		binding:  binding{surface: OpenAI, methods: []string{http.MethodPost}, path: "/openai/v1/chat/completions"},
 		upstream: RouteOpenAIChatCompletions,
-		sse:      JSONorSSE,
+		sse:      ChatCompletionsSSE,
 	}
 	openAIResponsesWS = wsForwardFacts{
 		binding:  binding{surface: OpenAI, methods: []string{http.MethodGet}, path: "/openai/v1/responses"},
@@ -169,8 +189,24 @@ func (h HTTPForward) Patterns() []string { return h.resolved().Patterns() }
 // Upstream returns the exact path forwarded upstream.
 func (h HTTPForward) Upstream() Route { return h.resolved().upstream }
 
-// AllowsSSE reports whether the endpoint may serve an SSE response.
-func (h HTTPForward) AllowsSSE() bool { return h.resolved().sse.allowsSSE() }
+// SSEMode returns the Endpoint's streaming protocol (NeverSSE for JSON only).
+func (h HTTPForward) SSEMode() SSEMode { return h.resolved().sse }
+
+// AllowsSSE reports whether the given upstream status can start this stream.
+// Chat HTTP rejections are opaque bodies, even if labeled text/event-stream.
+func (h HTTPForward) AllowsSSE(status int) bool {
+	switch h.SSEMode() {
+	case MessagesSSE, ResponsesSSE:
+		return true
+	case ChatCompletionsSSE:
+		return status >= 200 && status < 300
+	default:
+		return false
+	}
+}
+
+// RejectsBackground reports whether the unsupported background mode is checked.
+func (h HTTPForward) RejectsBackground() bool { return h.resolved().rejectsBackground }
 
 // AnthropicMessages returns the canonical Anthropic Messages HTTP contract.
 func AnthropicMessages() HTTPForward { return HTTPForward{} }
