@@ -12,6 +12,14 @@ executable-audit asset, archive digest, and executable digest.
 `LICENSE` and `NOTICE` are copied from the repository root at the same audited
 commit.
 
+`local_model_messages.json` contains the JSON-encoded generic prompt from
+`codex-rs/models-manager/prompt.md` at commit
+`3d86e43b075adeba2193ec5c22ac92f55afd82e6`, under the same license.
+The decoded prompt's SHA-256 is `ac8ae107a0d72fe3476b430afb161ea4e67da2e446d778aefc44828160559807`.
+The prompt and the generic tool settings in `model_info_from_slug` are the basis
+for selectable Chat-backed models. The prompt is also byte-identical in Codex
+0.173.0. [Upstream source](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/models-manager/prompt.md)
+
 The round-trip test computes SHA-256, byte size, and Git's
 `blob <length>\0<content>` object identity over the actual embedded production
 bytes and requires the independent checked-in values in `release.json`.

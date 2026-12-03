@@ -152,6 +152,9 @@ type ServeConfig struct {
 	ShimModelOverrideEnabled bool
 	ModelOverrides           map[string]string
 
+	// ResponsesChatModels opts exact model IDs into HTTP Responses translation.
+	ResponsesChatModels string
+
 	// ShimUsageMeterEnabled controls the opt-in Usage meter Shim. UsageDBPath is
 	// its private local SQLite destination. Both settings are serve-only.
 	ShimUsageMeterEnabled bool
@@ -213,6 +216,21 @@ func appendSpecLogAttrs[C any](attrs []slog.Attr, specs []spec[C], target *C) []
 		}
 	}
 	return attrs
+}
+
+// ResponsesChatModelIDs is the startup allowlist shared by inference and the
+// Codex picker. Consumers treat the returned set as read-only.
+func (c ServeConfig) ResponsesChatModelIDs() map[string]bool {
+	var ids map[string]bool
+	for part := range strings.SplitSeq(c.ResponsesChatModels, ",") {
+		if id := strings.TrimSpace(part); id != "" {
+			if ids == nil {
+				ids = make(map[string]bool)
+			}
+			ids[id] = true
+		}
+	}
+	return ids
 }
 
 func formatStringMap(values map[string]string) string {
@@ -322,6 +340,7 @@ func serveSpecs() ([]spec[ServeConfig], *configPathField[ServeConfig]) {
 		boolField("shim-responses-item-id-stabilizer-enabled", defaultShimResponsesItemIDStabilizerEnabled, func(c *ServeConfig) *bool { return &c.ShimResponsesItemIDStabilizerEnabled }, "stabilize churning OpenAI Responses item ids (opt-in)"),
 		boolField("shim-model-override-enabled", defaultShimModelOverrideEnabled, func(c *ServeConfig) *bool { return &c.ShimModelOverrideEnabled }, "substitute configured upstream model IDs in inference requests (opt-in)"),
 		stringMapField("model-overrides", func(c *ServeConfig) *map[string]string { return &c.ModelOverrides }, parseModelOverrides, "request model overrides (source=target,...)"),
+		stringField("responses-chat-models", "", func(c *ServeConfig) *string { return &c.ResponsesChatModels }, nil, "comma-separated model IDs to serve via Chat Completions on HTTP Responses"),
 		boolField("shim-usage-meter-enabled", defaultShimUsageMeterEnabled, func(c *ServeConfig) *bool { return &c.ShimUsageMeterEnabled }, "persist native Turns; exposes unauthenticated reports on --addr (opt-in)"),
 		stringField("usage-db-path", defaultUsageDBPath(), func(c *ServeConfig) *string { return &c.UsageDBPath }, validUsageDBPath, "path to the private local usage SQLite database"),
 		durationField("usage-pricing-refresh-interval", defaultUsagePricingRefreshInterval, inHours, func(c *ServeConfig) *time.Duration { return &c.UsagePricingRefreshInterval }, nonNegative, "models.dev pricing refresh cadence (0 pins the embedded floor)"),

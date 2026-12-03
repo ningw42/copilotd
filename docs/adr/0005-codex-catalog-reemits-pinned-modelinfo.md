@@ -45,6 +45,11 @@ Responses-forwardable Copilot models and accepted official Codex entries, in
 Copilot order. An empty intersection returns `200` with `{"models":[]}`, not a
 provider-shaped fallback.
 
+[ADR-0021](0021-chat-backed-http-responses.md) adds an opt-in membership rule
+for models served by the HTTP Chat adapter. A selectable Chat-backed model
+without an existing native entry uses the audited Codex generic model preset
+and its Copilot capabilities. Existing release entries retain the rules below.
+
 ## Enumerated mutations
 
 Serving and altering are independent opt-ins. Without add-ons, every selected

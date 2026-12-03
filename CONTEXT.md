@@ -67,8 +67,9 @@ exchange.
 **Surface**:
 One of the three inbound API dialects copilotd serves — the Anthropic surface
 (`/anthropic/...`), the OpenAI surface (`/openai/...`), and the GitHub Copilot
-surface (initially `/models`). Each endpoint forwards only to its matching
-upstream Surface and Route; never cross-translated.
+surface (initially `/models`). Each Endpoint uses its native upstream Surface
+and Route by default. Explicit model IDs can use Chat Completions as the
+upstream Route for HTTP Responses as specified in [ADR-0021](docs/adr/0021-chat-backed-http-responses.md).
 The `Surface` type lives in `internal/endpoint`; error rendering (`apierror`)
 and the other consumers depend on it, not the reverse.
 _Avoid_: provider, endpoint (unqualified)
@@ -274,8 +275,9 @@ request carries Codex's `?client_version=` and the feature is enabled — Codex'
 bytes and re-emitted field-for-field with only the governed alias-slug,
 reviewer, and live-limit mutations applied. The vendored snapshot is the
 embedded floor and accept contract; a newer accepted release may supply the
-current bytes. Carries *Codex's* schema and values, not Copilot's. Contrast the
-provider-shaped **Catalog**.
+current bytes. Explicitly configured Chat-backed models can also appear in
+the picker with Codex's generic model settings and the model-specific values
+from Copilot. See [ADR-0021](docs/adr/0021-chat-backed-http-responses.md).
 _Avoid_: model list (unqualified).
 
 **Codex catalog alias**:
