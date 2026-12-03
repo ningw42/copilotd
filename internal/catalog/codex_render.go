@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 )
 
@@ -73,7 +74,7 @@ func codexAliasSkipReason(alias, source string, forwardableByID map[string]struc
 // verbatim except for the served alias slug; auto_review_model_override is
 // replaced only by an emitted deployment reviewer; and live limits are
 // optionally overlaid.
-func RenderCodex(codexModels CodexModels, forwardable []Model, cfg CodexRenderConfig) ([]byte, CodexRenderOutcome, error) {
+func RenderCodex(codexModels CodexModels, forwardable []Model, cfg CodexRenderConfig, chatBacked ...Model) ([]byte, CodexRenderOutcome, error) {
 	var outcome CodexRenderOutcome
 	forwardableByID := make(map[string]struct{}, len(forwardable))
 	for _, model := range forwardable {
@@ -114,6 +115,23 @@ func RenderCodex(codexModels CodexModels, forwardable []Model, cfg CodexRenderCo
 		}
 	}
 
+	// Appending picker-only rows must not write into the caller's backing array.
+	forwardable = slices.Clip(forwardable)
+	// Native entries (including explicit metadata aliases) keep precedence.
+	// Only the extra picker rows use the generic Codex coding-agent settings.
+	for _, model := range chatBacked {
+		if _, exists := resolved[model.ID]; exists || model.ID == "" {
+			continue
+		}
+		fields, err := chatPickerEntry(model)
+		if err != nil {
+			return nil, outcome, err
+		}
+		resolved[model.ID] = resolvedEntry{fields: fields}
+		if _, listed := forwardableByID[model.ID]; !listed {
+			forwardable = append(forwardable, model)
+		}
+	}
 	entries := make([]map[string]json.RawMessage, 0, len(resolved))
 	for _, model := range forwardable {
 		entry, ok := resolved[model.ID]
