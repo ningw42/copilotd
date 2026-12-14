@@ -1867,6 +1867,7 @@ func TestConfigLogValueEmitsOnlyNonSecretFields(t *testing.T) {
 		"shim-hook-overrun-threshold",
 		"shim-model-override-enabled",
 		"model-overrides",
+		"responses-chat-models",
 		"codex-catalog-enabled",
 		"codex-catalog-model-aliases",
 		"codex-auto-review-model",

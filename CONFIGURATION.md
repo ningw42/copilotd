@@ -289,6 +289,7 @@ file/schema replacement remains unsupported.
 | [`--shim-responses-item-id-stabilizer-enabled=<BOOL>`](#--shim-responses-item-id-stabilizer-enabled) | `COPILOTD_SHIM_RESPONSES_ITEM_ID_STABILIZER_ENABLED` | `shim-responses-item-id-stabilizer-enabled` | `false` |
 | [`--shim-model-override-enabled=<BOOL>`](#--shim-model-override-enabled) | `COPILOTD_SHIM_MODEL_OVERRIDE_ENABLED` | `shim-model-override-enabled` | `false` |
 | [`--model-overrides <MAP>`](#--model-overrides) | `COPILOTD_MODEL_OVERRIDES` | `model-overrides` | Empty |
+| [`--responses-chat-models <IDS>`](#--responses-chat-models) | `COPILOTD_RESPONSES_CHAT_MODELS` | `responses-chat-models` | Empty |
 | [`--shim-usage-meter-enabled=<BOOL>`](#--shim-usage-meter-enabled) | `COPILOTD_SHIM_USAGE_METER_ENABLED` | `shim-usage-meter-enabled` | `false` |
 | [`--usage-db-path <PATH>`](#--usage-db-path) | `COPILOTD_USAGE_DB_PATH` | `usage-db-path` | Unix: `<user config dir>/copilotd/usage.db`; Windows: `%LOCALAPPDATA%\\copilotd\\usage.db` |
 | [`--usage-pricing-refresh-interval <DURATION>`](#--usage-pricing-refresh-interval) | `COPILOTD_USAGE_PRICING_REFRESH_INTERVAL` | `usage-pricing-refresh-interval` | `24h` |
@@ -445,6 +446,45 @@ requests, according to [`--model-overrides`](#--model-overrides). Disabled by
 default: no request changes, even when the map holds rules. Enabled with an empty
 map, it also changes nothing. The policy is recorded in
 [ADR-0020](docs/adr/0020-request-only-model-overrides.md).
+
+### `--responses-chat-models`
+
+Comma-separated, case-sensitive Copilot model IDs for which
+`POST /openai/v1/responses` uses Copilot's `/chat/completions`. Selection uses
+the unique top-level `model` after any request-only Model override. An empty
+list disables the adapter. Use the raw `GET /models` catalog to check the
+upstream ID and its advertised routes.
+
+```toml
+responses-chat-models = "gemini-4-neon"
+```
+
+Use the ordinary copilotd OpenAI base URL and inbound API key. For Codex set
+`wire_api = "responses"` and `supports_websockets = false` on its provider.
+With the Codex catalog enabled, start `codex` and choose **Gemini 4 Neon** from
+`/model`. The inline command `/model gemini-4-neon --reasoning=medium` switches
+the current session. You can also start directly with
+`codex -m gemini-4-neon -c model_reasoning_effort=medium`.
+The picker lists each configured ID that Copilot marks selectable and advertises
+on Chat Completions. Added entries use Codex's generic coding instructions,
+Copilot's model name, available reasoning levels and limits, and HTTP transport.
+Provider-shaped catalogs and WebSocket sessions use their native contracts.
+
+The adapter handles full-history input, text and image messages, function and
+custom tools, namespaces, tool outputs, buffered JSON and streaming. It
+allocates stable IDs for the Responses objects in a turn and preserves Copilot
+tool-call IDs for replay. It reports token counts when supplied by Chat.
+Translated turns share Chat's unmetered policy. The buffered response cap also
+bounds the output retained to assemble a translated stream.
+
+Clients must supply the conversation history on each request. On an in-session
+model switch, Chat receives the current tool definitions and the earlier
+messages, function calls and results. Historical tool registry lookups and
+provider-private reasoning tokens are omitted. Stored responses,
+`previous_response_id`, background work, and hosted tool execution are
+unavailable on this route. Optional hosted web search is omitted from automatic
+tool selection. Explicit requests for hosted tools receive HTTP 400. Each
+accepted turn makes one upstream inference call. See [ADR-0021](docs/adr/0021-chat-backed-http-responses.md).
 
 ### `--model-overrides`
 
@@ -828,10 +868,12 @@ a `client_version` query key; an empty or valueless key also counts. Requests
 without the key keep the provider-shaped OpenAI catalog. This is the only
 switch: no alias, reviewer, or live-limit setting is required.
 
-The catalog lists the exact intersection of picker-visible,
+The native entries are the intersection of picker-visible,
 Responses-forwardable Copilot models and the accepted official Codex catalog,
 in Copilot order. Each selected entry is re-emitted field-for-field, including
-its official `auto_review_model_override`. An empty intersection returns
+its official `auto_review_model_override`. Models enabled through
+[`responses-chat-models`](#--responses-chat-models) can add picker entries using
+Codex's generic model settings. An empty membership returns
 `{"models":[]}`. Enabling the catalog opts into the accepted release's complete
 prompt and behavior metadata, even when it differs from the client's bundled
 catalog.

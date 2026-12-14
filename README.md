@@ -41,6 +41,14 @@ Provider-shaped catalogs use provider schemas with Copilot's values, not a
 promise of direct-provider capabilities. The [Codex catalog](CONFIGURATION.md#--codex-catalog-enabled)
 is selected by `?client_version=` when enabled.
 
+Codex CLI can use a Chat-only Copilot model over HTTP Responses. Set
+`responses-chat-models = "gemini-4-neon"` in copilotd's serve configuration,
+point the Codex provider at `http://127.0.0.1:8080/openai/v1` with
+`wire_api = "responses"` and `supports_websockets = false`. With the Codex catalog
+enabled, start `codex` and enter `/model gemini-4-neon` to switch the current
+session. The default empty setting keeps native forwarding on every
+route. See [Chat-backed Responses](CONFIGURATION.md#--responses-chat-models).
+
 For Pi, configure a custom provider with `api: "openai-completions"`, a base URL
 such as `http://127.0.0.1:8080/openai/v1`, the copilotd API key, and an explicit
 model ID that accepts `/chat/completions` on Copilot. Chat-only models are not

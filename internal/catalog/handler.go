@@ -27,6 +27,7 @@ type RenderDescriptors struct {
 type CodexDescriptor struct {
 	Models       *cache.Value[[]byte]
 	RenderConfig CodexRenderConfig
+	ChatModels   map[string]bool
 }
 
 // Source performs one upstream call for the current Copilot model Catalog and
@@ -69,8 +70,7 @@ func Handler(logger *slog.Logger, ep endpoint.Catalog, descriptors RenderDescrip
 			apierror.Write(w, ep.Surface(), apierror.BadGateway, "upstream models response was invalid")
 			return
 		}
-		filtered := Filter(models, ep.RequiredRoute())
-		representation, shape, err := descriptors.render(ep, r, filtered, responseCtx, logger)
+		representation, shape, err := descriptors.render(ep, r, models, responseCtx, logger)
 		if err != nil {
 			apierror.Write(w, ep.Surface(), apierror.BadGateway, "could not render the models catalog")
 			return
@@ -93,12 +93,13 @@ func Handler(logger *slog.Logger, ep endpoint.Catalog, descriptors RenderDescrip
 // whether the Codex client shape or the OpenAI provider shape wins. The
 // Anthropic Catalog has a single representation and reports no Shape.
 func (d RenderDescriptors) render(ep endpoint.Catalog, r *http.Request, models []Model, responseCtx context.Context, logger *slog.Logger) ([]byte, Shape, error) {
+	native := Filter(models, ep.RequiredRoute())
 	if ep.Surface() != endpoint.OpenAI {
-		representation, err := RenderAnthropicWithConfig(models, d.Anthropic)
+		representation, err := RenderAnthropicWithConfig(native, d.Anthropic)
 		return representation, "", err
 	}
 	if !d.Codex.servesCodexShape(ep, r) {
-		representation, err := RenderOpenAI(models)
+		representation, err := RenderOpenAI(native)
 		return representation, ShapeOpenAI, err
 	}
 
@@ -107,7 +108,15 @@ func (d RenderDescriptors) render(ep endpoint.Catalog, r *http.Request, models [
 	if err != nil {
 		return nil, "", err
 	}
-	representation, outcome, err := RenderCodex(codexModels, models, d.Codex.RenderConfig)
+	var chatBacked []Model
+	if len(d.Codex.ChatModels) != 0 {
+		for _, model := range Filter(models, endpoint.RouteOpenAIChatCompletions) {
+			if d.Codex.ChatModels[model.ID] {
+				chatBacked = append(chatBacked, model)
+			}
+		}
+	}
+	representation, outcome, err := RenderCodex(codexModels, native, d.Codex.RenderConfig, chatBacked...)
 	if err != nil {
 		return nil, "", err
 	}

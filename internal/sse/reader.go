@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 )
 
@@ -22,6 +23,7 @@ type Reader struct {
 	source     *bufio.Reader
 	onFallback func()
 	dataOnly   bool
+	frameLimit int64
 }
 
 // NewReader returns a frame reader over source. onFallback is called exactly
@@ -36,11 +38,29 @@ func NewReader(source io.Reader, onFallback func()) *Reader {
 func (r *Reader) Read() (Frame, error) {
 	var raw []byte
 	for {
-		line, err := r.source.ReadBytes('\n')
-		raw = append(raw, line...)
+		start := len(raw)
+		var err error
+		if r.frameLimit == 0 {
+			var line []byte
+			line, err = r.source.ReadBytes('\n')
+			raw = append(raw, line...)
+		} else {
+			for {
+				var fragment []byte
+				fragment, err = r.source.ReadSlice('\n')
+				if int64(len(fragment)) > r.frameLimit-int64(len(raw)) {
+					return Frame{}, errors.New("SSE frame exceeds the configured translation limit")
+				}
+				raw = append(raw, fragment...)
+				if err != bufio.ErrBufferFull {
+					break
+				}
+			}
+		}
 		if err != nil {
 			return Frame{}, err
 		}
+		line := raw[start:]
 		if bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
 			if r.dataOnly {
 				return Frame{Type: "message", Raw: raw}, nil

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/ningw42/copilotd/internal/apierror"
+	"github.com/ningw42/copilotd/internal/chatbridge"
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim"
@@ -50,10 +51,21 @@ type Forwarder struct {
 	suppressedShimErrors     *sse.SuppressedShimErrorCounter
 	maxRequestBytes          int64
 	registry                 shim.Registry
+	responsesChatModels      map[string]bool
+	translationLimit         int64
 }
 
 // Option configures an optional Forwarder dependency.
 type Option func(*Forwarder)
+
+// WithResponsesChatModels enables HTTP Responses translation after request
+// model overrides. Empty configuration keeps the native path byte-transparent.
+func WithResponsesChatModels(ids map[string]bool, limit int64) Option {
+	return func(f *Forwarder) {
+		f.translationLimit = limit
+		f.responsesChatModels = ids
+	}
+}
 
 // WithShimMonitorClock replaces only the Hook overrun monitor's clock. It is a
 // deterministic transport-test seam; production uses shim's monotonic clock.
@@ -115,7 +127,20 @@ func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 			apierror.Write(w, surface, apierror.BackgroundUnsupported, "background responses are not supported")
 			return
 		}
-		f.forward(w, r, header, body, ep, chain)
+		var translation *chatbridge.Request
+		if upstreamRoute == endpoint.RouteOpenAIResponses && len(f.responsesChatModels) != 0 {
+			if id, unique := shim.RequestModel(body); unique && f.responsesChatModels[id] {
+				translation, body, err = chatbridge.Translate(body)
+				if err != nil {
+					apierror.Write(w, surface, apierror.InvalidRequest, err.Error())
+					return
+				}
+				header = header.Clone()
+				clearRepresentationHeaders(header)
+				header.Set("Content-Type", "application/json")
+			}
+		}
+		f.forward(w, r, header, body, ep, chain, translation)
 	}
 }
 
@@ -207,8 +232,12 @@ func peekBackground(body []byte) bool {
 // headers, then copies the response back verbatim. Copilotd-originated failures
 // are rendered through the call's classification (and a client disconnect is
 // swallowed because the caller has already left).
-func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.Header, body []byte, ep endpoint.HTTPForward, chain *shim.Chain) {
-	upstreamRoute := ep.Upstream()
+func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.Header, body []byte, ep endpoint.HTTPForward, chain *shim.Chain, translation *chatbridge.Request) {
+	wire := ep
+	if translation != nil {
+		wire = endpoint.OpenAIChatCompletions()
+	}
+	upstreamRoute := wire.Upstream()
 	surface := ep.Surface()
 	ctx, cancelCause := context.WithCancelCause(r.Context())
 	cancel := context.CancelFunc(func() { cancelCause(context.Canceled) })
@@ -238,7 +267,7 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.
 
 	// A synchronous completion keeps the existing total-duration backstop. SSE
 	// responses deliberately do not have a total-duration cap.
-	eventStream := ep.AllowsSSE(resp.StatusCode) && isEventStream(resp.Header.Get("Content-Type"))
+	eventStream := wire.AllowsSSE(resp.StatusCode) && isEventStream(resp.Header.Get("Content-Type"))
 	var outboundTimer *time.Timer
 	if !eventStream {
 		outboundTimer = time.AfterFunc(f.outboundTimeout, func() {
@@ -261,13 +290,53 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.
 		writeShimError(w, surface, err)
 		return
 	}
+	if translation != nil {
+		// Chat's native usage is unmetered. Never offer translated evidence
+		// to the native Responses buffered or stream shims.
+		if status < 200 || status >= 300 {
+			upstream.CopyResponseHeaders(w.Header(), preludeHeader)
+			w.WriteHeader(status)
+			_, _ = io.Copy(sse.NewWriter(w, f.writeTimeout, time.Now), resp.Body)
+			return
+		}
+		if !identityContentEncoding(resp.Header) || eventStream != translation.Streaming {
+			apierror.Write(w, surface, apierror.BadGateway, "unexpected Chat response encoding or stream format")
+			return
+		}
+		clearRepresentationHeaders(preludeHeader)
+		if !eventStream {
+			buffered, failure := f.caller.ReadBounded(responseCtx, resp.Body)
+			if failure != nil {
+				failure.RespondTo(w, surface)
+				return
+			}
+			output, err := translation.Buffered(buffered)
+			if err != nil {
+				apierror.Write(w, surface, apierror.BadGateway, err.Error())
+				return
+			}
+			preludeHeader.Set("Content-Type", "application/json")
+			preludeHeader.Set("Content-Length", strconv.Itoa(len(output)))
+			upstream.CopyResponseHeaders(w.Header(), preludeHeader)
+			w.WriteHeader(status)
+			_, _ = sse.NewWriter(w, f.writeTimeout, time.Now).Write(output)
+			return
+		}
+	}
 	if eventStream {
 		upstream.CopyResponseHeaders(w.Header(), preludeHeader)
 		w.Header().Del("Content-Length")
 		w.WriteHeader(status)
 		policy := streamPolicy(ep, f.writeTimeout, f.streamIdleTimeout, f.streamKeepaliveInterval, f.clock, f.fallbacks.Increment)
 		policy.SuppressedShimErrors = f.suppressedShimErrors
-		result := sse.Pump(responseCtx, cancel, resp.Body, w, f.sseLogger, policy, chain.StreamAdapter(responseCtx, f.shimMonitor))
+		var transform sse.FrameTransformer
+		if translation != nil {
+			policy.TranslatedFrameLimit = f.translationLimit
+			transform = translation.NewStream(f.translationLimit)
+		} else {
+			transform = chain.StreamAdapter(responseCtx, f.shimMonitor)
+		}
+		result := sse.Pump(responseCtx, cancel, resp.Body, w, f.sseLogger, policy, transform)
 		requestsummary.RecordStream(r.Context(), requestsummary.StreamResult{
 			Surface:   ep.Surface().String(),
 			Outcome:   result.Outcome,
@@ -301,6 +370,13 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.
 func identityContentEncoding(header http.Header) bool {
 	values := header.Values("Content-Encoding")
 	return len(values) == 0 || len(values) == 1 && strings.EqualFold(strings.TrimSpace(values[0]), "identity")
+}
+
+// These fields describe the old bytes and cannot identify the new representation.
+func clearRepresentationHeaders(header http.Header) {
+	for _, name := range []string{"Content-Encoding", "Content-Length", "ETag", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest"} {
+		header.Del(name)
+	}
 }
 
 func isEventStream(contentType string) bool {

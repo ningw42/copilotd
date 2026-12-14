@@ -23,6 +23,15 @@ type topLevelMember struct {
 	start, end int
 }
 
+// RequestModel returns the unique, exact top-level model used for opt-in routing.
+func RequestModel(payload []byte) (string, bool) {
+	member := topLevelMember{name: "model"}
+	if !scanTopLevelMembers(payload, &member) {
+		return "", false
+	}
+	return member.uniqueString()
+}
+
 // uniqueString returns the member's value only when it occurred exactly once,
 // is a JSON string, and decodes losslessly. AppendUnquote rejects every other
 // value kind as well as lone surrogate escapes, which would otherwise decode

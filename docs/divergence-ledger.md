@@ -17,6 +17,7 @@ single place the divergence is defined, and this row is a pointer to it.
 
 | Divergence | Source of truth | What it diverges |
 |---|---|---|
+| Chat-backed Responses | [ADR-0021](adr/0021-chat-backed-http-responses.md) | Explicitly configured models receive Responses envelopes and events built from Chat choices. The adapter generates per-turn and per-item IDs and preserves upstream tool-call IDs. |
 | copilotd-originated error signals | `internal/apierror` — the `Kind` enum ("every copilotd-originated error condition"): `Unauthorized`, `NotReady`, `BackgroundUnsupported`, `NotAWebSocketUpgrade`, `PayloadTooLarge`, `BadGateway`, `GatewayTimeout`, `ShimError`, `InvalidRequest` | copilotd returns its own surface-shaped error response instead of forwarding one from Copilot (missing/invalid API key, no credential, oversized body, unreachable/slow upstream, a shim rejection). |
 | Synthesized stream terminals | [ADR-0003](adr/0003-synthesized-stream-terminals-off-band-origin.md) + the SSE engine | If an upstream SSE stream dies before its terminal event, Messages and Responses receive a named `error` event. Chat receives an unnamed `data:` frame with the Chat error envelope, then closes without `[DONE]`. This also follows a verbatim upstream Chat error if EOF arrives without `[DONE]`. |
 

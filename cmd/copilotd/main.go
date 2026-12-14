@@ -609,12 +609,14 @@ func finalizeServe(result serveResult, usageStore *sqlitestore.Store, timeout ti
 // and its handler, so a registration line names its contract once and cannot
 // pair it with another contract's handler.
 func newServeServer(cfg config.ServeConfig, base *slog.Logger, mgr *identity.Manager, imp *impersonation.Set, codexModels *cache.Value[[]byte], cacheRegistry *cache.Registry, registry shim.Registry, reportQuery reporthttp.QueryFunc) *server.Server {
+	chatModels := cfg.ResponsesChatModelIDs()
 	catalogs := catalog.RenderDescriptors{
 		Anthropic: catalog.AnthropicRenderConfig{
 			ModelIDNormalizationEnabled: cfg.AnthropicCatalogModelIDNormalizationEnabled,
 		},
 		Codex: catalog.CodexDescriptor{
-			Models: codexModels,
+			Models:     codexModels,
+			ChatModels: chatModels,
 			RenderConfig: catalog.CodexRenderConfig{
 				ModelAliases:             cfg.CodexCatalogModelAliases,
 				AutoReviewModel:          cfg.CodexAutoReviewModel,
@@ -626,7 +628,8 @@ func newServeServer(cfg config.ServeConfig, base *slog.Logger, mgr *identity.Man
 
 	caller := upstream.New(mgr, cfg.ResponseHeaderTimeout, cfg.OutboundTimeout, cfg.MaxBufferedResponseBytes, logging.ForComponent(base, "internal/upstream"))
 	fwd := forward.New(caller, cfg.OutboundTimeout, cfg.WriteTimeout, cfg.StreamIdleTimeout, cfg.StreamKeepaliveInterval, cfg.MaxRequestBytes, registry,
-		logging.ForComponent(base, "internal/sse"), logging.ForComponent(base, "internal/shim"), cfg.ShimHookOverrunThreshold)
+		logging.ForComponent(base, "internal/sse"), logging.ForComponent(base, "internal/shim"), cfg.ShimHookOverrunThreshold,
+		forward.WithResponsesChatModels(chatModels, cfg.MaxBufferedResponseBytes))
 	wsAccepts := server.NewWsAcceptCounter()
 	wsTerminals := server.NewWsSessionTerminalCounter()
 	wsProxy := wsforward.New(caller, cfg.WebSocketHandshakeTimeout, cfg.WriteTimeout, cfg.MaxRequestBytes, registry,

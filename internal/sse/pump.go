@@ -47,6 +47,9 @@ type Result struct {
 // mechanics. RenderError must write surface-native bytes to the supplied
 // deadline-bounded ResponseWriter.
 type Policy struct {
+	// TranslatedFrameLimit selects bounded data-only input and immediate
+	// closure on a named downstream terminal for a translated stream.
+	TranslatedFrameLimit int64
 	// TerminalData is the single data field value that identifies a data-only
 	// terminal event. Flush it and close immediately, without awaiting EOF.
 	TerminalData string
@@ -112,7 +115,8 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 			policy.OnFallback()
 		}
 	})
-	reader.dataOnly = policy.TerminalData != ""
+	reader.frameLimit = policy.TranslatedFrameLimit
+	reader.dataOnly = policy.TerminalData != "" || reader.frameLimit > 0
 	go func() {
 		defer close(readerExited)
 		defer close(reads)
@@ -153,13 +157,17 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 				return false
 			}
 			result.Frames++
-			if reader.dataOnly {
+			if policy.TerminalData != "" {
 				if frame.hasSingleDataValue(policy.TerminalData) {
 					result.Outcome = OutcomeClean
 					return false
 				}
 			} else if policy.Terminal(frame.Type) {
 				sawTerminal = true
+				if policy.TranslatedFrameLimit > 0 {
+					result.Outcome = OutcomeClean
+					return false
+				}
 			}
 			if keepalive != nil {
 				resetTimer(keepalive, policy.KeepaliveInterval)
