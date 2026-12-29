@@ -593,8 +593,9 @@ func TestProxyForwardsMessagesAndBuildsUpstreamHandshake(t *testing.T) {
 	})
 
 	clientHeaders := http.Header{
-		"Authorization": {"Bearer local-api-key"},
-		"X-Api-Key":     {"local-api-key"},
+		"Authorization":  {"Bearer local-api-key"},
+		"X-Api-Key":      {"local-api-key"},
+		"X-Goog-Api-Key": {"local-api-key"},
 	}
 	clientURL := "ws" + strings.TrimPrefix(downstream.URL, "http") +
 		"/openai/v1/responses?beta=two%2Bwords&alpha=1"
@@ -652,8 +653,10 @@ func TestProxyForwardsMessagesAndBuildsUpstreamHandshake(t *testing.T) {
 			t.Errorf("upstream %s = %q, want %q", name, got, want)
 		}
 	}
-	if got := gotHandshake.header.Get("X-Api-Key"); got != "" {
-		t.Errorf("local API key leaked upstream: %q", got)
+	for _, name := range []string{"X-Api-Key", "X-Goog-Api-Key"} {
+		if gotHandshake.header.Values(name) != nil {
+			t.Errorf("%s leaked upstream", name)
+		}
 	}
 }
 

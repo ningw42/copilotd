@@ -661,6 +661,7 @@ func newServeServer(cfg config.ServeConfig, base *slog.Logger, mgr *identity.Man
 		mountForward(endpoint.AnthropicCountTokens()),
 		mountForward(endpoint.OpenAIResponsesHTTP()),
 		mountForward(endpoint.OpenAIChatCompletions()),
+		mountForward(endpoint.GoogleInteractions()),
 		mountWebSocket(endpoint.OpenAIResponsesWS()),
 		mountPassthrough(endpoint.Models()),
 		mountCatalog(endpoint.AnthropicCatalog()),

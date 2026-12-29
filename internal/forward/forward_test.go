@@ -140,6 +140,28 @@ func TestForwardRequestShimMutationsReachUpstreamAndQueryStaysCoreOwned(t *testi
 	}
 }
 
+func TestGoogleQueryRejectedBeforeBodyLimitAndShimConstruction(t *testing.T) {
+	registry := shim.Registry{{
+		Name: "unexpected", Enabled: true,
+		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
+			t.Error("constructed a Shim for a rejected query")
+			return nil
+		},
+	}}
+	f := newTestForwarder(readyStub("https://upstream.invalid"), time.Second, time.Second, time.Second, 0, 0, 2, 1024, registry)
+	for _, body := range []string{"{}", "larger than the body limit"} {
+		req := httptest.NewRequest(http.MethodPost, "/google/v1/interactions?alt=sse;%6bey=secret", strings.NewReader(body))
+		rec := newDeadlineRecorder()
+		f.Handler(endpoint.GoogleInteractions())(rec, req)
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), `"code":"invalid_request"`) || strings.Contains(rec.Body.String(), "secret") {
+			t.Errorf("got %d %s, want secret-free Google invalid_request", rec.Code, rec.Body.String())
+		}
+		if remaining, _ := io.ReadAll(req.Body); string(remaining) != body {
+			t.Error("read the request body before rejecting the query")
+		}
+	}
+}
+
 func TestForwardPreservesBareQuestionMarkFromEndpointContract(t *testing.T) {
 	ep := endpoint.AnthropicMessages()
 	var gotPath string
@@ -2216,6 +2238,7 @@ func TestForwardVerbatimAndHeaderPolicy(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(reqBody))
 	req.Header.Set("Authorization", "Bearer inbound-api-key") // must be stripped
 	req.Header.Set("X-Api-Key", "inbound-api-key")            // must be stripped
+	req.Header.Set("X-Goog-Api-Key", "google-api-key")        // must be stripped
 	req.Header.Set("Content-Type", "application/json")        // passthrough
 	req.Header.Set("Anthropic-Version", "2023-06-01")         // passthrough
 	req.Header.Set("Editor-Version", "client-supplied")       // replaced by impersonation
@@ -2249,8 +2272,10 @@ func TestForwardVerbatimAndHeaderPolicy(t *testing.T) {
 	if auth := gotHeaders.Get("Authorization"); auth != "Bearer copilot-token" {
 		t.Errorf("upstream Authorization = %q, want Bearer copilot-token", auth)
 	}
-	if k := gotHeaders.Get("X-Api-Key"); k != "" {
-		t.Errorf("upstream X-Api-Key = %q, want it stripped", k)
+	for _, name := range []string{"X-Api-Key", "X-Goog-Api-Key"} {
+		if gotHeaders.Values(name) != nil {
+			t.Errorf("%s leaked upstream", name)
+		}
 	}
 	if v := gotHeaders.Get("Copilot-Integration-Id"); v != "vscode-chat" {
 		t.Errorf("upstream Copilot-Integration-Id = %q, want vscode-chat", v)
@@ -2363,8 +2388,8 @@ func TestForwardSurfacePeek(t *testing.T) {
 	t.Run("OpenAI background true rejected", func(t *testing.T) {
 		hits = 0
 		rec := forward(endpoint.OpenAI, `{"background":true}`)
-		if rec.Code != http.StatusBadRequest || hits != 0 {
-			t.Errorf("status = %d, hits = %d; want 400 and no upstream hit", rec.Code, hits)
+		if rec.Code != http.StatusBadRequest || hits != 0 || !strings.Contains(rec.Body.String(), `"message":"background responses are not supported"`) {
+			t.Errorf("status = %d, hits = %d, body = %s; want OpenAI background rejection and no upstream hit", rec.Code, hits, rec.Body.String())
 		}
 	})
 

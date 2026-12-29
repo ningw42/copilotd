@@ -773,6 +773,20 @@ func waitForUsageTurns(t *testing.T, endpoint string, query report.Query, anthro
 	})
 }
 
+// hasMeterControl reports whether the Responses Turn sent after the
+// unmetered requests is visible.
+func hasMeterControl(r report.Report) bool {
+	if r.OpenAI == nil {
+		return false
+	}
+	for _, model := range r.OpenAI.Models {
+		if model.Model == "meter-control" {
+			return true
+		}
+	}
+	return false
+}
+
 func waitForUsageReport(t *testing.T, endpoint string, query report.Query, ready func(report.Report) bool) report.Report {
 	t.Helper()
 	client, err := reporthttp.NewClient(endpoint)

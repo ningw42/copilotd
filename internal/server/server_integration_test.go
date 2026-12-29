@@ -300,6 +300,15 @@ func TestAuthOnProviderRoute(t *testing.T) {
 			t.Errorf("status = %d, want 200", rec.Code)
 		}
 	})
+	t.Run("non-Google fallback still uses the first Authorization value", func(t *testing.T) {
+		rec := do(func(r *http.Request) {
+			r.Header.Add("Authorization", "Basic ignored")
+			r.Header.Add("Authorization", "Bearer "+testAPIKey)
+		})
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("status = %d, want 401", rec.Code)
+		}
+	})
 	t.Run("missing key rejected 401 (Anthropic-shaped)", func(t *testing.T) {
 		rec := do(nil)
 		if rec.Code != http.StatusUnauthorized {
@@ -315,6 +324,52 @@ func TestAuthOnProviderRoute(t *testing.T) {
 			t.Errorf("status = %d, want 401", rec.Code)
 		}
 	})
+}
+
+// A query key must not affect either authentication or local readiness.
+func TestGoogleAuthBeforeReadiness(t *testing.T) {
+	fwd, prov := stack(t, "", false)
+	h := newTestHandler(discardLogger(t), prov, forwardMount(fwd, endpoint.GoogleInteractions()))
+	for _, tc := range []struct {
+		name   string
+		header http.Header
+		status int
+		code   string
+	}{
+		{"query only", nil, 401, "authentication"},
+		{"other Surface key", http.Header{"X-Api-Key": {testAPIKey}}, 401, "authentication"},
+		{"wrong Bearer wins", http.Header{"Authorization": {"bEaReR wrong"}, "X-Goog-Api-Key": {testAPIKey}}, 401, "authentication"},
+		{"later wrong Bearer wins", http.Header{"Authorization": {"Basic ignored", "Bearer wrong"}, "X-Goog-Api-Key": {testAPIKey}}, 401, "authentication"},
+		{"empty Bearer wins", http.Header{"Authorization": {"Bearer"}, "X-Goog-Api-Key": {testAPIKey}}, 401, "authentication"},
+		{"Google key", http.Header{"X-Goog-Api-Key": {testAPIKey}}, 503, "service_unavailable"},
+		{"Bearer wins", http.Header{"Authorization": {"bEaReR " + testAPIKey}, "X-Goog-Api-Key": {"wrong"}}, 503, "service_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/google/v1/interactions?key="+testAPIKey, nil)
+			req.Header = tc.header
+			rec := newControllerRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), `"code":"`+tc.code+`"`) || strings.Contains(rec.Body.String(), testAPIKey) {
+				t.Errorf("got %d %s, want %d %s without API key", rec.Code, rec.Body.String(), tc.status, tc.code)
+			}
+		})
+	}
+}
+
+func TestOtherSurfacesRejectGoogleKey(t *testing.T) {
+	fwd, prov := stack(t, "", false)
+	h := newTestHandler(discardLogger(t), prov, forwardMount(fwd, endpoint.AnthropicMessages()),
+		forwardMount(fwd, endpoint.OpenAIResponsesHTTP()), passthroughMount(fwd))
+	for _, target := range []string{"POST /anthropic/v1/messages", "POST /openai/v1/responses", "GET /models"} {
+		method, path, _ := strings.Cut(target, " ")
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("X-Goog-Api-Key", testAPIKey)
+		rec := newControllerRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: got %d, want 401", target, rec.Code)
+		}
+	}
 }
 
 // TestAuthBeforeReadiness proves the ordering: when not ready, an unauthenticated

@@ -601,6 +601,8 @@ func TestCanonicalRegistryKeepsUsageMeterExactLastWithOpenAIStreamingHooksActive
 	}{
 		{name: "Anthropic Messages", surface: endpoint.Anthropic, route: endpoint.RouteAnthropicMessages, want: true},
 		{name: "OpenAI Responses", surface: endpoint.OpenAI, route: endpoint.RouteOpenAIResponses, want: true},
+		{name: "Google Interactions", surface: endpoint.Google, route: endpoint.RouteGoogleInteractions},
+		{name: "OpenAI Chat Completions", surface: endpoint.OpenAI, route: endpoint.RouteOpenAIChatCompletions},
 		{name: "Anthropic count tokens", surface: endpoint.Anthropic, route: endpoint.RouteAnthropicCountTokens},
 		{name: "Anthropic catalog source", surface: endpoint.Anthropic, route: endpoint.RouteModels},
 		{name: "Anthropic with Responses route", surface: endpoint.Anthropic, route: endpoint.RouteOpenAIResponses},
@@ -612,6 +614,11 @@ func TestCanonicalRegistryKeepsUsageMeterExactLastWithOpenAIStreamingHooksActive
 		t.Run(tc.name, func(t *testing.T) {
 			if got := registration.Scope(tc.surface, tc.route); got != tc.want {
 				t.Errorf("Scope(%q, %q) = %t, want %t", tc.surface, tc.route, got, tc.want)
+			}
+			if !tc.want {
+				if instance := registration.New(t.Context(), tc.surface, tc.route); instance != nil {
+					t.Errorf("factory constructed %T outside Usage meter scope", instance)
+				}
 			}
 		})
 	}

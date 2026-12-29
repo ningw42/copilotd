@@ -33,6 +33,7 @@ func TestCallerPrepareAppliesHeaderPolicy(t *testing.T) {
 		{name: "upgrade", header: "Upgrade"},
 		{name: "authorization", header: "Authorization", wantValues: []string{"Bearer copilot-token"}},
 		{name: "API key", header: "X-Api-Key"},
+		{name: "Google API key regardless of case", header: "x-GoOG-aPI-kEY"},
 		{name: "host", header: "Host"},
 		{name: "content length", header: "Content-Length"},
 		{name: "WebSocket protocol", header: "Sec-WebSocket-Protocol"},

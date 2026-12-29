@@ -456,15 +456,27 @@ func CanonicalRegistry(sink usage.Sink, modelOverrides map[string]string) Regist
 			Name:    "usage-meter",
 			Enabled: false,
 			Scope: func(surface endpoint.Surface, route endpoint.Route) bool {
-				return (surface == endpoint.Anthropic && route == endpoint.RouteAnthropicMessages) ||
-					(surface == endpoint.OpenAI && route == endpoint.RouteOpenAIResponses)
+				return usageMeterFactory(surface, route) != nil
 			},
-			New: func(ctx context.Context, surface endpoint.Surface, _ endpoint.Route) any {
-				if surface == endpoint.Anthropic {
-					return newAnthropicUsageMeter(ctx, sink)
+			New: func(ctx context.Context, surface endpoint.Surface, route endpoint.Route) any {
+				if factory := usageMeterFactory(surface, route); factory != nil {
+					return factory(ctx, sink)
 				}
-				return newOpenAIUsageMeter(ctx, sink)
+				return nil
 			},
 		},
+	}
+}
+
+// Both scope and construction use this allowlist. No Surface inherits a
+// meter just because it shares a Route or a response shape with another.
+func usageMeterFactory(surface endpoint.Surface, route endpoint.Route) func(context.Context, usage.Sink) any {
+	switch {
+	case surface == endpoint.Anthropic && route == endpoint.RouteAnthropicMessages:
+		return func(ctx context.Context, sink usage.Sink) any { return newAnthropicUsageMeter(ctx, sink) }
+	case surface == endpoint.OpenAI && route == endpoint.RouteOpenAIResponses:
+		return func(ctx context.Context, sink usage.Sink) any { return newOpenAIUsageMeter(ctx, sink) }
+	default:
+		return nil
 	}
 }

@@ -9,6 +9,25 @@ import (
 	"github.com/ningw42/copilotd/internal/logging"
 )
 
+// ClientSecretHeader identifies a header that can carry a copilotd API key.
+// Authentication selects from this vocabulary; every Upstream call strips it all.
+type ClientSecretHeader int
+
+const (
+	Authorization ClientSecretHeader = iota
+	APIKey
+	GoogleAPIKey
+)
+
+var clientSecretHeaders = [...]string{
+	Authorization: "Authorization",
+	APIKey:        "X-Api-Key",
+	GoogleAPIKey:  "X-Goog-Api-Key",
+}
+
+// String returns the canonical HTTP header name.
+func (h ClientSecretHeader) String() string { return clientSecretHeaders[h] }
+
 // hopByHop is the standard set of connection-scoped headers a proxy must not
 // forward in either direction. Names use http.CanonicalHeaderKey form.
 var hopByHop = map[string]bool{
@@ -24,7 +43,7 @@ var hopByHop = map[string]bool{
 
 // requestStrip is hopByHop plus values that belong only to copilotd's inbound
 // request. Sec-WebSocket-* is handled as a prefix rule by stripRequestHeader.
-var requestStrip = withExtra(hopByHop, "Authorization", "X-Api-Key", "Host", "Content-Length")
+var requestStrip = withExtra(hopByHop, append(clientSecretHeaders[:], "Host", "Content-Length")...)
 
 // responseStrip suppresses Copilot's request id because the outer middleware
 // has already installed copilotd's resolved correlation value.
@@ -55,7 +74,7 @@ func authenticatedOutboundHeaders(ctx context.Context, call Call, token string, 
 		result[canonicalName] = append([]string(nil), values...)
 	}
 
-	result.Set("Authorization", "Bearer "+token)
+	result.Set(Authorization.String(), "Bearer "+token)
 	for name, values := range credentialHeaders {
 		result[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
 	}

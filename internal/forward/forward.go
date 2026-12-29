@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"log/slog"
@@ -20,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ningw42/copilotd/internal/apierror"
 	"github.com/ningw42/copilotd/internal/endpoint"
@@ -96,11 +98,14 @@ func (f *Forwarder) SuppressedShimErrorCount() uint64 {
 
 // Handler returns the handler for one HTTP-forward endpoint contract. The
 // contract supplies both the upstream route and the Surface error dialect.
-// Only the Responses route peeks for the unsupported background:true mode.
 func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 	upstreamRoute := ep.Upstream()
 	surface := ep.Surface()
 	return func(w http.ResponseWriter, r *http.Request) {
+		if rejected := upstream.CheckQuery(upstreamRoute, r.URL.RawQuery); rejected != nil {
+			apierror.Write(w, surface, rejected.Kind, rejected.Msg)
+			return
+		}
 		body, ok := f.readBody(w, r, surface)
 		if !ok {
 			return
@@ -111,8 +116,8 @@ func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 			writeShimError(w, surface, err)
 			return
 		}
-		if ep.RejectsBackground() && peekBackground(body) {
-			apierror.Write(w, surface, apierror.BackgroundUnsupported, "background responses are not supported")
+		if rejected := checkBackground(ep, body); rejected != nil {
+			apierror.Write(w, surface, rejected.Kind, rejected.Msg)
 			return
 		}
 		f.forward(w, r, header, body, ep, chain)
@@ -189,18 +194,44 @@ func (f *Forwarder) readBody(w http.ResponseWriter, r *http.Request, surface end
 	return body, true
 }
 
-// peekBackground reads only the OpenAI background field from the buffered body.
-// A non-JSON or field-absent body forwards (we are not a JSON validator;
-// malformed bodies get Copilot's own 400). A background response's queued
-// object needs the Responses management sub-paths, which are not mounted.
-func peekBackground(body []byte) bool {
-	var p struct {
-		Background *bool `json:"background"`
+// checkBackground applies the foreground-only policy after Request Shims.
+// Keep the matching rule and rejection message together for each Surface.
+func checkBackground(ep endpoint.HTTPForward, body []byte) *apierror.Error {
+	if !ep.RejectsBackground() {
+		return nil
 	}
-	if err := json.Unmarshal(body, &p); err != nil {
+	var message string
+	var ignoreCase bool
+	switch ep.Surface() {
+	case endpoint.Google:
+		message = "background interactions are not supported"
+	case endpoint.OpenAI:
+		message = "background responses are not supported"
+		ignoreCase = true // Preserve Responses' historical matching.
+	default:
+		panic("forward: missing background policy for foreground-only Endpoint")
+	}
+	if peekBackground(body, ignoreCase) {
+		return apierror.Reject(apierror.BackgroundUnsupported, message)
+	}
+	return nil
+}
+
+// peekBackground checks only the last top-level background value. RawMessage
+// lets an earlier value of any type be superseded without a decoding error.
+// Malformed JSON, including invalid UTF-8, goes to Copilot verbatim.
+func peekBackground(body []byte, ignoreCase bool) bool {
+	if !utf8.Valid(body) {
 		return false
 	}
-	return p.Background != nil && *p.Background
+	var p struct {
+		Background json.RawMessage `json:"background"`
+	}
+	// V1 options allow duplicate names and grammatical lone surrogate escapes.
+	if err := jsonv2.Unmarshal(body, &p, json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(ignoreCase)); err != nil {
+		return false
+	}
+	return string(p.Background) == "true"
 }
 
 // forward performs one upstream call with the original bytes and rewritten
