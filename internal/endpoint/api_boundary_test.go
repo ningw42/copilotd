@@ -111,6 +111,7 @@ func TestCanonicalAccessorsAreStableAndParameterless(t *testing.T) {
 		{name: "OpenAI Chat Completions", get: func() any { return endpoint.OpenAIChatCompletions() }},
 		{name: "OpenAI Responses HTTP", get: func() any { return endpoint.OpenAIResponsesHTTP() }},
 		{name: "OpenAI Responses WebSocket", get: func() any { return endpoint.OpenAIResponsesWS() }},
+		{name: "Google Interactions", get: func() any { return endpoint.GoogleInteractions() }},
 		{name: "Models", get: func() any { return endpoint.Models() }},
 		{name: "Anthropic Catalog", get: func() any { return endpoint.AnthropicCatalog() }},
 		{name: "OpenAI Catalog", get: func() any { return endpoint.OpenAICatalog() }},
@@ -122,6 +123,15 @@ func TestCanonicalAccessorsAreStableAndParameterless(t *testing.T) {
 				t.Errorf("successive accessor values differ: %#v and %#v", first, second)
 			}
 		})
+	}
+}
+
+func TestPatternsReturnIndependentCopies(t *testing.T) {
+	ep := endpoint.GoogleInteractions()
+	first := ep.Patterns()
+	first[0] = "GET /forged"
+	if got := ep.Patterns()[0]; got != "POST /google/v1/interactions" {
+		t.Errorf("mutating returned patterns changed the contract: %q", got)
 	}
 }
 

@@ -68,6 +68,19 @@ func TestServedEndpointContracts(t *testing.T) {
 			wantHTTP:     &httpFacts{mode: ChatCompletionsSSE, streamsOK: true},
 		},
 		{
+			name:     "Google Interactions is a foreground-only JSON HTTP forward",
+			contract: GoogleInteractions(),
+			wantKind: reflect.TypeOf(HTTPForward{}),
+			wantPatterns: []string{
+				"POST /google/v1/interactions",
+				"POST /google/v1beta/interactions",
+				"POST /google/v1beta/interactions:createPerUserQuota",
+			},
+			wantSurface:  Google,
+			wantUpstream: "/interactions",
+			wantHTTP:     &httpFacts{mode: NeverSSE, rejectsBackground: true},
+		},
+		{
 			name:         "OpenAI Responses WebSocket is a WebSocket forward",
 			contract:     OpenAIResponsesWS(),
 			wantKind:     reflect.TypeOf(WSForward{}),
@@ -188,6 +201,7 @@ func TestSurfaceStringReturnsCanonicalNames(t *testing.T) {
 		{name: "Anthropic has its canonical name", surface: Anthropic, want: "anthropic"},
 		{name: "OpenAI has its canonical name", surface: OpenAI, want: "openai"},
 		{name: "GitHub Copilot has its canonical name", surface: GitHubCopilot, want: "github-copilot"},
+		{name: "Google has its canonical name", surface: Google, want: "google"},
 		{name: "An out-of-range Surface is unknown", surface: Surface(99), want: "unknown"},
 	}
 

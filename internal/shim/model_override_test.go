@@ -275,6 +275,14 @@ func TestModelOverrideRegistrationIsDisabledAndScopedToInferenceRequests(t *test
 	}
 }
 
+func TestModelOverrideLeavesGoogleInteractionsUntouched(t *testing.T) {
+	const body = `{ "model":"gemini-4-neon", "input":"hello" }`
+	got := overrideHTTPBody(t, map[string]string{"gemini-4-neon": "another-model"}, endpoint.Google, endpoint.RouteGoogleInteractions, body)
+	if got != body {
+		t.Errorf("Google body = %s, want unchanged %s", got, body)
+	}
+}
+
 func TestModelOverrideChangesNoTrafficWhenDisabledOrEmpty(t *testing.T) {
 	body := `{"model":"A"}`
 	disabled := CanonicalRegistry(nil, map[string]string{"A": "B"}).NewChain(context.Background(), endpoint.Anthropic, endpoint.RouteAnthropicMessages)

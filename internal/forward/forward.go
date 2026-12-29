@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"log/slog"
@@ -96,11 +97,14 @@ func (f *Forwarder) SuppressedShimErrorCount() uint64 {
 
 // Handler returns the handler for one HTTP-forward endpoint contract. The
 // contract supplies both the upstream route and the Surface error dialect.
-// Only the Responses route peeks for the unsupported background:true mode.
 func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 	upstreamRoute := ep.Upstream()
 	surface := ep.Surface()
 	return func(w http.ResponseWriter, r *http.Request) {
+		if rejected := upstream.CheckQuery(upstreamRoute, r.URL.RawQuery); rejected != nil {
+			apierror.Write(w, surface, rejected.Kind, rejected.Msg)
+			return
+		}
 		body, ok := f.readBody(w, r, surface)
 		if !ok {
 			return
@@ -111,8 +115,12 @@ func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 			writeShimError(w, surface, err)
 			return
 		}
-		if ep.RejectsBackground() && peekBackground(body) {
-			apierror.Write(w, surface, apierror.BackgroundUnsupported, "background responses are not supported")
+		if ep.RejectsBackground() && peekBackground(body, surface) {
+			msg := "background responses are not supported"
+			if surface == endpoint.Google {
+				msg = "background interactions are not supported"
+			}
+			apierror.Write(w, surface, apierror.BackgroundUnsupported, msg)
 			return
 		}
 		f.forward(w, r, header, body, ep, chain)
@@ -189,15 +197,17 @@ func (f *Forwarder) readBody(w http.ResponseWriter, r *http.Request, surface end
 	return body, true
 }
 
-// peekBackground reads only the OpenAI background field from the buffered body.
+// peekBackground reads only the top-level background field after Request Shims.
 // A non-JSON or field-absent body forwards (we are not a JSON validator;
-// malformed bodies get Copilot's own 400). A background response's queued
-// object needs the Responses management sub-paths, which are not mounted.
-func peekBackground(body []byte) bool {
+// malformed bodies get Copilot's own 400). Background jobs would require
+// management sub-paths, which are not mounted.
+func peekBackground(body []byte, surface endpoint.Surface) bool {
 	var p struct {
 		Background *bool `json:"background"`
 	}
-	if err := json.Unmarshal(body, &p); err != nil {
+	// Preserve OpenAI's historical matching. Google treats case variants as
+	// unknown fields, so they must neither set nor override background.
+	if err := jsonv2.Unmarshal(body, &p, json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(surface == endpoint.OpenAI)); err != nil {
 		return false
 	}
 	return p.Background != nil && *p.Background

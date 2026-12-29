@@ -127,6 +127,7 @@ func testPassthroughEnforcesRequestHeaderOwnership(t *testing.T, method string) 
 		"Transfer-Encoding":         {"chunked"},
 		"Upgrade":                   {"websocket"},
 		"X-Api-Key":                 {"inbound-api-key-sentinel"},
+		"X-Goog-Api-Key":            {"google-api-key-sentinel"},
 		"X-Connection-Only":         {"must-not-cross"},
 		"X-End-To-End-Client-Value": {"preserved-one", "preserved-two"},
 		"X-Request-Id":              {"unresolved-client-id"},
@@ -148,7 +149,7 @@ func testPassthroughEnforcesRequestHeaderOwnership(t *testing.T, method string) 
 	for _, name := range []string{
 		"Connection", "Content-Length", "Host", "Keep-Alive", "Proxy-Authenticate",
 		"Proxy-Authorization", "TE", "Trailer", "Transfer-Encoding", "Upgrade",
-		"X-Api-Key", "X-Connection-Only",
+		"X-Api-Key", "X-Goog-Api-Key", "X-Connection-Only",
 	} {
 		if values, ok := gotHeader[http.CanonicalHeaderKey(name)]; ok {
 			t.Errorf("%s survived upstream with values %q", name, values)

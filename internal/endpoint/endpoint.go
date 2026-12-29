@@ -12,6 +12,7 @@ const (
 	Anthropic Surface = iota
 	OpenAI
 	GitHubCopilot
+	Google
 )
 
 // String returns the Surface's canonical lowercase name.
@@ -23,6 +24,8 @@ func (s Surface) String() string {
 		return "openai"
 	case GitHubCopilot:
 		return "github-copilot"
+	case Google:
+		return "google"
 	default:
 		return "unknown"
 	}
@@ -36,6 +39,7 @@ const (
 	RouteAnthropicCountTokens  Route = "/v1/messages/count_tokens"
 	RouteOpenAIResponses       Route = "/responses"
 	RouteOpenAIChatCompletions Route = "/chat/completions"
+	RouteGoogleInteractions    Route = "/interactions"
 	RouteModels                Route = "/models"
 )
 
@@ -74,22 +78,30 @@ func (m SSEMode) TerminalData() string {
 	return ""
 }
 
+type pattern struct {
+	method string
+	path   string
+}
+
+func getAndHead(path string) []pattern {
+	return []pattern{{http.MethodGet, path}, {http.MethodHead, path}}
+}
+
 // binding is the inbound half shared by every served contract. Its fields stay
 // private so callers can observe patterns and Surface without mutating either.
 type binding struct {
-	surface Surface
-	methods []string
-	path    string
+	surface  Surface
+	patterns []pattern
 }
 
 // Surface returns the inbound API dialect owned by the binding.
 func (b binding) Surface() Surface { return b.surface }
 
-// Patterns returns one "METHOD /path" ServeMux pattern per served method.
+// Patterns returns the exact "METHOD /path" pairs served by the contract.
 func (b binding) Patterns() []string {
-	patterns := make([]string, len(b.methods))
-	for i, method := range b.methods {
-		patterns[i] = method + " " + b.path
+	patterns := make([]string, len(b.patterns))
+	for i, p := range b.patterns {
+		patterns[i] = p.method + " " + p.path
 	}
 	return patterns
 }
@@ -129,41 +141,51 @@ type catalogFacts struct {
 // contract values are opaque handles to these private canonical records.
 var (
 	anthropicMessages = httpForwardFacts{
-		binding:  binding{surface: Anthropic, methods: []string{http.MethodPost}, path: "/anthropic/v1/messages"},
+		binding:  binding{surface: Anthropic, patterns: []pattern{{http.MethodPost, "/anthropic/v1/messages"}}},
 		upstream: RouteAnthropicMessages,
 		sse:      MessagesSSE,
 	}
 	anthropicCountTokens = httpForwardFacts{
-		binding:  binding{surface: Anthropic, methods: []string{http.MethodPost}, path: "/anthropic/v1/messages/count_tokens"},
+		binding:  binding{surface: Anthropic, patterns: []pattern{{http.MethodPost, "/anthropic/v1/messages/count_tokens"}}},
 		upstream: RouteAnthropicCountTokens,
 		sse:      NeverSSE,
 	}
 	openAIResponsesHTTP = httpForwardFacts{
-		binding:           binding{surface: OpenAI, methods: []string{http.MethodPost}, path: "/openai/v1/responses"},
+		binding:           binding{surface: OpenAI, patterns: []pattern{{http.MethodPost, "/openai/v1/responses"}}},
 		upstream:          RouteOpenAIResponses,
 		sse:               ResponsesSSE,
 		rejectsBackground: true,
 	}
 	openAIChatCompletions = httpForwardFacts{
-		binding:  binding{surface: OpenAI, methods: []string{http.MethodPost}, path: "/openai/v1/chat/completions"},
+		binding:  binding{surface: OpenAI, patterns: []pattern{{http.MethodPost, "/openai/v1/chat/completions"}}},
 		upstream: RouteOpenAIChatCompletions,
 		sse:      ChatCompletionsSSE,
 	}
+	googleInteractions = httpForwardFacts{
+		binding: binding{surface: Google, patterns: []pattern{
+			{http.MethodPost, "/google/v1/interactions"},
+			{http.MethodPost, "/google/v1beta/interactions"},
+			{http.MethodPost, "/google/v1beta/interactions:createPerUserQuota"},
+		}},
+		upstream:          RouteGoogleInteractions,
+		sse:               NeverSSE,
+		rejectsBackground: true,
+	}
 	openAIResponsesWS = wsForwardFacts{
-		binding:  binding{surface: OpenAI, methods: []string{http.MethodGet}, path: "/openai/v1/responses"},
+		binding:  binding{surface: OpenAI, patterns: []pattern{{http.MethodGet, "/openai/v1/responses"}}},
 		upstream: RouteOpenAIResponses,
 	}
 	models = passthroughFacts{
-		binding:  binding{surface: GitHubCopilot, methods: []string{http.MethodGet, http.MethodHead}, path: "/models"},
+		binding:  binding{surface: GitHubCopilot, patterns: getAndHead("/models")},
 		upstream: RouteModels,
 	}
 	anthropicCatalog = catalogFacts{
-		binding:       binding{surface: Anthropic, methods: []string{http.MethodGet, http.MethodHead}, path: "/anthropic/v1/models"},
+		binding:       binding{surface: Anthropic, patterns: getAndHead("/anthropic/v1/models")},
 		upstream:      RouteModels,
 		requiredRoute: RouteAnthropicMessages,
 	}
 	openAICatalog = catalogFacts{
-		binding:       binding{surface: OpenAI, methods: []string{http.MethodGet, http.MethodHead}, path: "/openai/v1/models"},
+		binding:       binding{surface: OpenAI, patterns: getAndHead("/openai/v1/models")},
 		upstream:      RouteModels,
 		requiredRoute: RouteOpenAIResponses,
 	}
@@ -222,6 +244,9 @@ func OpenAIResponsesHTTP() HTTPForward { return HTTPForward{facts: &openAIRespon
 
 // OpenAIChatCompletions returns the canonical OpenAI Chat Completions HTTP contract.
 func OpenAIChatCompletions() HTTPForward { return HTTPForward{facts: &openAIChatCompletions} }
+
+// GoogleInteractions returns the canonical Google Interactions HTTP contract.
+func GoogleInteractions() HTTPForward { return HTTPForward{facts: &googleInteractions} }
 
 // WSForward is the immutable OpenAI Responses WebSocket contract. Its zero value
 // is canonical; no other WebSocket forward is served.

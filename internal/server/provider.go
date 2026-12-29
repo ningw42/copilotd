@@ -12,6 +12,7 @@ import (
 	"github.com/ningw42/copilotd/internal/cache"
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/identity"
+	"github.com/ningw42/copilotd/internal/upstream"
 )
 
 // ImpersonationObserver supplies the non-secret effective headers rendered by
@@ -112,15 +113,15 @@ func newReadyResponse(status string, headers http.Header, statuses []cache.Statu
 }
 
 // authMW gates a Surface endpoint on the inbound API key. The presented key
-// (Authorization: Bearer <k> or x-api-key: <k>) is compared to the configured key
-// in constant time over their SHA-256 digests — fixed length, so no length leak.
+// is compared to the configured key in constant time over their SHA-256
+// digests — fixed length, so no length leak.
 // A missing, empty, or mismatched key yields a provider-shaped 401; the key is
 // never logged. authMW wraps readinessMW, so an unauthenticated caller always
 // gets 401 — never a 503 that would leak readiness state.
 func authMW(apikey string, surface endpoint.Surface, next http.Handler) http.Handler {
 	want := sha256.Sum256([]byte(apikey))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		presented := presentedKey(r)
+		presented := presentedKey(r.Header, surface)
 		got := sha256.Sum256([]byte(presented))
 		if presented == "" || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
 			apierror.Write(w, surface, apierror.Unauthorized, "missing or invalid API key")
@@ -130,16 +131,27 @@ func authMW(apikey string, surface endpoint.Surface, next http.Handler) http.Han
 	})
 }
 
-// presentedKey extracts the inbound API key from either accepted scheme:
-// Authorization: Bearer <k> (scheme case-insensitive) or x-api-key: <k>.
-func presentedKey(r *http.Request) string {
-	if h := r.Header.Get("Authorization"); h != "" {
-		const prefix = "Bearer "
-		if len(h) > len(prefix) && strings.EqualFold(h[:len(prefix)], prefix) {
-			return strings.TrimSpace(h[len(prefix):])
+// presentedKey keeps the original Surfaces' first-header semantics. On
+// Google a Bearer takes precedence over X-Goog-Api-Key even if empty or wrong.
+func presentedKey(header http.Header, surface endpoint.Surface) string {
+	if surface == endpoint.Google {
+		for _, value := range header.Values(upstream.Authorization.String()) {
+			if key, ok := bearerKey(value); ok {
+				return strings.TrimSpace(key)
+			}
 		}
+		return strings.TrimSpace(header.Get(upstream.GoogleAPIKey.String()))
 	}
-	return strings.TrimSpace(r.Header.Get("X-Api-Key"))
+	if key, ok := bearerKey(header.Get(upstream.Authorization.String())); ok && key != "" {
+		return strings.TrimSpace(key)
+	}
+	return strings.TrimSpace(header.Get(upstream.APIKey.String()))
+}
+
+// Return the untrimmed credential so callers can distinguish a bare scheme.
+func bearerKey(value string) (string, bool) {
+	scheme, key, _ := strings.Cut(value, " ")
+	return key, strings.EqualFold(scheme, "Bearer")
 }
 
 // readinessMW gates a Surface endpoint on local identity prerequisites, applied

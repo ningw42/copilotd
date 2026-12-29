@@ -19,19 +19,29 @@ func TestWriteShapesAndStatus(t *testing.T) {
 		anthropic  string // Anthropic error.type
 		openai     string // OpenAI error.type
 		openaiCode string // OpenAI error.code ("" ⇒ expect JSON null)
+		googleCode string // Google error.code
 	}{
-		{Unauthorized, 401, "authentication_error", "invalid_request_error", "invalid_api_key"},
-		{NotReady, 503, "api_error", "api_error", ""},
-		{BackgroundUnsupported, 400, "invalid_request_error", "invalid_request_error", ""},
-		{NotAWebSocketUpgrade, 426, "invalid_request_error", "invalid_request_error", ""},
-		{PayloadTooLarge, 413, "invalid_request_error", "invalid_request_error", ""},
-		{BadGateway, 502, "api_error", "api_error", ""},
-		{GatewayTimeout, 504, "api_error", "api_error", ""},
-		{ShimError, 500, "api_error", "api_error", ""},
-		{InvalidRequest, 400, "invalid_request_error", "invalid_request_error", ""},
+		{Unauthorized, 401, "authentication_error", "invalid_request_error", "invalid_api_key", "authentication"},
+		{NotReady, 503, "api_error", "api_error", "", "service_unavailable"},
+		{BackgroundUnsupported, 400, "invalid_request_error", "invalid_request_error", "", "invalid_request"},
+		{NotAWebSocketUpgrade, 426, "invalid_request_error", "invalid_request_error", "", "invalid_request"},
+		{PayloadTooLarge, 413, "invalid_request_error", "invalid_request_error", "", "invalid_request"},
+		{BadGateway, 502, "api_error", "api_error", "", "api_error"},
+		{GatewayTimeout, 504, "api_error", "api_error", "", "deadline_exceeded"},
+		{ShimError, 500, "api_error", "api_error", "", "api_error"},
+		{InvalidRequest, 400, "invalid_request_error", "invalid_request_error", "", "invalid_request"},
 	}
 
 	for _, tc := range tests {
+		t.Run("google/"+kindName(tc.kind), func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			Write(rec, endpoint.Google, tc.kind, "boom")
+			want := `{"error":{"code":"` + tc.googleCode + `","message":"boom"}}`
+			if rec.Code != tc.wantStatus || rec.Header().Get("Content-Type") != "application/json" || rec.Body.String() != want {
+				t.Errorf("got %d %v %s, want %d JSON %s", rec.Code, rec.Header(), rec.Body.String(), tc.wantStatus, want)
+			}
+		})
+
 		t.Run("anthropic", func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			Write(rec, endpoint.Anthropic, tc.kind, "boom")
@@ -99,6 +109,15 @@ func TestWriteShapesAndStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWriteRejectsUnknownSurface(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Write silently rendered an unknown Surface")
+		}
+	}()
+	Write(httptest.NewRecorder(), endpoint.Surface(99), Unauthorized, "boom")
 }
 
 func TestGitHubCopilotWriteMatchesAnthropicForEveryKind(t *testing.T) {
