@@ -42,9 +42,10 @@ application semantics.
 - Only Routes whose contracts include SSE semantics synthesize terminals; raw
   passthrough Routes terminate post-commit failures without interpreting the
   body.
-- The set of copilotd-originated signals is enumerated exhaustively (the
-  "divergence ledger") and centralized in one package (`internal/apierror`), so the
-  proxy's only divergence from a first-party endpoint stays auditable in one place.
+- The [divergence ledger](../divergence-ledger.md) lists every copilotd-originated
+  signal. `internal/apierror` renders all local HTTP errors and Synthesized
+  terminals. `internal/sse` writes idle keepalive comments, not provider events;
+  the access log identifies them off-band with a nonzero `keepalives` count.
 - The policy binds future shims too: no parity feature may add a wire marker to
   distinguish copilotd's output from Copilot's.
 

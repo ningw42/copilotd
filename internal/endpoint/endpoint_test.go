@@ -17,6 +17,8 @@ type servedContract interface {
 func TestServedEndpointContracts(t *testing.T) {
 	type httpFacts struct {
 		mode                                       SSEMode
+		fallbackField                              string
+		usesKeepalive, hasOptionalTrailer          bool
 		rejectsBackground, streamsOK, streamsError bool
 	}
 	requiredRoute := func(route Route) *Route { return &route }
@@ -38,7 +40,10 @@ func TestServedEndpointContracts(t *testing.T) {
 			wantPatterns: []string{http.MethodPost + " /anthropic/v1/messages"},
 			wantSurface:  Anthropic,
 			wantUpstream: RouteAnthropicMessages,
-			wantHTTP:     &httpFacts{mode: MessagesSSE, streamsOK: true, streamsError: true},
+			wantHTTP: &httpFacts{
+				mode: MessagesSSE, fallbackField: "type",
+				streamsOK: true, streamsError: true,
+			},
 		},
 		{
 			name:         "Anthropic Count Tokens is a JSON-only HTTP forward",
@@ -56,7 +61,10 @@ func TestServedEndpointContracts(t *testing.T) {
 			wantPatterns: []string{http.MethodPost + " /openai/v1/responses"},
 			wantSurface:  OpenAI,
 			wantUpstream: RouteOpenAIResponses,
-			wantHTTP:     &httpFacts{mode: ResponsesSSE, rejectsBackground: true, streamsOK: true, streamsError: true},
+			wantHTTP: &httpFacts{
+				mode: ResponsesSSE, fallbackField: "type", usesKeepalive: true,
+				rejectsBackground: true, streamsOK: true, streamsError: true,
+			},
 		},
 		{
 			name:         "OpenAI Chat Completions is an SSE-capable HTTP forward",
@@ -65,7 +73,7 @@ func TestServedEndpointContracts(t *testing.T) {
 			wantPatterns: []string{http.MethodPost + " /openai/v1/chat/completions"},
 			wantSurface:  OpenAI,
 			wantUpstream: RouteOpenAIChatCompletions,
-			wantHTTP:     &httpFacts{mode: ChatCompletionsSSE, streamsOK: true},
+			wantHTTP:     &httpFacts{mode: ChatCompletionsSSE, usesKeepalive: true, streamsOK: true},
 		},
 		{
 			name:     "Google Interactions is a foreground-only SSE-capable HTTP forward",
@@ -78,7 +86,10 @@ func TestServedEndpointContracts(t *testing.T) {
 			},
 			wantSurface:  Google,
 			wantUpstream: "/interactions",
-			wantHTTP:     &httpFacts{mode: InteractionsSSE, rejectsBackground: true, streamsOK: true},
+			wantHTTP: &httpFacts{
+				mode: InteractionsSSE, fallbackField: "event_type", usesKeepalive: true, hasOptionalTrailer: true,
+				rejectsBackground: true, streamsOK: true,
+			},
 		},
 		{
 			name:         "OpenAI Responses WebSocket is a WebSocket forward",
@@ -153,35 +164,21 @@ func TestServedEndpointContracts(t *testing.T) {
 				t.Fatalf("HTTPForward = %t, want %t", isForward, wantForward)
 			}
 			if isForward {
+				mode := forward.SSEMode()
 				got := httpFacts{
-					mode:              forward.SSEMode(),
-					rejectsBackground: forward.RejectsBackground(),
-					streamsOK:         forward.AllowsSSE(http.StatusOK),
-					streamsError:      forward.AllowsSSE(http.StatusBadRequest),
+					mode:               mode,
+					fallbackField:      mode.FallbackField(),
+					usesKeepalive:      mode.UsesKeepalive(),
+					hasOptionalTrailer: mode.HasOptionalTrailer(),
+					rejectsBackground:  forward.RejectsBackground(),
+					streamsOK:          forward.AllowsSSE(http.StatusOK),
+					streamsError:       forward.AllowsSSE(http.StatusBadRequest),
 				}
 				if got != *tc.wantHTTP {
 					t.Errorf("HTTP facts = %+v, want %+v", got, *tc.wantHTTP)
 				}
 			}
 		})
-	}
-}
-
-func TestStreamDialectPolicy(t *testing.T) {
-	for _, tc := range []struct {
-		mode      SSEMode
-		field     string
-		keepalive bool
-	}{
-		{NeverSSE, "", false},
-		{MessagesSSE, "type", false},
-		{ResponsesSSE, "type", true},
-		{ChatCompletionsSSE, "", true},
-		{InteractionsSSE, "event_type", true},
-	} {
-		if tc.mode.FallbackField() != tc.field || tc.mode.UsesKeepalive() != tc.keepalive {
-			t.Errorf("mode %d: fallback=%q keepalive=%t, want %q/%t", tc.mode, tc.mode.FallbackField(), tc.mode.UsesKeepalive(), tc.field, tc.keepalive)
-		}
 	}
 }
 

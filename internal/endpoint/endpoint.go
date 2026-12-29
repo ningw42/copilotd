@@ -77,8 +77,8 @@ func (m SSEMode) UsesKeepalive() bool {
 	return m == ResponsesSSE || m == ChatCompletionsSSE || m == InteractionsSSE
 }
 
-// HasOptionalTrailer reports whether frames may follow a Terminal event
-// even beyond the next keepalive interval.
+// HasOptionalTrailer reports whether the dialect defines an optional trailer
+// after its Terminal event.
 func (m SSEMode) HasOptionalTrailer() bool { return m == InteractionsSSE }
 
 // IsTerminalEventName reports whether this dialect identifies a terminal event by this name.

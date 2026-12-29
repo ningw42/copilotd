@@ -29,6 +29,7 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 		name, path, query, revision string
 		request, reply, contentType string
 		status                      int
+		wantStream                  bool
 	}{
 		{
 			name: "signed steps without an interaction ID", path: googleV1, query: "?alt=sse", revision: "2026-05-20",
@@ -58,7 +59,7 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 				"event: step.delta\ndata: " + `{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"{\"file\":\"a\"}"}}` + "\n\n" +
 				"event: step.stop\ndata: " + `{"event_type":"step.stop","index":1}` + "\n\n" +
 				"event: interaction.completed\ndata: " + `{"event_type":"interaction.completed","interaction":{"id":"","status":"requires_action"}}` + "\n\nevent: done\ndata: [DONE]\n\n",
-			contentType: "text/event-stream", status: 200,
+			contentType: "text/event-stream", status: http.StatusCreated, wantStream: true,
 		},
 		{
 			name: "Pi stateless tool replay", path: googleQuota,
@@ -67,7 +68,7 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 				"event: step.delta\ndata: " + `{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"ok"},"unknown":1.00}` + "\n\n" +
 				"event: step.stop\ndata: " + `{"event_type":"step.stop","index":0}` + "\n\n" +
 				"event: interaction.completed\ndata: " + `{"event_type":"interaction.completed","interaction":{"status":"completed"}}` + "\n\n",
-			contentType: "text/event-stream", status: 200,
+			contentType: "text/event-stream", status: 200, wantStream: true,
 		},
 		{name: "upstream rejects storage", path: googleV1, request: `{ "store": true }`, reply: upstreamError, status: 400},
 		{name: "upstream rejects state with mislabeled error", path: googleBeta, request: `{"previous_interaction_id":"old"}`, reply: upstreamError, contentType: "text/event-stream", status: 400},
@@ -118,7 +119,7 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 				t.Fatalf("got %d %s %q, want %d %s %q", resp.StatusCode, resp.Header.Get("Content-Type"), body, tc.status, tc.contentType, tc.reply)
 			}
 			line := logs.await(t, "msg=access", "surface=google", `inbound="POST `+tc.path+`"`)
-			if tc.contentType == "text/event-stream" && strings.Contains(line, "outcome=clean") != (tc.status == 200) {
+			if strings.Contains(line, "outcome=") != tc.wantStream || tc.wantStream && !strings.Contains(line, "outcome=clean") {
 				t.Errorf("unexpected streaming classification: %s", line)
 			}
 		})

@@ -2022,6 +2022,8 @@ func TestGoogleStreamTerminals(t *testing.T) {
 		{"optional trailer", completed + done, "", sse.OutcomeClean, 0},
 		{"upstream error", "event: error\ndata: {\"event_type\":\"error\"}\n\n", "", sse.OutcomeClean, 0},
 		{"empty event", "event:\ndata: {\"event_type\":\"interaction.completed\"}\n\n", "", sse.OutcomeClean, 1},
+		{"bare event resets delta", "event: step.delta\nevent\ndata: {\"event_type\":\"interaction.completed\"}\n\n", "", sse.OutcomeClean, 1},
+		{"bare event resets terminal", "event: interaction.completed\nevent\ndata: {\"event_type\":\"step.delta\"}\n\n", truncated, sse.OutcomeSynthesized, 1},
 		{"not data.type", "data: {\"type\":\"error\"}\n\n", truncated, sse.OutcomeSynthesized, 1},
 		{"trailer alone", done, truncated, sse.OutcomeSynthesized, 0},
 		{"data alone", "data: [DONE]\n\n", truncated, sse.OutcomeSynthesized, 1},

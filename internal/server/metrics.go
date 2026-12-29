@@ -21,21 +21,20 @@ var streamSurfaces = [...]string{
 	endpoint.Google.String(),
 }
 
-const (
-	streamOutcomeCleanIndex = iota
-	streamOutcomeSynthesizedIndex
-	streamOutcomeStallIndex
-	streamOutcomeClientCancelIndex
-	streamOutcomeUpstreamErrorIndex
-	streamOutcomeShimErrorIndex
-	streamOutcomeCount
-)
+var streamOutcomes = [...]sse.Outcome{
+	sse.OutcomeClean,
+	sse.OutcomeSynthesized,
+	sse.OutcomeStall,
+	sse.OutcomeClientCancel,
+	sse.OutcomeUpstreamError,
+	sse.OutcomeShimError,
+}
 
 // StreamOutcomeCounter is the zero-dependency metrics backend used until a
 // process-wide exporter is selected. Its fixed arrays enforce bounded labels.
 type StreamOutcomeCounter struct {
 	mu     sync.RWMutex
-	counts [len(streamSurfaces)][streamOutcomeCount]uint64
+	counts [len(streamSurfaces)][len(streamOutcomes)]uint64
 }
 
 // NewStreamOutcomeCounter returns an empty terminal-outcome counter.
@@ -66,26 +65,8 @@ func (c *StreamOutcomeCounter) Count(surface string, outcome sse.Outcome) uint64
 
 func streamOutcomeIndexes(surface string, outcome sse.Outcome) (surfaceIndex, outcomeIndex int, ok bool) {
 	surfaceIndex = slices.Index(streamSurfaces[:], surface)
-	if surfaceIndex < 0 {
-		return 0, 0, false
-	}
-	switch outcome {
-	case sse.OutcomeClean:
-		outcomeIndex = streamOutcomeCleanIndex
-	case sse.OutcomeSynthesized:
-		outcomeIndex = streamOutcomeSynthesizedIndex
-	case sse.OutcomeStall:
-		outcomeIndex = streamOutcomeStallIndex
-	case sse.OutcomeClientCancel:
-		outcomeIndex = streamOutcomeClientCancelIndex
-	case sse.OutcomeUpstreamError:
-		outcomeIndex = streamOutcomeUpstreamErrorIndex
-	case sse.OutcomeShimError:
-		outcomeIndex = streamOutcomeShimErrorIndex
-	default:
-		return 0, 0, false
-	}
-	return surfaceIndex, outcomeIndex, true
+	outcomeIndex = slices.Index(streamOutcomes[:], outcome)
+	return surfaceIndex, outcomeIndex, surfaceIndex >= 0 && outcomeIndex >= 0
 }
 
 const (

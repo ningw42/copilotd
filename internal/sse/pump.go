@@ -86,7 +86,6 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 		clock = RealClock{}
 	}
 	writer := NewWriter(dst, policy.WriteTimeout, clock.Now)
-	controller := http.NewResponseController(writer)
 	var stall Timer
 	var stallC <-chan time.Time
 	if policy.IdleTimeout > 0 {
@@ -148,20 +147,22 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 		result.Fallbacks = fallbacks
 		if policy.AwaitTrailer && result.Outcome == OutcomeClean {
 			// net/http still has to write the final HTTP chunk on handler return.
-			_ = controller.SetWriteDeadline(clock.Now().Add(policy.WriteTimeout))
+			_ = writer.renewDeadline()
 		}
 	}()
 
+	write := func(p []byte) bool {
+		if err := writer.writeAndFlush(p); err != nil {
+			result.Outcome = OutcomeClientCancel
+			return false
+		}
+		return true
+	}
 	sawTerminal := false
 	// Return false when the stream is finished (disconnect or data-only terminal event).
 	writeFrames := func(frames []Frame) bool {
 		for _, frame := range frames {
-			if _, err := writer.Write(frame.Raw); err != nil {
-				result.Outcome = OutcomeClientCancel
-				return false
-			}
-			if err := controller.Flush(); err != nil {
-				result.Outcome = OutcomeClientCancel
+			if !write(frame.Raw) {
 				return false
 			}
 			result.Frames++
@@ -175,12 +176,6 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 			}
 			if sawTerminal && policy.AwaitTrailer {
 				keepaliveC = nil
-				// The wait for a trailer or EOF may outlast this completed write.
-				// Don't let its deadline expire while no writes are in progress.
-				if err := controller.SetWriteDeadline(time.Time{}); err != nil {
-					result.Outcome = OutcomeClientCancel
-					return false
-				}
 			} else if keepalive != nil {
 				resetTimer(keepalive, policy.KeepaliveInterval)
 			}
@@ -200,12 +195,7 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 		logger.WarnContext(ctx, "suppressed post-terminal shim error", slog.String(logging.StageKey, "transform"))
 	}
 	writeKeepalive := func() bool {
-		if _, err := writer.Write([]byte(":\n\n")); err != nil {
-			result.Outcome = OutcomeClientCancel
-			return false
-		}
-		if err := controller.Flush(); err != nil {
-			result.Outcome = OutcomeClientCancel
+		if !write([]byte(":\n\n")) {
 			return false
 		}
 		result.Keepalives++

@@ -69,9 +69,10 @@ func eventType(raw []byte) string {
 			end = len(raw)
 		}
 		line := bytes.TrimSuffix(raw[:end], []byte("\r"))
-		if value, ok := bytes.CutPrefix(line, []byte("event:")); ok {
-			value = bytes.TrimPrefix(value, []byte(" "))
-			eventType = string(value)
+		// A bare field has an empty value, so a final "event" resets the name.
+		field, value, _ := bytes.Cut(line, []byte(":"))
+		if string(field) == "event" {
+			eventType = string(bytes.TrimPrefix(value, []byte(" ")))
 		}
 		if end == len(raw) {
 			break

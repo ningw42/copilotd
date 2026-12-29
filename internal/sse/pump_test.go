@@ -797,6 +797,26 @@ func TestPumpSetWriteDeadlineFailureIsClientCancelWithNoWireOutput(t *testing.T)
 	}
 }
 
+func TestPumpFlushedTerminalStaysCleanWhenDeadlineRenewalFails(t *testing.T) {
+	const terminal = "event: interaction.completed\ndata: {}\n\n"
+	dst := &deadlineResponseWriter{header: make(http.Header)}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := Pump(ctx, cancel, io.NopCloser(strings.NewReader(terminal)), dst, discardLogger(), Policy{
+		AwaitTrailer: true,
+		WriteTimeout: time.Second,
+		Terminal: func(name string) bool {
+			// The frame has already reached the client. No further upstream
+			// frames arrive, so there is no failed downstream write.
+			dst.deadlineErr = errors.New("cannot set another deadline")
+			return name == "interaction.completed"
+		},
+	}, nil)
+	if result.Outcome != OutcomeClean || dst.flushes != 1 || string(dst.written) != terminal {
+		t.Errorf("result=%+v flushes=%d body=%q, want one flushed terminal and clean EOF", result, dst.flushes, dst.written)
+	}
+}
+
 func TestPumpExceededWriteDeadlineIsClientCancelWithNoWireOutput(t *testing.T) {
 	body := newBlockingAfterFrameBody("event: message_start\ndata: {}\n\n")
 	dst := &deadlineResponseWriter{
