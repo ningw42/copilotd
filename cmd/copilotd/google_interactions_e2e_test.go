@@ -149,9 +149,57 @@ func TestGoogleInteractionsAdmission(t *testing.T) {
 	}
 }
 
+// Responses and Interactions only reject a final boolean true. Everything
+// else, including malformed JSON, must reach Copilot byte-for-byte.
+func TestForegroundOnlyRequests(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.Copy(w, r.Body)
+	}))
+	t.Cleanup(upstream.Close)
+	base := startPhase4Lifecycle(t, lifecycleConfig("fixture-oauth"), newPhase4ExchangeStub(t, upstream.URL), discardLogger(t))
+	for _, ep := range []struct {
+		path, message string
+	}{
+		{googleV1, "background interactions are not supported"},
+		{"/openai/v1/responses", "background responses are not supported"},
+	} {
+		for _, tc := range []struct {
+			name, body string
+			reject     bool
+		}{
+			{"last value true", `{"background":"off","background": true }`, true},
+			{"last value non-boolean", `{"background":true,"background":"off"}`, false},
+			{"quoted true", `{"background":"true"}`, false},
+			{"invalid UTF-8", `{"input":"` + "\xff" + `","background":true}`, false},
+			{"escaped lone surrogate", `{"input":"\uD800","background":true}`, true},
+			{"case variant", `{"Background":true}`, ep.path == "/openai/v1/responses"},
+		} {
+			t.Run(strings.TrimPrefix(ep.path, "/")+"/"+tc.name, func(t *testing.T) {
+				resp, body := doPhase4Request(t, nil, "POST", base+ep.path, strings.NewReader(tc.body), func(r *http.Request) {
+					r.Header.Set("Authorization", "Bearer "+testAPIKey)
+				})
+				if tc.reject {
+					if resp.StatusCode != 400 || !strings.Contains(string(body), `"message":"`+ep.message+`"`) {
+						t.Errorf("got %d %q, want 400 with %q", resp.StatusCode, body, ep.message)
+					}
+				} else if resp.StatusCode != 200 || string(body) != tc.body {
+					t.Errorf("got %d %q, want 200 with verbatim %q", resp.StatusCode, body, tc.body)
+				}
+			})
+		}
+	}
+}
+
 // Each hook leaves its order on the wire, so the test needs no shared
 // recorder or access to the live registry.
 type interactionProbe struct{ name string }
+
+var (
+	_ shim.RequestTransformer  = interactionProbe{}
+	_ shim.PreludeTransformer  = interactionProbe{}
+	_ shim.BufferedTransformer = interactionProbe{}
+)
 
 func (p interactionProbe) TransformRequest(_ context.Context, req *shim.Request) error {
 	req.Header.Set("X-Request-Order", req.Header.Get("X-Request-Order")+p.name)
@@ -240,16 +288,7 @@ func TestGoogleInteractionsUnmetered(t *testing.T) {
 		}
 	}
 	// Wait for the later control Turn, not a transient empty report.
-	got := waitForUsageReport(t, base, report.Query{Surface: "all", Timezone: "UTC"}, func(r report.Report) bool {
-		if r.OpenAI != nil {
-			for _, model := range r.OpenAI.Models {
-				if model.Model == "meter-control" {
-					return true
-				}
-			}
-		}
-		return false
-	})
+	got := waitForUsageReport(t, base, report.Query{Surface: "all", Timezone: "UTC"}, hasMeterControl)
 	if got.OpenAI.Total.Turns != 1 || got.Anthropic == nil || got.Anthropic.Total.Turns != 0 {
 		t.Errorf("expected only the control Turn, got %+v", got)
 	}

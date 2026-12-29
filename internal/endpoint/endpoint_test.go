@@ -178,6 +178,7 @@ func TestCanonicalAccessorsResolveToOnePackageFactsRecordPerOperation(t *testing
 		{name: "OpenAI Chat Completions", got: OpenAIChatCompletions().resolved(), want: &openAIChatCompletions},
 		{name: "OpenAI Responses HTTP", got: OpenAIResponsesHTTP().resolved(), want: &openAIResponsesHTTP},
 		{name: "OpenAI Responses WebSocket", got: OpenAIResponsesWS().resolved(), want: &openAIResponsesWS},
+		{name: "Google Interactions", got: GoogleInteractions().resolved(), want: &googleInteractions},
 		{name: "Models", got: Models().resolved(), want: &models},
 		{name: "Anthropic Catalog", got: AnthropicCatalog().resolved(), want: &anthropicCatalog},
 		{name: "OpenAI Catalog", got: OpenAICatalog().resolved(), want: &openAICatalog},

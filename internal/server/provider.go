@@ -148,7 +148,7 @@ func presentedKey(header http.Header, surface endpoint.Surface) string {
 	return strings.TrimSpace(header.Get(upstream.APIKey.String()))
 }
 
-// Return the untrimmed credential so callers can distinguish a bare scheme.
+// bearerKey returns the untrimmed API key so callers can distinguish a bare scheme.
 func bearerKey(value string) (string, bool) {
 	scheme, key, _ := strings.Cut(value, " ")
 	return key, strings.EqualFold(scheme, "Bearer")

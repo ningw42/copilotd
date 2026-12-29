@@ -166,16 +166,7 @@ func TestChatCompletionsShimScope(t *testing.T) {
 	}
 	// Once the later Responses Turn is visible, the writer has drained any
 	// earlier Chat observations. Only the control should be in the report.
-	got := waitForUsageReport(t, base, report.Query{Surface: "openai", Timezone: "UTC"}, func(r report.Report) bool {
-		if r.OpenAI != nil {
-			for _, m := range r.OpenAI.Models {
-				if m.Model == "meter-control" {
-					return true
-				}
-			}
-		}
-		return false
-	})
+	got := waitForUsageReport(t, base, report.Query{Surface: "openai", Timezone: "UTC"}, hasMeterControl)
 	if got.OpenAI.Total.Turns != 1 {
 		t.Fatalf("OpenAI report includes Chat: %+v", got.OpenAI.Models)
 	}
