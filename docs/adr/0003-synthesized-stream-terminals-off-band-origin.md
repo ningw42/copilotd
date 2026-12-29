@@ -49,3 +49,25 @@ application semantics.
   distinguish copilotd's output from Copilot's.
 
 See `docs/design/2026-07-15-phase-2-sse-streaming-engine-design.md` §7.
+
+## Addendum: Google Interactions
+
+Only `2xx text/event-stream` responses enter the Interactions pump. A named
+`interaction.completed` is a Terminal event regardless of `interaction.status`
+(including `requires_action`, `incomplete` or `failed`), as is `error`. Stop idle
+comments but drain to EOF under the upstream idle bound: an optional `event: done`
+/ `data: [DONE]` trailer passes through. Unlike Chat, `[DONE]` alone does not
+complete the stream; EOF after it alone still signals truncation.
+
+Before a Terminal event, a stall produces `gateway_timeout`; truncation,
+upstream read failure or a Shim panic produces `api_error`. The Synthesized
+terminal is a named `error` with mandatory JSON `event_type` for clients that
+dispatch on the payload:
+
+```text
+event: error
+data: {"event_type":"error","error":{"code":"api_error","message":"copilotd: upstream stream failed"}}
+
+```
+
+Origin remains off-band. No second terminal follows an upstream Terminal event.

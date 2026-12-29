@@ -1,9 +1,9 @@
 # copilotd
 
 copilotd is a single-binary proxy that serves Anthropic Messages, OpenAI Responses,
-and OpenAI Chat Completions off a GitHub Copilot subscription. This glossary fixes the
-vocabulary — above all the credential-like things, whose confusion is the
-project's chief hazard.
+OpenAI Chat Completions, and Google Gemini Interactions off a GitHub Copilot
+subscription. This glossary fixes the vocabulary — above all the credential-like
+things, whose confusion is the project's chief hazard.
 
 ## Language
 
@@ -11,8 +11,9 @@ project's chief hazard.
 
 **API key**:
 The inbound secret an operator invents and clients present to copilotd (as
-`Authorization: Bearer` or `x-api-key`). Gates copilotd's forwarded and Catalog
-Endpoints; never sent upstream.
+`Authorization: Bearer` on every Surface, or `x-goog-api-key` on Google and
+`x-api-key` elsewhere). Gates copilotd's forwarded and Catalog Endpoints;
+never sent upstream. A Google `key` query parameter is rejected, not a credential.
 _Avoid_: managed token, token (unqualified)
 
 **GitHub OAuth token**:
@@ -65,9 +66,9 @@ exchange.
 ### Surfaces & forwarding
 
 **Surface**:
-One of the three inbound API dialects copilotd serves — the Anthropic surface
-(`/anthropic/...`), the OpenAI surface (`/openai/...`), and the GitHub Copilot
-surface (initially `/models`). Each endpoint forwards only to its matching
+One of the four inbound API dialects copilotd serves — Anthropic
+(`/anthropic/...`), OpenAI (`/openai/...`), Google (`/google/...`), and GitHub
+Copilot (`/models`). Each endpoint forwards only to its matching
 upstream Surface and Route; never cross-translated.
 The `Surface` type lives in `internal/endpoint`; error rendering (`apierror`)
 and the other consumers depend on it, not the reverse.
@@ -75,8 +76,9 @@ _Avoid_: provider, endpoint (unqualified)
 
 **Route**:
 The registered upstream path a Surface exposes — `/v1/messages`,
-`/v1/messages/count_tokens`, `/responses`, `/chat/completions`, or `/models`. Unique within a Surface,
-not assumed globally unique (a later Surface may reuse a path).
+`/v1/messages/count_tokens`, `/responses`, `/chat/completions`, `/interactions`, or
+`/models`. Unique within a Surface, not assumed globally unique (a later Surface
+may reuse a path).
 Modeled as the single `endpoint.Route` type, shared by HTTP forwarding, catalog
 required-route membership, and shim dispatch; the earlier separate `shim.Route`
 and `catalog.Route` types are removed.
@@ -337,15 +339,16 @@ _Avoid_: snapshot (unqualified) where ambiguous.
 
 **Terminal event**:
 The event that legitimately ends an SSE stream — Anthropic `message_stop`; OpenAI Responses
-`response.completed` / `response.failed` / `response.incomplete` (an upstream
-`error` event also ends these named-event streams). The Chat Completions terminal
-event is identified by its single data field with value `[DONE]`, not by name.
+`response.completed` / `response.failed` / `response.incomplete`; Google Interactions
+`interaction.completed` regardless of interaction status. An upstream `error`
+also ends these named-event streams. A single `data: [DONE]` identifies the
+Chat Completions terminal event, but is only an optional trailer for Interactions.
 copilotd detects the terminal event to distinguish a clean end from truncation.
 _Avoid_: end event, stop event, final event
 
 **copilotd-originated signal**:
-Any response copilotd itself produces rather than forwards from Copilot — the
-auth/readiness/limit errors and the synthesized stream terminals. The **Fabrication**
+A response or stream output copilotd produces rather than forwards from Copilot —
+local errors, Synthesized terminals and idle SSE comments. The **Fabrication**
 kind of divergence: information copilotd puts on the wire with no upstream basis.
 Enumerated in the divergence ledger and identified off-band (request-id, logs), never
 by a field on the wire. It is the only divergence that *fabricates* on the wire — not
@@ -384,8 +387,8 @@ _Avoid_: cataloguing individual divergences here — that is the ledger doc's jo
 
 **Fabrication**:
 A divergence that puts information on the wire with **no upstream basis** — the
-copilotd-originated signals (auth/readiness/limit errors, synthesized stream
-terminals). The bright line the shim policy invariant forbids crossing: "must not
+copilotd-originated signals (local errors, Synthesized terminals and idle SSE
+comments). The bright line the shim policy invariant forbids crossing: "must not
 fabricate information without an upstream basis."
 
 **Alteration**:

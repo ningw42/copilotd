@@ -10,7 +10,7 @@ func (c *counter) increment()    { c.count.Add(1) }
 func (c *counter) value() uint64 { return c.count.Load() }
 
 // FallbackCounter records frames whose type identification had to fall back
-// from an absent or empty event line to the data.type path.
+// from an absent or empty event line to the JSON fallback path.
 type FallbackCounter struct {
 	counter counter
 }
@@ -18,7 +18,7 @@ type FallbackCounter struct {
 // NewFallbackCounter returns an empty fallback-fired counter.
 func NewFallbackCounter() *FallbackCounter { return &FallbackCounter{} }
 
-// Increment records one use of the data.type fallback path.
+// Increment records one use of the JSON fallback path.
 func (c *FallbackCounter) Increment() { c.counter.increment() }
 
 // Count returns the number of fallback attempts observed so far.

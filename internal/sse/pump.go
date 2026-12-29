@@ -36,11 +36,12 @@ type FrameTransformer interface {
 // Result is the request-level summary returned by Pump. Frames counts
 // successfully written client-facing frames; synthesized frames are not
 // transformer output and are therefore not included. Fallbacks counts upstream
-// frames classified via data.type because their event line was absent or empty.
+// frames classified via the JSON fallback because their event line was absent or empty.
 type Result struct {
-	Outcome   Outcome
-	Frames    int
-	Fallbacks int
+	Outcome    Outcome
+	Frames     int
+	Fallbacks  int
+	Keepalives int // Injected comments flushed downstream, never upstream frames.
 }
 
 // Policy supplies the Endpoint-specific decisions while Pump owns only stream
@@ -50,6 +51,12 @@ type Policy struct {
 	// TerminalData is the single data field value that identifies a data-only
 	// terminal event. Flush it and close immediately, without awaiting EOF.
 	TerminalData string
+	// FallbackField selects a top-level JSON field for unnamed frames on
+	// named-event streams. Empty defaults to "type".
+	FallbackField string
+	// AwaitTrailer waits for optional trailing frames until EOF or stall,
+	// instead of closing on the next idle keepalive tick.
+	AwaitTrailer bool
 	Terminal     func(eventType string) bool
 	RenderError  func(http.ResponseWriter, Outcome) error
 	WriteTimeout time.Duration
@@ -113,6 +120,7 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 		}
 	})
 	reader.dataOnly = policy.TerminalData != ""
+	reader.fallbackField = policy.FallbackField
 	go func() {
 		defer close(readerExited)
 		defer close(reads)
@@ -138,6 +146,10 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 		_ = body.Close()
 		<-readerExited
 		result.Fallbacks = fallbacks
+		if policy.AwaitTrailer && result.Outcome == OutcomeClean {
+			// net/http still has to write the final HTTP chunk on handler return.
+			_ = controller.SetWriteDeadline(clock.Now().Add(policy.WriteTimeout))
+		}
 	}()
 
 	sawTerminal := false
@@ -161,7 +173,15 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 			} else if policy.Terminal(frame.Type) {
 				sawTerminal = true
 			}
-			if keepalive != nil {
+			if sawTerminal && policy.AwaitTrailer {
+				keepaliveC = nil
+				// The wait for a trailer or EOF may outlast this completed write.
+				// Don't let its deadline expire while no writes are in progress.
+				if err := controller.SetWriteDeadline(time.Time{}); err != nil {
+					result.Outcome = OutcomeClientCancel
+					return false
+				}
+			} else if keepalive != nil {
 				resetTimer(keepalive, policy.KeepaliveInterval)
 			}
 		}
@@ -188,6 +208,7 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 			result.Outcome = OutcomeClientCancel
 			return false
 		}
+		result.Keepalives++
 		resetTimer(keepalive, policy.KeepaliveInterval)
 		return true
 	}

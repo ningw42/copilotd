@@ -145,6 +145,9 @@ func TestReaderEmptyEventAndNeitherCasesUseFallback(t *testing.T) {
 		want string
 	}{
 		{name: "empty event uses data type", raw: "event:\ndata: {\"type\":\"response.created\"}\n\n", want: "response.created"},
+		{name: "legacy type casing", raw: "data: {\"Type\":\"response.completed\"}\n\n", want: "response.completed"},
+		{name: "legacy null after string", raw: "data: {\"type\":\"message_stop\",\"type\":null}\n\n", want: "message_stop"},
+		{name: "no event_type fallback", raw: "data: {\"event_type\":\"error\"}\n\n", want: "message"},
 		{name: "comment frame", raw: ": upstream keepalive\n\n", want: "message"},
 		{name: "non JSON data", raw: "data: [DONE]\n\n", want: "message"},
 		{name: "absent data", raw: "id: opaque\n\n", want: "message"},

@@ -165,6 +165,36 @@ func TestRejectCarriesKindAndMessageAsAnError(t *testing.T) {
 	}
 }
 
+func TestWriteStreamErrorInteractions(t *testing.T) {
+	for _, tc := range []struct {
+		reason        StreamReason
+		code, message string
+	}{
+		{StreamEnded, "api_error", "upstream stream ended before a terminal event"},
+		{StreamFailed, "api_error", "upstream stream failed"},
+		{StreamStalled, "gateway_timeout", "upstream stream stalled"},
+		{StreamShimFailed, "api_error", "shim failed"},
+	} {
+		rec := httptest.NewRecorder()
+		if err := WriteStreamError(rec, endpoint.GoogleInteractions(), tc.reason); err != nil {
+			t.Fatal(err)
+		}
+		want := "event: error\ndata: " + `{"event_type":"error","error":{"code":"` + tc.code + `","message":"copilotd: ` + tc.message + `"}}` + "\n\n"
+		if !rec.Flushed || rec.Body.String() != want {
+			t.Errorf("reason %d: flushed=%t body=%q, want flushed %q", tc.reason, rec.Flushed, rec.Body, want)
+		}
+	}
+}
+
+func TestWriteStreamErrorRejectsNonStreamingEndpoint(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("WriteStreamError silently rendered a non-streaming Endpoint")
+		}
+	}()
+	WriteStreamError(httptest.NewRecorder(), endpoint.AnthropicCountTokens(), StreamFailed)
+}
+
 func TestWriteStreamErrorAnthropicEnded(t *testing.T) {
 	rec := httptest.NewRecorder()
 

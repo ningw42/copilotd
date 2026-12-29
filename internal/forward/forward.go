@@ -300,10 +300,11 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.
 		policy.SuppressedShimErrors = f.suppressedShimErrors
 		result := sse.Pump(responseCtx, cancel, resp.Body, w, f.sseLogger, policy, chain.StreamAdapter(responseCtx, f.shimMonitor))
 		requestsummary.RecordStream(r.Context(), requestsummary.StreamResult{
-			Surface:   ep.Surface().String(),
-			Outcome:   result.Outcome,
-			Frames:    result.Frames,
-			Fallbacks: result.Fallbacks,
+			Surface:    ep.Surface().String(),
+			Outcome:    result.Outcome,
+			Frames:     result.Frames,
+			Fallbacks:  result.Fallbacks,
+			Keepalives: result.Keepalives,
 		})
 		return
 	}
@@ -340,14 +341,15 @@ func isEventStream(contentType string) bool {
 }
 
 func streamPolicy(ep endpoint.HTTPForward, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, clock sse.Clock, onFallback func()) sse.Policy {
-	surface := ep.Surface()
-	keepaliveInterval := time.Duration(0)
-	if surface == endpoint.OpenAI {
-		keepaliveInterval = streamKeepaliveInterval
+	mode := ep.SSEMode()
+	if !mode.UsesKeepalive() {
+		streamKeepaliveInterval = 0
 	}
 	return sse.Policy{
-		Terminal:     ep.SSEMode().IsTerminalEventName,
-		TerminalData: ep.SSEMode().TerminalData(),
+		Terminal:      mode.IsTerminalEventName,
+		TerminalData:  mode.TerminalData(),
+		FallbackField: mode.FallbackField(),
+		AwaitTrailer:  mode.HasOptionalTrailer(),
 		RenderError: func(w http.ResponseWriter, outcome sse.Outcome) error {
 			reason := apierror.StreamEnded
 			switch outcome {
@@ -362,7 +364,7 @@ func streamPolicy(ep endpoint.HTTPForward, writeTimeout, streamIdleTimeout, stre
 		},
 		WriteTimeout:      writeTimeout,
 		IdleTimeout:       streamIdleTimeout,
-		KeepaliveInterval: keepaliveInterval,
+		KeepaliveInterval: streamKeepaliveInterval,
 		Clock:             clock,
 		OnFallback:        onFallback,
 	}

@@ -56,10 +56,11 @@ type Binding struct {
 
 // StreamResult contains the bounded completion facts from one SSE pump.
 type StreamResult struct {
-	Surface   string
-	Outcome   sse.Outcome
-	Frames    int
-	Fallbacks int
+	Surface    string
+	Outcome    sse.Outcome
+	Frames     int
+	Fallbacks  int
+	Keepalives int
 }
 
 const (
@@ -313,6 +314,9 @@ func (s *Summary) Finish(response ResponseResult) Publication {
 			slog.Int(logging.FramesKey, stream.Frames),
 			slog.Int(logging.FallbacksKey, stream.Fallbacks),
 		)
+		if stream.Keepalives > 0 {
+			attrs = append(attrs, slog.Int(logging.KeepalivesKey, stream.Keepalives))
+		}
 	}
 	if s.hasCatalogShape {
 		attrs = append(attrs, slog.String(logging.CatalogShapeKey, s.catalogShape))

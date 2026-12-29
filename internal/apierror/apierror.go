@@ -108,8 +108,19 @@ func WriteStreamError(w http.ResponseWriter, ep endpoint.HTTPForward, reason Str
 		b.Type = "error"
 		b.Message = streamMessages[reason]
 		payload, _ = json.Marshal(b)
-	default: // MessagesSSE; the Forwarder admits only SSE-capable Endpoints here.
+	case endpoint.InteractionsSSE:
+		var b googleStreamError
+		b.EventType = "error"
+		b.Error.Code = "api_error"
+		if reason == StreamStalled {
+			b.Error.Code = "gateway_timeout"
+		}
+		b.Error.Message = streamMessages[reason]
+		payload, _ = json.Marshal(b)
+	case endpoint.MessagesSSE:
 		payload = body(endpoint.Anthropic, entry{anthropicType: "api_error"}, streamMessages[reason])
+	default:
+		panic("apierror: unhandled SSEMode")
 	}
 	if _, err := w.Write(append(append([]byte(prefix), payload...), '\n', '\n')); err != nil {
 		return err
@@ -155,6 +166,11 @@ func body(surface endpoint.Surface, e entry, msg string) []byte {
 	default:
 		panic("apierror: unhandled Surface")
 	}
+}
+
+type googleStreamError struct {
+	EventType string `json:"event_type"`
+	googleError
 }
 
 type googleError struct {

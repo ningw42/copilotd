@@ -68,7 +68,7 @@ func TestServedEndpointContracts(t *testing.T) {
 			wantHTTP:     &httpFacts{mode: ChatCompletionsSSE, streamsOK: true},
 		},
 		{
-			name:     "Google Interactions is a foreground-only JSON HTTP forward",
+			name:     "Google Interactions is a foreground-only SSE-capable HTTP forward",
 			contract: GoogleInteractions(),
 			wantKind: reflect.TypeOf(HTTPForward{}),
 			wantPatterns: []string{
@@ -78,7 +78,7 @@ func TestServedEndpointContracts(t *testing.T) {
 			},
 			wantSurface:  Google,
 			wantUpstream: "/interactions",
-			wantHTTP:     &httpFacts{mode: NeverSSE, rejectsBackground: true},
+			wantHTTP:     &httpFacts{mode: InteractionsSSE, rejectsBackground: true, streamsOK: true},
 		},
 		{
 			name:         "OpenAI Responses WebSocket is a WebSocket forward",
@@ -164,6 +164,43 @@ func TestServedEndpointContracts(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStreamDialectPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		mode      SSEMode
+		field     string
+		keepalive bool
+	}{
+		{NeverSSE, "", false},
+		{MessagesSSE, "type", false},
+		{ResponsesSSE, "type", true},
+		{ChatCompletionsSSE, "", true},
+		{InteractionsSSE, "event_type", true},
+	} {
+		if tc.mode.FallbackField() != tc.field || tc.mode.UsesKeepalive() != tc.keepalive {
+			t.Errorf("mode %d: fallback=%q keepalive=%t, want %q/%t", tc.mode, tc.mode.FallbackField(), tc.mode.UsesKeepalive(), tc.field, tc.keepalive)
+		}
+	}
+}
+
+func TestInteractionsStreamBoundaries(t *testing.T) {
+	ep := GoogleInteractions()
+	if ep.AllowsSSE(199) || !ep.AllowsSSE(200) || !ep.AllowsSSE(299) || ep.AllowsSSE(300) {
+		t.Error("Interactions must stream only 2xx responses")
+	}
+	mode := ep.SSEMode()
+	if mode.TerminalData() != "" {
+		t.Error("Interactions has no data-only terminal")
+	}
+	for name, want := range map[string]bool{
+		"interaction.completed": true, "error": true,
+		"interaction.failed": false, "step.stop": false, "response.completed": false, "done": false, "": false,
+	} {
+		if mode.IsTerminalEventName(name) != want {
+			t.Errorf("terminal %q: want %t", name, want)
+		}
 	}
 }
 
