@@ -36,11 +36,12 @@ type FrameTransformer interface {
 // Result is the request-level summary returned by Pump. Frames counts
 // successfully written client-facing frames; synthesized frames are not
 // transformer output and are therefore not included. Fallbacks counts upstream
-// frames classified via data.type because their event line was absent or empty.
+// frames classified via the JSON fallback because their event line was absent or empty.
 type Result struct {
-	Outcome   Outcome
-	Frames    int
-	Fallbacks int
+	Outcome    Outcome
+	Frames     int
+	Fallbacks  int
+	Keepalives int // Injected comments flushed downstream, never upstream frames.
 }
 
 // Policy supplies the Endpoint-specific decisions while Pump owns only stream
@@ -50,6 +51,12 @@ type Policy struct {
 	// TerminalData is the single data field value that identifies a data-only
 	// terminal event. Flush it and close immediately, without awaiting EOF.
 	TerminalData string
+	// FallbackField selects a top-level JSON field for unnamed frames on
+	// named-event streams. Empty defaults to "type".
+	FallbackField string
+	// AwaitTrailer waits for optional trailing frames until EOF or stall,
+	// instead of closing on the next idle keepalive tick.
+	AwaitTrailer bool
 	Terminal     func(eventType string) bool
 	RenderError  func(http.ResponseWriter, Outcome) error
 	WriteTimeout time.Duration
@@ -79,7 +86,6 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 		clock = RealClock{}
 	}
 	writer := NewWriter(dst, policy.WriteTimeout, clock.Now)
-	controller := http.NewResponseController(writer)
 	var stall Timer
 	var stallC <-chan time.Time
 	if policy.IdleTimeout > 0 {
@@ -113,6 +119,7 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 		}
 	})
 	reader.dataOnly = policy.TerminalData != ""
+	reader.fallbackField = policy.FallbackField
 	go func() {
 		defer close(readerExited)
 		defer close(reads)
@@ -138,18 +145,24 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 		_ = body.Close()
 		<-readerExited
 		result.Fallbacks = fallbacks
+		if policy.AwaitTrailer && result.Outcome == OutcomeClean {
+			// net/http still has to write the final HTTP chunk on handler return.
+			_ = writer.renewDeadline()
+		}
 	}()
 
+	write := func(p []byte) bool {
+		if err := writer.writeAndFlush(p); err != nil {
+			result.Outcome = OutcomeClientCancel
+			return false
+		}
+		return true
+	}
 	sawTerminal := false
 	// Return false when the stream is finished (disconnect or data-only terminal event).
 	writeFrames := func(frames []Frame) bool {
 		for _, frame := range frames {
-			if _, err := writer.Write(frame.Raw); err != nil {
-				result.Outcome = OutcomeClientCancel
-				return false
-			}
-			if err := controller.Flush(); err != nil {
-				result.Outcome = OutcomeClientCancel
+			if !write(frame.Raw) {
 				return false
 			}
 			result.Frames++
@@ -161,7 +174,9 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 			} else if policy.Terminal(frame.Type) {
 				sawTerminal = true
 			}
-			if keepalive != nil {
+			if sawTerminal && policy.AwaitTrailer {
+				keepaliveC = nil
+			} else if keepalive != nil {
 				resetTimer(keepalive, policy.KeepaliveInterval)
 			}
 		}
@@ -180,14 +195,10 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 		logger.WarnContext(ctx, "suppressed post-terminal shim error", slog.String(logging.StageKey, "transform"))
 	}
 	writeKeepalive := func() bool {
-		if _, err := writer.Write([]byte(":\n\n")); err != nil {
-			result.Outcome = OutcomeClientCancel
+		if !write([]byte(":\n\n")) {
 			return false
 		}
-		if err := controller.Flush(); err != nil {
-			result.Outcome = OutcomeClientCancel
-			return false
-		}
+		result.Keepalives++
 		resetTimer(keepalive, policy.KeepaliveInterval)
 		return true
 	}

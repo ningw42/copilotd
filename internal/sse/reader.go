@@ -10,7 +10,7 @@ import (
 
 // Frame is one SSE event: its identified type and the exact bytes to re-emit
 // downstream, including the terminating blank line. Type is the non-empty event
-// name, the data.type fallback, or "message". Data-only frames always have
+// name, the configured JSON fallback, or "message". Data-only frames always have
 // type "message"; their terminal event is recognized from Raw, not Type.
 type Frame struct {
 	Type string
@@ -19,9 +19,10 @@ type Frame struct {
 
 // Reader splits an upstream byte stream into SSE frames.
 type Reader struct {
-	source     *bufio.Reader
-	onFallback func()
-	dataOnly   bool
+	source        *bufio.Reader
+	onFallback    func()
+	fallbackField string
+	dataOnly      bool
 }
 
 // NewReader returns a frame reader over source. onFallback is called exactly
@@ -50,7 +51,7 @@ func (r *Reader) Read() (Frame, error) {
 				if r.onFallback != nil {
 					r.onFallback()
 				}
-				typeName = dataType(raw)
+				typeName = dataType(raw, r.fallbackField)
 				if typeName == "" {
 					typeName = "message"
 				}
@@ -68,9 +69,10 @@ func eventType(raw []byte) string {
 			end = len(raw)
 		}
 		line := bytes.TrimSuffix(raw[:end], []byte("\r"))
-		if value, ok := bytes.CutPrefix(line, []byte("event:")); ok {
-			value = bytes.TrimPrefix(value, []byte(" "))
-			eventType = string(value)
+		// A bare field has an empty value, so a final "event" resets the name.
+		field, value, _ := bytes.Cut(line, []byte(":"))
+		if string(field) == "event" {
+			eventType = string(bytes.TrimPrefix(value, []byte(" ")))
 		}
 		if end == len(raw) {
 			break
@@ -80,16 +82,26 @@ func eventType(raw []byte) string {
 	return eventType
 }
 
-func dataType(raw []byte) string {
+func dataType(raw []byte, field string) string {
 	payload, fields := parseData(raw)
 	if len(fields) == 0 {
 		return ""
 	}
-	var data struct {
-		Type string `json:"type"`
+	if field == "" || field == "type" {
+		// Preserve NewReader's original JSON decoding (including field casing
+		// and duplicate keys) for existing named-event dialects.
+		var data struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(payload, &data) != nil {
+			return ""
+		}
+		return data.Type
 	}
-	if json.Unmarshal(payload, &data) != nil {
+	var data map[string]json.RawMessage
+	var name string
+	if json.Unmarshal(payload, &data) != nil || json.Unmarshal(data[field], &name) != nil {
 		return ""
 	}
-	return data.Type
+	return name
 }

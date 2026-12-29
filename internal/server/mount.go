@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/logging"
@@ -46,6 +47,9 @@ func (noWebSocketDrainer) Shutdown(context.Context) error { return nil }
 
 // MountHTTPForward mounts an HTTP forwarding Endpoint's built handler.
 func MountHTTPForward(ep endpoint.HTTPForward, handler http.Handler) Mount {
+	if ep.SSEMode() != endpoint.NeverSSE && !slices.Contains(streamSurfaces[:], ep.Surface().String()) {
+		panic(fmt.Sprintf("server: streaming Surface %q has no metric slot", ep.Surface()))
+	}
 	return endpointMount(ep, handler)
 }
 

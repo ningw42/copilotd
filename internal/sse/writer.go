@@ -26,8 +26,19 @@ func NewWriter(dst http.ResponseWriter, timeout time.Duration, now func() time.T
 	}
 }
 
+func (w *Writer) renewDeadline() error {
+	return w.controller.SetWriteDeadline(w.now().Add(w.timeout))
+}
+
+func (w *Writer) writeAndFlush(p []byte) error {
+	if _, err := w.Write(p); err != nil {
+		return err
+	}
+	return w.controller.Flush()
+}
+
 func (w *Writer) Write(p []byte) (int, error) {
-	if err := w.controller.SetWriteDeadline(w.now().Add(w.timeout)); err != nil {
+	if err := w.renewDeadline(); err != nil {
 		return 0, err
 	}
 	return w.dst.Write(p)

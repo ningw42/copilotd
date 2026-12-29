@@ -56,7 +56,30 @@ const (
 	ResponsesSSE
 	// ChatCompletionsSSE uses data-only frames; data: [DONE] ends the stream.
 	ChatCompletionsSSE
+	// InteractionsSSE uses named events; a trailing [DONE] is optional.
+	InteractionsSSE
 )
+
+// FallbackField names the top-level JSON field used when a named event lacks a name.
+func (m SSEMode) FallbackField() string {
+	switch m {
+	case MessagesSSE, ResponsesSSE:
+		return "type"
+	case InteractionsSSE:
+		return "event_type"
+	default:
+		return ""
+	}
+}
+
+// UsesKeepalive reports whether copilotd should send idle comments in lieu of native pings.
+func (m SSEMode) UsesKeepalive() bool {
+	return m == ResponsesSSE || m == ChatCompletionsSSE || m == InteractionsSSE
+}
+
+// HasOptionalTrailer reports whether the dialect defines an optional trailer
+// after its Terminal event.
+func (m SSEMode) HasOptionalTrailer() bool { return m == InteractionsSSE }
 
 // IsTerminalEventName reports whether this dialect identifies a terminal event by this name.
 func (m SSEMode) IsTerminalEventName(event string) bool {
@@ -65,6 +88,8 @@ func (m SSEMode) IsTerminalEventName(event string) bool {
 		return event == "message_stop" || event == "error"
 	case ResponsesSSE:
 		return event == "response.completed" || event == "response.failed" || event == "response.incomplete" || event == "error"
+	case InteractionsSSE:
+		return event == "interaction.completed" || event == "error"
 	default:
 		return false
 	}
@@ -168,7 +193,7 @@ var (
 			{http.MethodPost, "/google/v1beta/interactions:createPerUserQuota"},
 		}},
 		upstream:          RouteGoogleInteractions,
-		sse:               NeverSSE,
+		sse:               InteractionsSSE,
 		rejectsBackground: true,
 	}
 	openAIResponsesWS = wsForwardFacts{
@@ -218,12 +243,12 @@ func (h HTTPForward) Upstream() Route { return h.resolved().upstream }
 func (h HTTPForward) SSEMode() SSEMode { return h.resolved().sse }
 
 // AllowsSSE reports whether the given upstream status can start this stream.
-// Chat HTTP rejections are opaque bodies, even if labeled text/event-stream.
+// Chat and Interactions HTTP rejections are opaque bodies, even if labeled text/event-stream.
 func (h HTTPForward) AllowsSSE(status int) bool {
 	switch h.SSEMode() {
 	case MessagesSSE, ResponsesSSE:
 		return true
-	case ChatCompletionsSSE:
+	case ChatCompletionsSSE, InteractionsSSE:
 		return status >= 200 && status < 300
 	default:
 		return false

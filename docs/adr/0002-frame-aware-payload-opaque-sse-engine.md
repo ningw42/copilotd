@@ -40,3 +40,12 @@ Named-event streams are classified by `event:` or, if absent, by the JSON
   unmarshal/mutate/re-marshal cost only for the specific events it rewrites.
 
 See `docs/design/2026-07-15-phase-2-sse-streaming-engine-design.md` §§1, 3, 5.
+
+## Addendum: Google Interactions
+
+A nonempty `event:` line still wins. When absent or empty, the Endpoint's SSE
+dialect selects exactly one top-level JSON field in the joined data: `event_type`
+for Interactions, `type` for Messages and Responses. Trying both could mistake a
+payload field for a Terminal event. Each attempt increments the same fallback
+counter, even if the field is missing or unusable. The framer never rewrites
+those bytes; Chat remains data-only.

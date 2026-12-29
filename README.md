@@ -1,9 +1,9 @@
 # copilotd
 
-A single-binary proxy for Anthropic Messages, OpenAI Responses, and OpenAI Chat Completions,
-backed by one GitHub Copilot subscription and protected by an operator-managed
-API key. Requests stay within their API family; copilotd does not translate
-between Anthropic and OpenAI.
+A single-binary proxy for Anthropic Messages, OpenAI Responses, OpenAI Chat
+Completions, and Google Gemini Interactions, backed by one GitHub Copilot
+subscription and protected by an operator-managed API key. copilotd does not
+translate between API families.
 
 ## Quick start
 
@@ -19,7 +19,8 @@ copilotd serve
 
 `login` uses GitHub's device flow and saves a GitHub OAuth token locally.
 `serve` listens on `127.0.0.1:8080` by default. Clients send your API key as
-`Authorization: Bearer <KEY>` or `x-api-key: <KEY>`; it is never sent upstream.
+`Authorization: Bearer <KEY>`. Alternatively, use `x-goog-api-key: <KEY>` on
+Google or `x-api-key: <KEY>` elsewhere. The key is never sent upstream.
 
 See [Configuration](CONFIGURATION.md) for flags, environment variables, TOML
 settings, and supplying a GitHub OAuth token without login.
@@ -33,6 +34,9 @@ settings, and supplying a GitHub OAuth token without login.
 | POST | `/openai/v1/chat/completions` | OpenAI Chat Completions, JSON or SSE; unmetered |
 | POST | `/openai/v1/responses` | OpenAI Responses, JSON or SSE |
 | GET (WebSocket upgrade) | `/openai/v1/responses` | OpenAI Responses over WebSocket |
+| POST | `/google/v1/interactions` | Google Gemini Interactions, JSON or SSE; unmetered |
+| POST | `/google/v1beta/interactions` | Same operation for beta clients |
+| POST | `/google/v1beta/interactions:createPerUserQuota` | Same operation for Pi |
 | GET / HEAD | `/models` | Raw GitHub Copilot model data |
 | GET / HEAD | `/anthropic/v1/models` | Provider-shaped Anthropic catalog |
 | GET / HEAD | `/openai/v1/models` | Provider-shaped OpenAI catalog, or opt-in Codex catalog |
@@ -41,7 +45,27 @@ Provider-shaped catalogs use provider schemas with Copilot's values, not a
 promise of direct-provider capabilities. The [Codex catalog](CONFIGURATION.md#--codex-catalog-enabled)
 is selected by `?client_version=` when enabled.
 
-For Pi, configure a custom provider with `api: "openai-completions"`, a base URL
+For native Gemini, point a Google GenAI SDK at `http://127.0.0.1:8080/google`
+with API version `v1` or `v1beta`. In Pi, use `api: "google-interactions"`,
+`baseUrl: "http://127.0.0.1:8080/google/v1beta"` and `authHeader: true`. Select a
+Copilot model that accepts `/interactions`, such as `gemini-4-neon`. All three
+paths forward to `POST /interactions` without a version or quota suffix.
+Use headers, not `?key=`. For example:
+
+```sh
+curl -N 'http://127.0.0.1:8080/google/v1/interactions?alt=sse' \
+  -H "x-goog-api-key: $COPILOTD_APIKEY" -H 'Content-Type: application/json' \
+  -d '{"model":"gemini-4-neon","input":"Hello","store":false,"stream":true}'
+```
+
+Interactions is foreground-only: `background: true` is rejected and there are
+no management paths or Google model catalog. Send `store: false` and replay
+steps (including thought signatures and tool call IDs) on subsequent turns.
+copilotd does not store interactions, invent IDs, or rewrite `store`,
+`previous_interaction_id` or `Api-Revision`. Copilot errors pass through unchanged.
+An SSE `interaction.completed` or `error` ends the turn; `[DONE]` alone does not.
+
+For Chat Completions in Pi, use `api: "openai-completions"`, a base URL
 such as `http://127.0.0.1:8080/openai/v1`, the copilotd API key, and an explicit
 model ID that accepts `/chat/completions` on Copilot. Chat-only models are not
 added to the OpenAI catalog. This route does not translate Google-native requests
@@ -60,8 +84,9 @@ not GitHub or Copilot reachability.
 The opt-in Usage meter records best-effort completion history in local SQLite
 for Anthropic Messages (JSON/SSE) and OpenAI Responses (JSON/SSE/WebSocket).
 It stores native token counts and completion metadata, not prompts or generated
-content. **Chat Completions is unmetered**: copilotd forwards any usage Copilot
-sends but does not request usage on the client’s behalf or record a Turn.
+content. **Chat Completions and Google Interactions are unmetered**: copilotd
+forwards any usage Copilot sends but does not request usage on the client’s
+behalf or record a Turn.
 
 **Enabling metering exposes `/usage/v1/report` without authentication on the
 same listener.** Anyone who can reach it can read model identities, activity

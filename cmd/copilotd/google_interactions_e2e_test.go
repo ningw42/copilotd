@@ -7,9 +7,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage/report"
 )
 
@@ -27,6 +29,7 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 		name, path, query, revision string
 		request, reply, contentType string
 		status                      int
+		wantStream                  bool
 	}{
 		{
 			name: "signed steps without an interaction ID", path: googleV1, query: "?alt=sse", revision: "2026-05-20",
@@ -42,6 +45,30 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 			name: "Pi quota suffix", path: googleQuota, query: "?z=%2f&a=one+two&a=%41",
 			request: `{"model":"gemini-4-neon","input":"hello","metadata":{"background":true},"Background":true}`,
 			reply:   `{"status":"incomplete","steps":[]}`, status: 200,
+		},
+		// Synthetic @google/genai 3.6.1 and Pi 1.12.0 wire examples, not live captures.
+		// The Pi request replays the signed thought and function call from the first stream.
+		{
+			name: "genai streaming function call", path: googleV1, revision: "2026-05-20",
+			request: `{"model":"gemini-4-neon","store":false,"stream":true,"input":"read a","tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"file":{"type":"string"}}}}]}`,
+			reply: "event: interaction.created\ndata: " + `{"event_type":"interaction.created","interaction":{"id":"","status":"in_progress"}}` + "\n\n" +
+				"event: step.start\ndata: " + `{"event_type":"step.start","index":0,"step":{"type":"thought"}}` + "\n\n" +
+				"event: step.delta\ndata: " + `{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"signed+/=="}}` + "\n\n" +
+				"event: step.stop\ndata: " + `{"event_type":"step.stop","index":0}` + "\n\n" +
+				"event: step.start\ndata: " + `{"event_type":"step.start","index":1,"step":{"type":"function_call","id":"call_42","name":"read"}}` + "\n\n" +
+				"event: step.delta\ndata: " + `{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"{\"file\":\"a\"}"}}` + "\n\n" +
+				"event: step.stop\ndata: " + `{"event_type":"step.stop","index":1}` + "\n\n" +
+				"event: interaction.completed\ndata: " + `{"event_type":"interaction.completed","interaction":{"id":"","status":"requires_action"}}` + "\n\nevent: done\ndata: [DONE]\n\n",
+			contentType: "text/event-stream", status: http.StatusCreated, wantStream: true,
+		},
+		{
+			name: "Pi stateless tool replay", path: googleQuota,
+			request: `{"model":"gemini-4-neon","store":false,"stream":true,"tools":[{"type":"function","name":"read","description":"read file","parameters":{"type":"object","properties":{"file":{"type":"string"}}}}],"input":[{"type":"user_input","content":[{"type":"text","text":"read a"}]},` + steps + `,{"type":"function_result","call_id":"call_42","name":"read","result":"ok"}]}`,
+			reply: "event: step.start\ndata: " + `{"event_type":"step.start","index":0,"step":{"type":"model_output"}}` + "\n\n" +
+				"event: step.delta\ndata: " + `{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"ok"},"unknown":1.00}` + "\n\n" +
+				"event: step.stop\ndata: " + `{"event_type":"step.stop","index":0}` + "\n\n" +
+				"event: interaction.completed\ndata: " + `{"event_type":"interaction.completed","interaction":{"status":"completed"}}` + "\n\n",
+			contentType: "text/event-stream", status: 200, wantStream: true,
 		},
 		{name: "upstream rejects storage", path: googleV1, request: `{ "store": true }`, reply: upstreamError, status: 400},
 		{name: "upstream rejects state with mislabeled error", path: googleBeta, request: `{"previous_interaction_id":"old"}`, reply: upstreamError, contentType: "text/event-stream", status: 400},
@@ -91,8 +118,86 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 			if resp.StatusCode != tc.status || string(body) != tc.reply || resp.Header.Get("Content-Type") != tc.contentType {
 				t.Fatalf("got %d %s %q, want %d %s %q", resp.StatusCode, resp.Header.Get("Content-Type"), body, tc.status, tc.contentType, tc.reply)
 			}
-			logs.await(t, "msg=access", "surface=google", `inbound="POST `+tc.path+`"`)
+			line := logs.await(t, "msg=access", "surface=google", `inbound="POST `+tc.path+`"`)
+			if strings.Contains(line, "outcome=") != tc.wantStream || tc.wantStream && !strings.Contains(line, "outcome=clean") {
+				t.Errorf("unexpected streaming classification: %s", line)
+			}
 		})
+	}
+}
+
+func openGoogleStream(t *testing.T, url string) io.Reader {
+	t.Helper()
+	client := &http.Client{Timeout: 3 * time.Second}
+	req, err := http.NewRequestWithContext(t.Context(), "POST", url, strings.NewReader(`{"model":"gemini-4-neon","stream":true,"input":"hello"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Goog-Api-Key", testAPIKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp.Body
+}
+
+// The upstream withholds the next event until the client observes the first flush.
+func TestGoogleInteractionsFlushesBeforeCompletion(t *testing.T) {
+	const first = "event: interaction.status_update\r\ndata: " + `{"event_type":"interaction.status_update","status":"in_progress"}` + "\r\n\r\n"
+	const last = "data: " + `{"event_type":"interaction.completed","interaction":{"status":"incomplete"}}` + "\n\n"
+	next := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.RequestURI != "/interactions?alt=sse" {
+			t.Errorf("unexpected upstream URI: %s", r.RequestURI)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, first)
+		w.(http.Flusher).Flush()
+		select {
+		case <-next:
+			_, _ = io.WriteString(w, last)
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	logs := newUsageReportLogs()
+	base := startPhase4Lifecycle(t, lifecycleConfig("fixture-oauth"), newPhase4ExchangeStub(t, upstream.URL), newPhase4Logger(t, logs))
+	body := openGoogleStream(t, base+googleBeta+"?alt=sse")
+	got := make([]byte, len(first))
+	if _, err := io.ReadFull(body, got); err != nil || string(got) != first {
+		t.Fatalf("first flush = %q, %v", got, err)
+	}
+	close(next)
+	if tail, err := io.ReadAll(body); err != nil || string(tail) != last {
+		t.Fatalf("stream tail = %q, %v", tail, err)
+	}
+	logs.await(t, "msg=access", "surface=google", `inbound="POST /google/v1beta/interactions"`, "outcome=clean", "frames=2", "fallbacks=1")
+}
+
+// The client must see a clean HTTP EOF even if Copilot leaves the response
+// open past the last frame's downstream write deadline.
+func TestGoogleInteractionsDelayedEOF(t *testing.T) {
+	const terminal = "event: interaction.completed\ndata: {}\n\n"
+	finish := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, terminal)
+		w.(http.Flusher).Flush()
+		select {
+		case <-finish:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	cfg := lifecycleConfig("fixture-oauth")
+	cfg.WriteTimeout = 100 * time.Millisecond
+	base := startPhase4Lifecycle(t, cfg, newPhase4ExchangeStub(t, upstream.URL), discardLogger(t))
+	body := openGoogleStream(t, base+googleV1)
+	time.Sleep(2 * cfg.WriteTimeout)
+	close(finish)
+	if got, err := io.ReadAll(body); err != nil || string(got) != terminal {
+		t.Fatalf("expected terminal and clean EOF, got %q, %v", got, err)
 	}
 }
 
@@ -191,14 +296,20 @@ func TestForegroundOnlyRequests(t *testing.T) {
 	}
 }
 
-// Each hook leaves its order on the wire, so the test needs no shared
-// recorder or access to the live registry.
-type interactionProbe struct{ name string }
+// The inner probe holds a terminal for Finalize. Both probes mark hook order
+// on the wire, including the outer transform of the released terminal.
+type interactionProbe struct {
+	name    string
+	release <-chan struct{}
+	held    []sse.Frame
+}
 
 var (
 	_ shim.RequestTransformer  = interactionProbe{}
 	_ shim.PreludeTransformer  = interactionProbe{}
 	_ shim.BufferedTransformer = interactionProbe{}
+	_ shim.EventTransformer    = (*interactionProbe)(nil)
+	_ shim.StreamFinalizer     = (*interactionProbe)(nil)
 )
 
 func (p interactionProbe) TransformRequest(_ context.Context, req *shim.Request) error {
@@ -220,7 +331,34 @@ func (p interactionProbe) TransformBuffered(_ context.Context, body *shim.Body) 
 	return nil
 }
 
-func TestGoogleInteractionsPrecommitShims(t *testing.T) {
+func (p *interactionProbe) waitForRelease(ctx context.Context) {
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+	}
+}
+
+func (p *interactionProbe) TransformEvent(ctx context.Context, frame sse.Frame) []sse.Frame {
+	frame.Raw = append([]byte(": transform "+p.name+"\n"), frame.Raw...)
+	if p.name == "outer" {
+		return []sse.Frame{frame}
+	}
+	p.waitForRelease(ctx)
+	p.held = []sse.Frame{frame}
+	return nil
+}
+
+func (p *interactionProbe) Finalize(ctx context.Context) []sse.Frame {
+	if len(p.held) == 0 {
+		return nil
+	}
+	p.waitForRelease(ctx)
+	p.held[0].Raw = append([]byte(": finalize "+p.name+"\n"), p.held[0].Raw...)
+	return p.held
+}
+
+func TestGoogleInteractionsShims(t *testing.T) {
+	const terminal = "event: interaction.completed\ndata: " + `{"event_type":"interaction.completed","interaction":{"status":"completed"}}` + "\n\n"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Request-Order") != "outerinner" || r.Header.Values("X-Goog-Api-Key") != nil {
 			t.Error("expected outer then inner Request hooks and no reintroduced API key")
@@ -228,21 +366,33 @@ func TestGoogleInteractionsPrecommitShims(t *testing.T) {
 		if r.Header.Get("X-Background") != "" {
 			t.Error("background request reached Copilot")
 		}
+		if r.Header.Get("Accept") == "text/event-stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, terminal)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	t.Cleanup(upstream.Close)
+	release := make(chan struct{}, 1)
+	defer close(release)
 	probe := func(name string) shim.Registration {
 		return shim.Registration{
 			Name: name, Enabled: true,
 			Scope: func(s endpoint.Surface, r endpoint.Route) bool {
 				return s == endpoint.Google && r == endpoint.RouteGoogleInteractions
 			},
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any { return interactionProbe{name} },
+			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
+				return &interactionProbe{name: name, release: release}
+			},
 		}
 	}
-	base := startServedLifecycle(t, discardLogger(t), serveInput{
-		Config: lifecycleConfig("fixture-oauth"),
+	cfg := lifecycleConfig("fixture-oauth")
+	cfg.ShimHookOverrunThreshold = 100 * time.Millisecond
+	logs := newUsageReportLogs()
+	base := startServedLifecycle(t, newPhase4Logger(t, logs), serveInput{
+		Config: cfg,
 		Edges:  exchangeServeEdges(newPhase4ExchangeStub(t, upstream.URL)),
 		DecorateRegistry: func(registry shim.Registry) shim.Registry {
 			return append(registry, probe("outer"), probe("inner"))
@@ -261,16 +411,48 @@ func TestGoogleInteractionsPrecommitShims(t *testing.T) {
 	if resp.StatusCode != 400 || string(body) != googleBackgroundError {
 		t.Errorf("background added by Request Shim: got %d %s", resp.StatusCode, body)
 	}
+
+	// Release each held hook only after its watchdog publishes the crossing.
+	done := make(chan struct{})
+	var err error
+	go func() {
+		defer close(done)
+		resp, body, err = performPhase4Request(nil, "POST", base+googleQuota, strings.NewReader(`{"stream":true}`), func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer "+testAPIKey)
+			r.Header.Set("Accept", "text/event-stream")
+		})
+	}()
+	for _, hook := range []string{"event_transform", "stream_finalize"} {
+		logs.await(t, `msg="shim hook overrun"`, "shim=inner", "hook="+hook, "hook_state=in_flight", "surface=google")
+		release <- struct{}{}
+		logs.await(t, `msg="shim hook overrun"`, "shim=inner", "hook="+hook, "hook_state=returned", "surface=google")
+	}
+	<-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = ": transform outer\n: finalize inner\n: transform inner\n" + terminal
+	if resp.StatusCode != 200 || resp.Header.Get("X-Prelude-Order") != "innerouter" || string(body) != want {
+		t.Errorf("stream hooks out of order: %d %v %s", resp.StatusCode, resp.Header, body)
+	}
+	logs.await(t, "msg=access", "request_id="+resp.Header.Get("X-Request-Id"), "surface=google", "outcome=clean", "hook_overruns=2")
 }
 
 func TestGoogleInteractionsUnmetered(t *testing.T) {
 	// Even a qualifying Responses payload must not produce a Turn on Google.
 	const google = `{"id":"interaction","status":"completed","model":"gemini-4-neon","steps":[],"usage":{"input_tokens":7,"output_tokens":3}}`
+	const googleStream = "event: response.completed\ndata: " + `{"type":"response.completed","response":` + google + `}` + "\n\n" +
+		"event: interaction.completed\ndata: " + `{"event_type":"interaction.completed","interaction":` + google + `}` + "\n\n"
 	const control = `{"id":"response","status":"completed","model":"meter-control","usage":{"input_tokens":8,"output_tokens":2}}`
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/responses" {
 			_, _ = io.WriteString(w, control)
+			return
+		}
+		if r.URL.RawQuery == "alt=sse" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, googleStream)
 			return
 		}
 		_, _ = io.WriteString(w, google)
@@ -280,6 +462,7 @@ func TestGoogleInteractionsUnmetered(t *testing.T) {
 	base := startPhase4Lifecycle(t, cfg, newPhase4ExchangeStub(t, upstream.URL), discardLogger(t))
 	for _, tc := range []struct{ path, body, reply string }{
 		{googleV1, `{"model":"gemini-4-neon","input":"hello"}`, google},
+		{googleBeta + "?alt=sse", `{"model":"gemini-4-neon","stream":true}`, googleStream},
 		{"/openai/v1/responses", `{"model":"meter-control"}`, control},
 	} {
 		resp, body := doUsagePOST(t, t.Context(), base, tc.path, "", tc.body)

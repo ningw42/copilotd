@@ -41,6 +41,41 @@ func TestPumpDataOnlyTerminalEvent(t *testing.T) {
 	}
 }
 
+func TestPumpNamedEventFallbackUsesOnlySelectedField(t *testing.T) {
+	const wire = "event: step.delta\ndata: {\"event_type\":\"error\",\"type\":\"error\"}\n\n" +
+		"event:\r\ndata: {\"type\":\"one\",\r\ndata: \"event_type\":\"two\"}\r\n\r\n" +
+		"data: {\"nested\":{\"event_type\":\"error\"},\"type\":\"three\"}\n\n" +
+		"data: {\"event_type\":\"four\"}\n\n"
+	for _, tc := range []struct{ field, want string }{
+		{"event_type", "step.delta two message four"},
+		{"type", "step.delta one three message"},
+		{"", "step.delta one three message"},
+	} {
+		t.Run("field="+tc.field, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var names []string
+			fallbacks := 0
+			dst := &deadlineResponseWriter{header: make(http.Header)}
+			result := Pump(ctx, cancel, io.NopCloser(strings.NewReader(wire)), dst, discardLogger(), Policy{
+				FallbackField: tc.field,
+				OnFallback:    func() { fallbacks++ },
+				Terminal: func(name string) bool {
+					names = append(names, name)
+					return name == "three" || name == "four"
+				},
+				RenderError: func(http.ResponseWriter, Outcome) error { return errors.New("unexpected truncation") },
+			}, nil)
+			if got := strings.Join(names, " "); got != tc.want || string(dst.written) != wire {
+				t.Errorf("names=%q, want %q; written=%q", got, tc.want, dst.written)
+			}
+			if result != (Result{Outcome: OutcomeClean, Frames: 4, Fallbacks: 3}) || fallbacks != 3 || dst.flushes != 4 {
+				t.Errorf("result=%+v fallbacks=%d flushes=%d", result, fallbacks, dst.flushes)
+			}
+		})
+	}
+}
+
 func TestPumpSilentUpstreamStallsAndJoinsReader(t *testing.T) {
 	body := newBlockingAfterFrameBody("")
 	dst := &deadlineResponseWriter{header: make(http.Header)}
@@ -759,6 +794,26 @@ func TestPumpSetWriteDeadlineFailureIsClientCancelWithNoWireOutput(t *testing.T)
 	case <-body.closed:
 	default:
 		t.Error("Pump returned without closing the upstream body")
+	}
+}
+
+func TestPumpFlushedTerminalStaysCleanWhenDeadlineRenewalFails(t *testing.T) {
+	const terminal = "event: interaction.completed\ndata: {}\n\n"
+	dst := &deadlineResponseWriter{header: make(http.Header)}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := Pump(ctx, cancel, io.NopCloser(strings.NewReader(terminal)), dst, discardLogger(), Policy{
+		AwaitTrailer: true,
+		WriteTimeout: time.Second,
+		Terminal: func(name string) bool {
+			// The frame has already reached the client. No further upstream
+			// frames arrive, so there is no failed downstream write.
+			dst.deadlineErr = errors.New("cannot set another deadline")
+			return name == "interaction.completed"
+		},
+	}, nil)
+	if result.Outcome != OutcomeClean || dst.flushes != 1 || string(dst.written) != terminal {
+		t.Errorf("result=%+v flushes=%d body=%q, want one flushed terminal and clean EOF", result, dst.flushes, dst.written)
 	}
 }
 

@@ -18,6 +18,7 @@ const (
 	OutcomeKey                = "outcome"
 	FramesKey                 = "frames"
 	FallbacksKey              = "fallbacks"
+	KeepalivesKey             = "keepalives"
 	CatalogShapeKey           = "catalog_shape"
 	TerminalReasonKey         = "terminal_reason"
 	CloseCodeKey              = "close_code"

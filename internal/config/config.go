@@ -105,7 +105,7 @@ type ServeConfig struct {
 	GithubOAuthTokenFile string
 
 	// APIKey is the required inbound secret clients present (Authorization: Bearer
-	// or x-api-key). It is a secret — omitted from LogValue (redaction by
+	// or the Surface-specific key header). It is omitted from LogValue (redaction by
 	// construction) and validated non-empty so serve fails fast before binding.
 	APIKey string
 
@@ -115,7 +115,7 @@ type ServeConfig struct {
 	// StreamIdleTimeout bounds genuine upstream silence on a streaming response.
 	StreamIdleTimeout time.Duration
 
-	// StreamKeepaliveInterval bounds an idle gap before an OpenAI keepalive.
+	// StreamKeepaliveInterval bounds an idle gap before an SSE keepalive comment.
 	StreamKeepaliveInterval time.Duration
 
 	// WriteTimeout bounds each individual downstream write.
@@ -311,7 +311,7 @@ func serveSpecs() ([]spec[ServeConfig], *configPathField[ServeConfig]) {
 		secretStringField("apikey", func(c *ServeConfig) *string { return &c.APIKey }, required, "required inbound API key clients must present (secret)"),
 		durationField("outbound-timeout", defaultOutboundTimeout, inSeconds, func(c *ServeConfig) *time.Duration { return &c.OutboundTimeout }, positive, "buffered upstream response timeout"),
 		durationField("stream-idle-timeout", defaultStreamIdleTimeout, inSeconds, func(c *ServeConfig) *time.Duration { return &c.StreamIdleTimeout }, positive, "upstream stream idle timeout"),
-		durationField("stream-keepalive-interval", defaultStreamKeepaliveInterval, inSeconds, func(c *ServeConfig) *time.Duration { return &c.StreamKeepaliveInterval }, positive, "OpenAI stream keepalive interval"),
+		durationField("stream-keepalive-interval", defaultStreamKeepaliveInterval, inSeconds, func(c *ServeConfig) *time.Duration { return &c.StreamKeepaliveInterval }, positive, "keepalive comment interval for SSE dialects without native pings"),
 		durationField("write-timeout", defaultWriteTimeout, inSeconds, func(c *ServeConfig) *time.Duration { return &c.WriteTimeout }, positive, "per-write downstream timeout"),
 		durationField("response-header-timeout", defaultResponseHeaderTimeout, inSeconds, func(c *ServeConfig) *time.Duration { return &c.ResponseHeaderTimeout }, positive, "upstream response-header timeout"),
 		durationField("ws-handshake-timeout", defaultWebSocketHandshakeTimeout, inSeconds, func(c *ServeConfig) *time.Duration { return &c.WebSocketHandshakeTimeout }, positive, "upstream WebSocket handshake timeout"),

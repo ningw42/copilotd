@@ -382,7 +382,8 @@ func TestAccessLogObservesEveryStreamOutcomeBySurface(t *testing.T) {
 		sse.OutcomeUpstreamError,
 		sse.OutcomeShimError,
 	}
-	for _, surface := range []string{"anthropic", "openai"} {
+	surfaces := []string{"anthropic", "openai", "google"}
+	for _, surface := range surfaces {
 		for _, outcome := range outcomes {
 			inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requestsummary.RecordStream(r.Context(), requestsummary.StreamResult{
@@ -395,7 +396,7 @@ func TestAccessLogObservesEveryStreamOutcomeBySurface(t *testing.T) {
 		}
 	}
 
-	for _, surface := range []string{"anthropic", "openai"} {
+	for _, surface := range surfaces {
 		for _, outcome := range outcomes {
 			if got := metrics.Count(surface, outcome); got != 1 {
 				t.Errorf("metric count for surface=%q outcome=%q = %d, want 1", surface, outcome, got)
@@ -408,6 +409,9 @@ func TestStreamOutcomeCounterIsBoundedAndConcurrent(t *testing.T) {
 	metrics := NewStreamOutcomeCounter()
 	metrics.ObserveStreamOutcome("provider-github", sse.OutcomeClean)
 	metrics.ObserveStreamOutcome("anthropic", sse.Outcome("user-derived"))
+	if metrics.Count("provider-github", sse.OutcomeClean) != 0 || metrics.Count("anthropic", "user-derived") != 0 || metrics.Count("google", sse.OutcomeClean) != 0 {
+		t.Error("unknown labels must not create or increment any series")
+	}
 
 	const workers = 64
 	var wg sync.WaitGroup

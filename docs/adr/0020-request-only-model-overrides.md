@@ -105,3 +105,10 @@ name normalization remains out of scope, but request-only operator overrides
 no longer require a demonstrated compatibility failure. Existing Codex catalog
 Metadata-source aliases keep their current meaning and do not themselves
 rewrite inference requests.
+
+## Addendum: Google Interactions
+
+The initial Google Interactions Endpoint is deliberately outside the Model
+override Shim's scope, for both JSON and SSE. Adding a new Surface must not
+silently apply existing global rules to stateless replay requests. A matching
+model ID is forwarded unchanged.

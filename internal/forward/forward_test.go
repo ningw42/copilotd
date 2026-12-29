@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ningw42/copilotd/internal/apierror"
@@ -1211,7 +1212,7 @@ type postTerminalPanickingEventShim struct {
 }
 
 func (s *postTerminalPanickingEventShim) TransformEvent(_ context.Context, frame sse.Frame) []sse.Frame {
-	if frame.Type == "message_stop" {
+	if frame.Type == "message_stop" || frame.Type == "interaction.completed" {
 		return []sse.Frame{frame}
 	}
 	s.clock.Advance(s.delay)
@@ -1879,6 +1880,8 @@ func (p streamPublication) finish() (requestsummary.StreamResult, bool) {
 			result.Frames = int(attr.Value.Int64())
 		case logging.FallbacksKey:
 			result.Fallbacks = int(attr.Value.Int64())
+		case logging.KeepalivesKey:
+			result.Keepalives = int(attr.Value.Int64())
 		}
 	}
 	return result, p.observer.count == 1
@@ -1948,6 +1951,156 @@ func TestForwardReportsDataTypeFallbacks(t *testing.T) {
 	}
 	if result.Fallbacks != 1 {
 		t.Errorf("stream fallback count = %d, want 1 for data-only frame", result.Fallbacks)
+	}
+}
+
+func googleStreamForwarder(body io.ReadCloser, registry shim.Registry) *Forwarder {
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusCreated,
+			Header:     http.Header{"Content-Type": {"text/event-stream; charset=utf-8"}},
+			Body:       body, Request: r,
+		}, nil
+	})
+	return newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Minute, time.Minute, 25*time.Second, 10*time.Second, 1<<20, 1<<20, registry)
+}
+
+func TestGoogleStreamIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		body, upstream := io.Pipe()
+		defer upstream.Close()
+		f := googleStreamForwarder(body, nil)
+		ctx, stream := beginStreamPublication(t.Context())
+		req := httptest.NewRequestWithContext(ctx, "POST", "/google/v1/interactions", nil)
+		rec := newDeadlineRecorder()
+		start := time.Now()
+		f.Handler(endpoint.GoogleInteractions())(rec, req)
+
+		const want = ":\n\n:\n\nevent: error\ndata: " + `{"event_type":"error","error":{"code":"gateway_timeout","message":"copilotd: upstream stream stalled"}}` + "\n\n"
+		if got := time.Since(start); got != 25*time.Second || rec.Body.String() != want {
+			t.Errorf("after %s got %q, want two keepalives then a stall at 25s", got, rec.Body)
+		}
+		if result, ok := stream.finish(); !ok || result.Outcome != sse.OutcomeStall || result.Frames != 0 || result.Keepalives != 2 {
+			t.Errorf("idle stream result = %+v", result)
+		}
+	})
+}
+
+func TestGoogleStreamDrainsLateTrailerWithoutKeepalives(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const terminal = "event: interaction.completed\ndata: {}\n\n"
+		const trailer = "event: done\ndata: [DONE]\n\n"
+		body, upstream := io.Pipe()
+		f := googleStreamForwarder(body, nil)
+		rec := newDeadlineRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			f.Handler(endpoint.GoogleInteractions())(rec, httptest.NewRequest("POST", "/google/v1/interactions", nil))
+		}()
+		_, _ = io.WriteString(upstream, terminal)
+		time.Sleep(15 * time.Second) // Past the keepalive tick, before the upstream stall deadline.
+		_, _ = io.WriteString(upstream, trailer)
+		upstream.Close()
+		<-done
+		if got := rec.Body.String(); got != terminal+trailer {
+			t.Errorf("expected delayed trailer with no idle comment; got %q", got)
+		}
+	})
+}
+
+func TestGoogleStreamTerminals(t *testing.T) {
+	const completed = "event: interaction.completed\ndata: " + `{"event_type":"interaction.completed","interaction":{"status":"failed"}}` + "\n\n"
+	const done = "event: done\r\ndata: [DONE]\r\n\r\n"
+	const truncated = "event: error\ndata: " + `{"event_type":"error","error":{"code":"api_error","message":"copilotd: upstream stream ended before a terminal event"}}` + "\n\n"
+	for _, tc := range []struct {
+		name, wire, suffix string
+		outcome            sse.Outcome
+		fallbacks          int
+	}{
+		{"failed interaction", completed, "", sse.OutcomeClean, 0},
+		{"optional trailer", completed + done, "", sse.OutcomeClean, 0},
+		{"upstream error", "event: error\ndata: {\"event_type\":\"error\"}\n\n", "", sse.OutcomeClean, 0},
+		{"empty event", "event:\ndata: {\"event_type\":\"interaction.completed\"}\n\n", "", sse.OutcomeClean, 1},
+		{"bare event resets delta", "event: step.delta\nevent\ndata: {\"event_type\":\"interaction.completed\"}\n\n", "", sse.OutcomeClean, 1},
+		{"bare event resets terminal", "event: interaction.completed\nevent\ndata: {\"event_type\":\"step.delta\"}\n\n", truncated, sse.OutcomeSynthesized, 1},
+		{"not data.type", "data: {\"type\":\"error\"}\n\n", truncated, sse.OutcomeSynthesized, 1},
+		{"trailer alone", done, truncated, sse.OutcomeSynthesized, 0},
+		{"data alone", "data: [DONE]\n\n", truncated, sse.OutcomeSynthesized, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := googleStreamForwarder(io.NopCloser(strings.NewReader(tc.wire)), nil)
+			ctx, stream := beginStreamPublication(t.Context())
+			req := httptest.NewRequestWithContext(ctx, "POST", "/google/v1/interactions", nil)
+			rec := newDeadlineRecorder()
+			f.Handler(endpoint.GoogleInteractions())(rec, req)
+			if rec.Code != 201 || rec.Body.String() != tc.wire+tc.suffix {
+				t.Errorf("got %d %q, want 201 %q", rec.Code, rec.Body, tc.wire+tc.suffix)
+			}
+			if got, ok := stream.finish(); !ok || got.Surface != "google" || got.Outcome != tc.outcome || got.Fallbacks != tc.fallbacks {
+				t.Errorf("got %+v, want google %s with %d fallbacks", got, tc.outcome, tc.fallbacks)
+			}
+		})
+	}
+}
+
+func TestGoogleStreamShimPanic(t *testing.T) {
+	const terminal = "event: interaction.completed\ndata: {}\n\n"
+	const trailer = "event: done\ndata: [DONE]\n\n"
+	const failure = "event: error\ndata: " + `{"event_type":"error","error":{"code":"api_error","message":"copilotd: shim failed"}}` + "\n\n"
+	for _, tc := range []struct {
+		name, wire, want string
+		outcome          sse.Outcome
+		suppressed       uint64
+	}{
+		{"before terminal", trailer, failure, sse.OutcomeShimError, 0},
+		{"after terminal", terminal + trailer, terminal, sse.OutcomeClean, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := shim.Registry{{Name: "panic", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any {
+				return &postTerminalPanickingEventShim{clock: newManualHookClock()}
+			}}}
+			f := googleStreamForwarder(io.NopCloser(strings.NewReader(tc.wire)), registry)
+			ctx, stream := beginStreamPublication(t.Context())
+			rec := newDeadlineRecorder()
+			f.Handler(endpoint.GoogleInteractions())(rec, httptest.NewRequestWithContext(ctx, "POST", "/google/v1/interactions", nil))
+			got, ok := stream.finish()
+			if !ok || got.Outcome != tc.outcome || rec.Body.String() != tc.want || f.SuppressedShimErrorCount() != tc.suppressed {
+				t.Errorf("result=%+v body=%q suppressed=%d", got, rec.Body, f.SuppressedShimErrorCount())
+			}
+		})
+	}
+}
+
+func TestGoogleStreamInterrupted(t *testing.T) {
+	const first = "event: step.delta\ndata: {}\n\n"
+	const failure = "event: error\ndata: " + `{"event_type":"error","error":{"code":"api_error","message":"copilotd: upstream stream failed"}}` + "\n\n"
+	for _, outcome := range []sse.Outcome{sse.OutcomeClientCancel, sse.OutcomeUpstreamError} {
+		t.Run(string(outcome), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				body, upstream := io.Pipe()
+				defer upstream.Close()
+				f := googleStreamForwarder(body, nil)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				ctx, stream := beginStreamPublication(ctx)
+				rec := newDeadlineRecorder()
+				go f.Handler(endpoint.GoogleInteractions())(rec, httptest.NewRequestWithContext(ctx, "POST", "/google/v1/interactions", nil))
+				_, _ = io.WriteString(upstream, first)
+				synctest.Wait()
+				want := first
+				if outcome == sse.OutcomeClientCancel {
+					cancel()
+				} else {
+					upstream.CloseWithError(io.ErrUnexpectedEOF)
+					want += failure
+				}
+				synctest.Wait()
+				if got, ok := stream.finish(); !ok || got.Outcome != outcome || rec.Body.String() != want {
+					t.Errorf("result=%+v body=%q, want %s %q", got, rec.Body, outcome, want)
+				}
+			})
+		})
 	}
 }
 

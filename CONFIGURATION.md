@@ -369,8 +369,12 @@ can extend return beyond this native-work bound.
 
 ### `--apikey`
 
-Sets the secret clients must send as `Authorization: Bearer <KEY>` or
-`x-api-key: <KEY>`.
+Sets the secret clients send as `Authorization: Bearer <KEY>` on any Surface.
+The alternative header is `x-goog-api-key` on Google Interactions and `x-api-key`
+elsewhere. On Google a Bearer takes precedence even if empty or incorrect.
+Do not put credentials in URLs: `?key=` cannot authenticate, and authenticated
+Google requests containing a `key` parameter are rejected before forwarding.
+Other queries such as `?alt=sse` pass through unchanged.
 
 ### `--outbound-timeout`
 
@@ -384,7 +388,10 @@ matching the other two upstream bounds.
 
 ### `--stream-keepalive-interval`
 
-Sets the idle interval before copilotd emits an OpenAI stream keepalive.
+Sets the positive idle interval before copilotd sends a keepalive comment
+(`:\n\n`) on SSE dialects without native pings: OpenAI Responses, Chat
+Completions and Google Interactions. Comments stop after a Terminal event and
+do not reset `--stream-idle-timeout`. Anthropic Messages forwards native pings.
 
 ### `--write-timeout`
 
@@ -486,10 +493,11 @@ lookup. There are no wildcard, prefix, pattern, or per-Surface rules.
 - OpenAI Responses WebSocket Text Messages whose unique top-level `type` is
   `response.create`.
 
-Only that JSON value changes. Field order, whitespace, unknown and duplicate
-fields, numeric spellings, nested `model` fields, and prompt text are forwarded
-byte-for-byte. Each request and Message is handled independently: a WebSocket
-turn without a model is never given one from an earlier turn.
+Google Interactions is excluded even when the map contains the requested ID.
+On supported Endpoints, only that JSON value changes. Field order, whitespace,
+unknown and duplicate fields, numeric spellings, nested `model` fields, and prompt
+text are forwarded byte-for-byte. Each request and Message is handled independently:
+a WebSocket turn without a model is never given one from an earlier turn.
 
 **Passthrough, not enforcement.** A request is forwarded unchanged when it is
 malformed, is not a single JSON object, has trailing content, nests JSON deeper
@@ -573,10 +581,11 @@ policy; inference-only reverse-proxy authentication does not automatically
 protect reports. See [`usage`](#usage) for supported selections and presentations.
 
 **The Usage meter covers buffered and SSE Anthropic Messages plus buffered, SSE,
-and WebSocket OpenAI Responses.** Chat Completions is unmetered even when this
-flag is enabled. Upstream usage passes through; copilotd neither adds
-`stream_options.include_usage` nor records Chat Turns. Requested-model
-attribution covers only the four HTTP buffered/SSE paths; WebSocket rows always
+and WebSocket OpenAI Responses.** Chat Completions and Google Interactions
+are unmetered even when this flag is enabled. Upstream usage passes through;
+copilotd neither adds `stream_options.include_usage` to Chat nor records Turns
+for either Endpoint. Requested-model attribution covers only the four HTTP
+buffered/SSE paths; WebSocket rows always
 have `requested_model IS NULL`. Each of the three OpenAI paths also observes the
 same completed Response's optional top-level `service_tier`.
 

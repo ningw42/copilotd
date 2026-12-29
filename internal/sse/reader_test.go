@@ -109,6 +109,18 @@ func TestReaderRepeatedEventFallbackFollowsLastField(t *testing.T) {
 			wantFallbacks: 1,
 		},
 		{
+			name:          "bare event resets previous name",
+			raw:           "event: error\r\nevent\r\ndata: {\"type\":\"response.created\"}\r\n\r\n",
+			wantType:      "response.created",
+			wantFallbacks: 1,
+		},
+		{
+			name:          "named event overrides bare event",
+			raw:           "event\nevent: response.completed\ndata: {\"type\":\"response.created\"}\n\n",
+			wantType:      "response.completed",
+			wantFallbacks: 0,
+		},
+		{
 			name:          "last event is non-empty",
 			raw:           "event:\nevent: response.completed\ndata: {\"type\":\"response.output_text.delta\"}\n\n",
 			wantType:      "response.completed",
@@ -145,6 +157,9 @@ func TestReaderEmptyEventAndNeitherCasesUseFallback(t *testing.T) {
 		want string
 	}{
 		{name: "empty event uses data type", raw: "event:\ndata: {\"type\":\"response.created\"}\n\n", want: "response.created"},
+		{name: "legacy type casing", raw: "data: {\"Type\":\"response.completed\"}\n\n", want: "response.completed"},
+		{name: "legacy null after string", raw: "data: {\"type\":\"message_stop\",\"type\":null}\n\n", want: "message_stop"},
+		{name: "no event_type fallback", raw: "data: {\"event_type\":\"error\"}\n\n", want: "message"},
 		{name: "comment frame", raw: ": upstream keepalive\n\n", want: "message"},
 		{name: "non JSON data", raw: "data: [DONE]\n\n", want: "message"},
 		{name: "absent data", raw: "id: opaque\n\n", want: "message"},
