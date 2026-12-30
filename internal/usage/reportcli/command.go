@@ -7,15 +7,19 @@ package reportcli
 import (
 	"context"
 	"fmt"
+	"image/color"
 	"io"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/charmbracelet/lipgloss"
-	"github.com/charmbracelet/lipgloss/table"
+	"charm.land/lipgloss/v2"
+	"charm.land/lipgloss/v2/table"
+	"github.com/charmbracelet/colorprofile"
+	"github.com/charmbracelet/x/term"
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 	"github.com/ningw42/copilotd/internal/usage/report"
 	"github.com/ningw42/copilotd/internal/usage/reporthttp"
@@ -65,7 +69,7 @@ func Run(ctx context.Context, client *reporthttp.Client, options Options, stdout
 	if options.JSON {
 		text = string(result.JSON) + "\n"
 	} else {
-		text, err = render(lipgloss.NewRenderer(stdout), options.Endpoint, result.Report, options.Details)
+		text, err = render(stdout, options.Endpoint, result.Report, options.Details)
 		if err != nil {
 			return err
 		}
@@ -97,9 +101,15 @@ var (
 	}
 )
 
-func render(renderer *lipgloss.Renderer, endpoint string, r report.Report, details bool) (string, error) {
+func render(stdout io.Writer, endpoint string, r report.Report, details bool) (string, error) {
 	var out strings.Builder
-	surfaceTextColor := terminalBackgroundColor(renderer)
+
+	// Only Surface titles are styled. Detect capabilities on the destination,
+	// but convert in the buffer so Run still checks the final write length.
+	profile := colorprofile.Detect(stdout, os.Environ())
+	titleWriter := &colorprofile.Writer{Forward: &out, Profile: profile}
+	surfaceTextColor := prepareTitleTerminal(stdout, profile)
+
 	fmt.Fprintf(&out, "Endpoint: %s\nTimezone: %s\nRange: %s to %s (exclusive)\nPeriod: %s\nQuery time: %s\n", escapeASCII(endpoint), r.Timezone, r.Since, r.Until, r.Period, r.GeneratedAt.Format(time.RFC3339Nano))
 	if r.Pricing == nil {
 		fmt.Fprintln(&out, "Estimated cost unavailable (daemon does not provide prices)")
@@ -113,7 +123,7 @@ func render(renderer *lipgloss.Renderer, endpoint string, r report.Report, detai
 	fmt.Fprintln(&out)
 	for _, native := range []struct {
 		title      string
-		background lipgloss.TerminalColor
+		background color.Color
 		section    *report.Section
 		surfaceColumns
 	}{
@@ -123,16 +133,16 @@ func render(renderer *lipgloss.Renderer, endpoint string, r report.Report, detai
 		if native.section == nil {
 			continue
 		}
-		fmt.Fprintln(&out, surfaceTitleStyle(renderer, surfaceTextColor, native.background).Render(native.title))
+		fmt.Fprintln(titleWriter, surfaceTitleStyle(surfaceTextColor, native.background).Render(native.title))
 		if native.section.Total.Turns == 0 {
 			fmt.Fprintln(&out, "No stored Turns in the selected range.")
 		}
-		if err := renderTables(renderer, &out, r.Period, native.section, native.primary, true, r.Pricing != nil); err != nil {
+		if err := renderTables(&out, r.Period, native.section, native.primary, true, r.Pricing != nil); err != nil {
 			return "", err
 		}
 		if details {
 			fmt.Fprintln(&out, "Secondary native counts")
-			if err := renderTables(renderer, &out, r.Period, native.section, native.secondary, false, r.Pricing != nil); err != nil {
+			if err := renderTables(&out, r.Period, native.section, native.secondary, false, r.Pricing != nil); err != nil {
 				return "", err
 			}
 		}
@@ -147,16 +157,28 @@ func render(renderer *lipgloss.Renderer, endpoint string, r report.Report, detai
 	return out.String(), nil
 }
 
-func terminalBackgroundColor(renderer *lipgloss.Renderer) lipgloss.TerminalColor {
-	background := fmt.Sprint(renderer.Output().BackgroundColor())
-	if background == "" {
+// prepareTitleTerminal enables ANSI where needed and returns the terminal
+// background for use as the Surface title foreground.
+func prepareTitleTerminal(stdout io.Writer, profile colorprofile.Profile) color.Color {
+	// Forced color can select a color profile even for redirected output.
+	file, ok := stdout.(*os.File)
+	if !ok || profile == colorprofile.NoTTY || !term.IsTerminal(file.Fd()) {
 		return lipgloss.NoColor{}
 	}
-	return lipgloss.Color(background)
+	// NO_COLOR still permits ANSI text decoration such as bold.
+	lipgloss.EnableLegacyWindowsANSI(file)
+	if profile == colorprofile.ASCII {
+		return lipgloss.NoColor{}
+	}
+	background, err := lipgloss.BackgroundColor(os.Stdin, file)
+	if err != nil || background == nil {
+		return lipgloss.NoColor{}
+	}
+	return background
 }
 
-func surfaceTitleStyle(renderer *lipgloss.Renderer, foreground, background lipgloss.TerminalColor) lipgloss.Style {
-	return renderer.NewStyle().
+func surfaceTitleStyle(foreground, background color.Color) lipgloss.Style {
+	return lipgloss.NewStyle().
 		Bold(true).
 		Foreground(foreground).
 		Background(background).
@@ -167,7 +189,7 @@ type metricColumn struct{ name, label string }
 
 // The two native projections share presentation mechanics. Period totals are
 // derived only for terminal display; errors reach Run before its stdout write.
-func renderTables(renderer *lipgloss.Renderer, out *strings.Builder, period string, section *report.Section, columns []metricColumn, includeCost, pricingAvailable bool) error {
+func renderTables(out *strings.Builder, period string, section *report.Section, columns []metricColumn, includeCost, pricingAvailable bool) error {
 	rows, notes, err := groupedRows(section.Rows, columns, includeCost, pricingAvailable)
 	if err != nil || len(rows) == 0 {
 		return err
@@ -179,7 +201,7 @@ func renderTables(renderer *lipgloss.Renderer, out *strings.Builder, period stri
 			notes = append(notes, "Total / All — "+note)
 		}
 	}
-	renderTable(renderer, out, tableHeaders(period, columns, includeCost), rows)
+	renderTable(out, tableHeaders(period, columns, includeCost), rows)
 	renderCoverage(out, notes)
 	return nil
 }
@@ -342,7 +364,7 @@ func tableHeaders(period string, columns []metricColumn, includeCost bool) []str
 	return headers
 }
 
-func renderTable(renderer *lipgloss.Renderer, out *strings.Builder, headers []string, rows [][]string) {
+func renderTable(out *strings.Builder, headers []string, rows [][]string) {
 	t := table.New().
 		Border(lipgloss.RoundedBorder()).
 		BorderRow(true).
@@ -350,7 +372,7 @@ func renderTable(renderer *lipgloss.Renderer, out *strings.Builder, headers []st
 		Rows(rows...).
 		Wrap(true).
 		StyleFunc(func(_ int, column int) lipgloss.Style {
-			style := renderer.NewStyle().Padding(0, 1)
+			style := lipgloss.NewStyle().Padding(0, 1)
 			if column >= 2 {
 				style = style.Align(lipgloss.Right)
 			}

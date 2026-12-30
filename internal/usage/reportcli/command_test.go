@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -502,6 +503,36 @@ func TestCommandRendersAnthropicNativeCoverageWithoutPeriodAnnotations(t *testin
 	assertTextExcludes(t, openai, "Uncached input")
 	if !strings.Contains(openai, "6,000*") {
 		t.Fatal("OpenAI section regressed")
+	}
+}
+
+func TestCommandForcedTrueColorSurfaceTitlesOutsideTTY(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("COLORTERM", "truecolor")
+	t.Setenv("CLICOLOR_FORCE", "1")
+	t.Setenv("NO_COLOR", "")
+
+	out, err := os.CreateTemp(t.TempDir(), "report")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	if err := runCostWireCommandTo(t, costLayoutWire, false, false, "all", out); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	assertTextExcludes(t, text, "\x1b]11;", "\x1b[c")
+	for _, want := range []string{
+		"\x1b[1;48;2;217;119;87mAnthropic",
+		"\x1b[1;48;2;60;106;200mOpenAI",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing bold Surface title with default foreground and brand background: %q", want)
+		}
 	}
 }
 
