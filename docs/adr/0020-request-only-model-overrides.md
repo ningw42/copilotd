@@ -38,6 +38,7 @@ The Shim replaces only a unique top-level string `model` value in these inputs:
 
 - Anthropic Messages and Count Tokens HTTP request bodies;
 - OpenAI Responses and Chat Completions HTTP request bodies, regardless of response streaming;
+- Google Interactions HTTP requests without a top-level `agent`, for JSON and SSE;
 - OpenAI Responses WebSocket Text Messages with an unambiguous top-level
   `type: "response.create"`.
 
@@ -108,7 +109,19 @@ rewrite inference requests.
 
 ## Addendum: Google Interactions
 
-The initial Google Interactions Endpoint is deliberately outside the Model
-override Shim's scope, for both JSON and SSE. Adding a new Surface must not
-silently apply existing global rules to stateless replay requests. A matching
-model ID is forwarded unchanged.
+[Issue #315](https://github.com/ningw42/copilotd/issues/315) admits Google
+Interactions to the shared map for both buffered JSON and streaming SSE on
+all three POST paths: `/google/v1/interactions`, `/google/v1beta/interactions`,
+and `/google/v1beta/interactions:createPerUserQuota`. This is an explicit
+choice for this Endpoint, not a default for future Endpoints.
+
+Google accepts an agent instead of a model. The Shim declines by passthrough
+on **any** top-level `agent`, even alongside `model` or if null, repeated,
+wrongly typed, or spelled with JSON escapes. Copilot decides validity. Nested
+members and the distinct name `Agent` do not count. This guard is Google-only.
+
+Only the `model` value changes. Stateless replay bytes, including signed
+`thought` steps, function calls and results, stay verbatim. That does not
+guarantee another model will accept the replay. Operators must check Gemini
+rules against both Chat Completions and Google Interactions on upgrade and
+plan model cutovers around active conversations. Interactions remains unmetered.

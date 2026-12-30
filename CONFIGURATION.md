@@ -490,14 +490,27 @@ lookup. There are no wildcard, prefix, pattern, or per-Surface rules.
   (`/anthropic/v1/messages/count_tokens`) requests;
 - OpenAI Responses (`/openai/v1/responses`) and Chat Completions
   (`/openai/v1/chat/completions`) HTTP requests, buffered or streaming;
+- Google Interactions HTTP requests, buffered JSON or streaming SSE, on
+  `/google/v1/interactions`, `/google/v1beta/interactions`, and
+  `/google/v1beta/interactions:createPerUserQuota`;
 - OpenAI Responses WebSocket Text Messages whose unique top-level `type` is
   `response.create`.
 
-Google Interactions is excluded even when the map contains the requested ID.
 On supported Endpoints, only that JSON value changes. Field order, whitespace,
 unknown and duplicate fields, numeric spellings, nested `model` fields, and prompt
 text are forwarded byte-for-byte. Each request and Message is handled independently:
 a WebSocket turn without a model is never given one from an earlier turn.
+
+**Google Interactions.** Any top-level `agent` makes the Shim pass the request
+through unchanged, even alongside `model` or when null, duplicated, or spelled
+with JSON escapes. Nested `agent` fields and a top-level `Agent` do not block a
+rule. Stateless replay data, including signed `thought` steps, function calls,
+and results, stays byte-for-byte intact. Google Interactions remains unmetered.
+
+**Upgrading with Gemini rules?** If the Shim is enabled, existing rules for
+Chat Completions now also apply to Google Interactions. Check that each target
+supports both APIs you use. Avoid switching targets mid-conversation: another
+model may not accept signed steps from the previous one.
 
 **Passthrough, not enforcement.** A request is forwarded unchanged when it is
 malformed, is not a single JSON object, has trailing content, nests JSON deeper

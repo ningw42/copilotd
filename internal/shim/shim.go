@@ -40,13 +40,14 @@
 // The Model override is registered as model-override and is governed by the
 // --shim-model-override-enabled and --model-overrides flags, represented in
 // configuration as ShimModelOverrideEnabled and ModelOverrides. It is opt-in,
-// off by default, and request-only. On Anthropic Messages and Count Tokens and
-// on OpenAI Responses HTTP requests and WebSocket response.create Text Messages,
-// one exact lookup replaces only the unique top-level string model value; every
-// other byte, Catalog, and response is unchanged. Input it cannot confidently
-// interpret is declined by passthrough, so it is not an enforcement boundary.
-// It is ordered before the Usage meter, whose HTTP Requested model is therefore
-// the substituted upstream-bound ID.
+// off by default, and request-only. It covers HTTP requests for Anthropic
+// Messages and Count Tokens, OpenAI Responses and Chat Completions, and Google
+// Interactions, plus OpenAI Responses WebSocket response.create Text Messages.
+// One exact lookup replaces only the unique top-level string model value;
+// every other byte, Catalog, and response is unchanged. The Shim declines by
+// passthrough on uncertain input or any top-level agent on Google Interactions.
+// It runs before the Usage meter, so metered HTTP Turns record the substituted
+// ID as the Requested model.
 package shim
 
 import (
@@ -442,16 +443,8 @@ func CanonicalRegistry(sink usage.Sink, modelOverrides map[string]string) Regist
 				return newResponsesItemIDStabilizer()
 			},
 		},
-		{
-			// The request half of the onion runs in registration order, so the
-			// Usage meter observes the substituted upstream-bound model.
-			Name:    "model-override",
-			Enabled: false,
-			Scope:   modelOverrideScope,
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-				return &modelOverride{rules: modelOverrides}
-			},
-		},
+		// The Usage meter observes the substituted upstream-bound model.
+		modelOverrideRegistration(modelOverrides),
 		{
 			Name:    "usage-meter",
 			Enabled: false,
