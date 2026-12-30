@@ -45,14 +45,6 @@ func overrideHTTPBody(t *testing.T, rules map[string]string, ep endpoint.HTTPFor
 	return string(got)
 }
 
-func TestModelOverrideSubstitutesMappedAnthropicMessagesModel(t *testing.T) {
-	got := overrideHTTPBody(t, map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast"}, endpoint.AnthropicMessages(),
-		`{"model":"gpt-5.6-sol","max_tokens":16}`)
-	if want := `{"model":"gpt-5.6-sol-fast","max_tokens":16}`; got != want {
-		t.Fatalf("upstream body = %s, want %s", got, want)
-	}
-}
-
 var modelOverrideHTTPEndpoints = []endpoint.HTTPForward{
 	endpoint.AnthropicMessages(), endpoint.AnthropicCountTokens(), endpoint.OpenAIResponsesHTTP(),
 	endpoint.OpenAIChatCompletions(), endpoint.GoogleInteractions(),
@@ -401,16 +393,17 @@ func TestModelOverrideCarriesNoStateAcrossConcurrentRequests(t *testing.T) {
 		{`{"input":"no model"}`, `{"input":"no model"}`},
 		{`{"model":"unmapped"}`, `{"model":"unmapped"}`},
 	}
+	ctx := t.Context()
 	var wg sync.WaitGroup
-	for i := range 64 {
-		wg.Go(func() {
-			tc := cases[i%len(cases)]
-			ep := modelOverrideHTTPEndpoints[i%len(modelOverrideHTTPEndpoints)]
-			chain := registry.NewChain(t.Context(), ep.Surface(), ep.Upstream())
-			if _, got, err := chain.RunRequest(context.Background(), "", nil, []byte(tc.body)); err != nil || string(got) != tc.want {
-				t.Errorf("request %d = %q, %v, want %q", i, got, err, tc.want)
-			}
-		})
+	for _, ep := range modelOverrideHTTPEndpoints {
+		for _, tc := range cases {
+			wg.Go(func() {
+				chain := registry.NewChain(ctx, ep.Surface(), ep.Upstream())
+				if _, got, err := chain.RunRequest(ctx, "", nil, []byte(tc.body)); err != nil || string(got) != tc.want {
+					t.Errorf("%s request %q = %q, %v, want %q", ep.Upstream(), tc.body, got, err, tc.want)
+				}
+			})
+		}
 	}
 	wg.Wait()
 }

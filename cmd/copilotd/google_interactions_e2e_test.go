@@ -48,7 +48,8 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 		name, path, query, revision string
 		request, reply, contentType string
 		status                      int
-		disabled, wantOverride      bool
+		overrideDisabled            bool
+		wantOverride                bool
 		wantStream                  bool
 	}{
 		{
@@ -90,7 +91,7 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 				"event: interaction.completed\ndata: " + `{"event_type":"interaction.completed","interaction":{"status":"completed"}}` + "\n\n",
 			contentType: "text/event-stream", status: 200, wantStream: true,
 		},
-		{name: "override disabled", path: googleV1, disabled: true, request: `{ "model":"gemini-4-neon", "input":"hello" }`, reply: `{"status":"completed"}`, status: 200},
+		{name: "override disabled", path: googleV1, overrideDisabled: true, request: `{ "model":"gemini-4-neon", "input":"hello" }`, reply: `{"status":"completed"}`, status: 200},
 		{name: "agent only", path: googleV1, request: `{ "agent":"gemini-4-neon" }`, reply: `{"status":"completed"}`, status: 200},
 		{name: "agent and model", path: googleBeta, request: `{"model":"gemini-4-neon", "agent":null}`, reply: upstreamError, status: 400},
 		{name: "target rejected", path: googleV1, request: `{"model":"gemini-4-neon"}`, wantOverride: true, reply: upstreamError, status: 400},
@@ -131,7 +132,7 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 			t.Cleanup(upstream.Close)
 			cfg := googleOverrideConfig()
 			cfg.MaxBufferedResponseBytes = 1 // No Buffered hook: direct copy must bypass the cap.
-			cfg.ShimModelOverrideEnabled = !tc.disabled
+			cfg.ShimModelOverrideEnabled = !tc.overrideDisabled
 			logs := newUsageReportLogs()
 			base := startPhase4Lifecycle(t, cfg, newPhase4ExchangeStub(t, upstream.URL), newPhase4Logger(t, logs))
 			resp, body := doPhase4Request(t, nil, "POST", base+tc.path+tc.query, strings.NewReader(tc.request), func(r *http.Request) {
