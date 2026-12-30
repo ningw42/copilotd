@@ -34,10 +34,10 @@ func modelOverrideChain(t *testing.T, rules map[string]string, surface endpoint.
 }
 
 // overrideHTTPBody runs one inbound HTTP request body through the enabled
-// Model override on surface/route and returns the upstream-bound body.
-func overrideHTTPBody(t *testing.T, rules map[string]string, surface endpoint.Surface, route endpoint.Route, body string) string {
+// Model override on ep and returns the upstream-bound body.
+func overrideHTTPBody(t *testing.T, rules map[string]string, ep endpoint.HTTPForward, body string) string {
 	t.Helper()
-	chain := modelOverrideChain(t, rules, surface, route)
+	chain := modelOverrideChain(t, rules, ep.Surface(), ep.Upstream())
 	_, got, err := chain.RunRequest(context.Background(), "", http.Header{}, []byte(body))
 	if err != nil {
 		t.Fatalf("RunRequest() error = %v, want the Model override to never reject", err)
@@ -46,19 +46,25 @@ func overrideHTTPBody(t *testing.T, rules map[string]string, surface endpoint.Su
 }
 
 func TestModelOverrideSubstitutesMappedAnthropicMessagesModel(t *testing.T) {
-	got := overrideHTTPBody(t, map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast"}, endpoint.Anthropic, endpoint.RouteAnthropicMessages,
+	got := overrideHTTPBody(t, map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast"}, endpoint.AnthropicMessages(),
 		`{"model":"gpt-5.6-sol","max_tokens":16}`)
 	if want := `{"model":"gpt-5.6-sol-fast","max_tokens":16}`; got != want {
 		t.Fatalf("upstream body = %s, want %s", got, want)
 	}
 }
 
-// assertOverride runs body through the HTTP request hook on Anthropic Messages
-// and requires the exact upstream-bound bytes.
+var modelOverrideHTTPEndpoints = []endpoint.HTTPForward{
+	endpoint.AnthropicMessages(), endpoint.AnthropicCountTokens(), endpoint.OpenAIResponsesHTTP(),
+	endpoint.OpenAIChatCompletions(), endpoint.GoogleInteractions(),
+}
+
+// assertOverride checks the shared matching and passthrough contract on every HTTP Endpoint.
 func assertOverride(t *testing.T, rules map[string]string, body, want string) {
 	t.Helper()
-	if got := overrideHTTPBody(t, rules, endpoint.Anthropic, endpoint.RouteAnthropicMessages, body); got != want {
-		t.Errorf("upstream body for %q =\n  %q\nwant\n  %q", body, got, want)
+	for _, ep := range modelOverrideHTTPEndpoints {
+		if got := overrideHTTPBody(t, rules, ep, body); got != want {
+			t.Errorf("%s: upstream body for %q =\n  %q\nwant\n  %q", ep.Upstream(), body, got, want)
+		}
 	}
 }
 
@@ -75,6 +81,7 @@ func TestModelOverrideUsesOneExactCaseSensitiveLookup(t *testing.T) {
 		{name: "reciprocal forward", body: `{"model":"X"}`, want: `{"model":"Y"}`},
 		{name: "reciprocal reverse", body: `{"model":"Y"}`, want: `{"model":"X"}`},
 		{name: "unmapped target ID", body: `{"model":"C"}`, want: `{"model":"C"}`},
+		{name: "model prefix is not stripped", body: `{"model":"models/A"}`, want: `{"model":"models/A"}`},
 		{name: "case-sensitive", body: `{"model":"a"}`, want: `{"model":"a"}`},
 		{name: "leading space is not trimmed", body: `{"model":" A"}`, want: `{"model":" A"}`},
 		{name: "trailing tab is not trimmed", body: `{"model":"A\t"}`, want: `{"model":"A\t"}`},
@@ -208,6 +215,7 @@ func TestModelOverrideRewritesEachResponseCreateTextMessageIndependently(t *test
 		data, want string
 	}{
 		{name: "first response.create", kind: MessageText, data: `{"type":"response.create","model":"A","input":"A"}`, want: `{"type":"response.create","model":"B","input":"A"}`},
+		{name: "agent is unrelated", kind: MessageText, data: `{"type":"response.create","agent":null,"model":"A"}`, want: `{"type":"response.create","agent":null,"model":"B"}`},
 		{name: "later turn without model", kind: MessageText, data: `{"type":"response.create","input":"next"}`, want: `{"type":"response.create","input":"next"}`},
 		{name: "repeated turn uses one lookup", kind: MessageText, data: `{"model":"B","type":"response.create"}`, want: `{"model":"C","type":"response.create"}`},
 		{name: "escaped event type", kind: MessageText, data: `{"type":"response\u002ecreate","model":"A"}`, want: `{"type":"response\u002ecreate","model":"B"}`},
@@ -243,43 +251,107 @@ func TestModelOverrideRegistrationIsDisabledAndScopedToInferenceRequests(t *test
 	if registry[index].Enabled {
 		t.Error("model-override is enabled by default, want opt-in")
 	}
-	first := registry[index].New(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses)
-	second := registry[index].New(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses)
-	if _, ok := first.(*modelOverride); !ok || first == second {
-		t.Errorf("model-override factory = %T, %T; want a distinct Model override instance per request or session", first, second)
-	}
 	if meter := slices.IndexFunc(registry, func(r Registration) bool { return r.Name == "usage-meter" }); meter <= index {
 		t.Errorf("usage-meter at %d, want after model-override at %d so it observes the substituted model", meter, index)
 	}
+	registry[index].Enabled = true
+	check := func(t *testing.T, surface endpoint.Surface, route endpoint.Route, wantWS bool) {
+		t.Helper()
+		ctx := t.Context()
+		reg := registry[index]
+		if !reg.Scope(surface, route) || !CanonicalRegistry(nil, nil)[index].Scope(surface, route) {
+			t.Fatalf("Scope(%v, %q) must include this Endpoint even with no rules", surface, route)
+		}
+		first, second := reg.New(ctx, surface, route), reg.New(ctx, surface, route)
+		if _, ok := first.(RequestTransformer); !ok || first == second {
+			t.Errorf("New returned %T, %T; want distinct request transformers", first, second)
+		}
+		if _, ok := first.(PreludeTransformer); ok {
+			t.Error("Model override installed a Prelude hook")
+		}
+		chain := registry.NewChain(ctx, surface, route)
+		if got := chain.WSClientAdapter(ctx, nil) != nil; got != wantWS {
+			t.Errorf("WSClientAdapter present = %t, want %t", got, wantWS)
+		}
+		if chain.HasBufferedTransformer() || chain.StreamAdapter(ctx, nil) != nil || chain.WSServerAdapter(ctx, nil) != nil {
+			t.Error("Model override installed a response hook")
+		}
+	}
+	for _, ep := range modelOverrideHTTPEndpoints {
+		t.Run("HTTP"+string(ep.Upstream()), func(t *testing.T) {
+			check(t, ep.Surface(), ep.Upstream(), ep == endpoint.OpenAIResponsesHTTP())
+		})
+	}
+	t.Run("WebSocket", func(t *testing.T) {
+		ep := endpoint.OpenAIResponsesWS()
+		check(t, ep.Surface(), ep.Upstream(), true)
+	})
 	for _, tc := range []struct {
-		name    string
 		surface endpoint.Surface
 		route   endpoint.Route
-		want    bool
 	}{
-		{name: "Anthropic Messages", surface: endpoint.Anthropic, route: endpoint.RouteAnthropicMessages, want: true},
-		{name: "Anthropic Count Tokens", surface: endpoint.Anthropic, route: endpoint.RouteAnthropicCountTokens, want: true},
-		{name: "OpenAI Responses", surface: endpoint.OpenAI, route: endpoint.RouteOpenAIResponses, want: true},
-		{name: "Anthropic catalog", surface: endpoint.Anthropic, route: endpoint.RouteModels},
-		{name: "OpenAI catalog", surface: endpoint.OpenAI, route: endpoint.RouteModels},
-		{name: "raw models passthrough", surface: endpoint.GitHubCopilot, route: endpoint.RouteModels},
-		{name: "GitHub Copilot Responses route", surface: endpoint.GitHubCopilot, route: endpoint.RouteOpenAIResponses},
-		{name: "Anthropic Responses route", surface: endpoint.Anthropic, route: endpoint.RouteOpenAIResponses},
-		{name: "OpenAI Messages route", surface: endpoint.OpenAI, route: endpoint.RouteAnthropicMessages},
+		{endpoint.Anthropic, endpoint.RouteModels},
+		{endpoint.OpenAI, endpoint.RouteModels},
+		{endpoint.GitHubCopilot, endpoint.RouteModels},
+		{endpoint.GitHubCopilot, endpoint.RouteOpenAIResponses},
+		{endpoint.Anthropic, endpoint.RouteOpenAIResponses},
+		{endpoint.OpenAI, endpoint.RouteAnthropicMessages},
+		{endpoint.OpenAI, endpoint.RouteGoogleInteractions},
+		{endpoint.Google, endpoint.RouteOpenAIChatCompletions},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := registry[index].Scope(tc.surface, tc.route); got != tc.want {
-				t.Errorf("Scope(%v, %q) = %t, want %t", tc.surface, tc.route, got, tc.want)
-			}
-		})
+		if registry[index].Scope(tc.surface, tc.route) {
+			t.Errorf("Scope(%v, %q) = true, want false", tc.surface, tc.route)
+		}
 	}
 }
 
-func TestModelOverrideLeavesGoogleInteractionsUntouched(t *testing.T) {
-	const body = `{ "model":"gemini-4-neon", "input":"hello" }`
-	got := overrideHTTPBody(t, map[string]string{"gemini-4-neon": "another-model"}, endpoint.Google, endpoint.RouteGoogleInteractions, body)
-	if got != body {
-		t.Errorf("Google body = %s, want unchanged %s", got, body)
+func TestModelOverrideGoogleInteractionsPreservesSignedReplay(t *testing.T) {
+	const replay = `{
+  "input": [{"type":"thought","signature":"signed+\/=="},
+            {"type":"function_call","arguments":{"model":"A","n":1.00e+02}},
+            {"type":"function_result","result":{"agent":null}}],
+  "model" : `
+	const tail = `, "store":false, "unknown":-0 }`
+	const body = replay + `"A"` + tail
+	const want = replay + `"longer-target"` + tail
+	ep := endpoint.GoogleInteractions()
+	chain := modelOverrideChain(t, map[string]string{"A": "longer-target"}, ep.Surface(), ep.Upstream())
+	input := []byte(body)
+	_, got, err := chain.RunRequest(t.Context(), "", nil, input)
+	if err != nil || string(got) != want || string(input) != body {
+		t.Fatalf("RunRequest() = %q, %v; want %q and unmodified input, got input %q", got, err, want, input)
+	}
+	if cap(got) != len(want) {
+		t.Errorf("rewritten capacity = %d, want exact replay size %d", cap(got), len(want))
+	}
+}
+
+func TestModelOverrideGoogleInteractionsAgent(t *testing.T) {
+	rules := map[string]string{"A": "B"}
+	for _, body := range []string{
+		`{"agent":"A"}`,
+		`{"model":"A","agent":"other"}`,
+		`{"agent":"other","model":"A"}`,
+		`{"model":"A","agent":null}`,
+		`{"model":"A","agent":{"id":"A"}}`,
+		`{"agent":true,"model":"A","agent":"A"}`,
+		`{"model":"A","ag\u0065nt":"A"}`,
+	} {
+		if got := overrideHTTPBody(t, rules, endpoint.GoogleInteractions(), body); got != body {
+			t.Errorf("agent request = %q, want unchanged %q", got, body)
+		}
+	}
+	const rest = `, "Agent":"A", "input":[{"agent":"A"}], "tools":[{"agent":true}], "metadata":{"agent":null}}`
+	if got := overrideHTTPBody(t, rules, endpoint.GoogleInteractions(), `{"model":"A"`+rest); got != `{"model":"B"`+rest {
+		t.Errorf("nested agent or differently cased Agent blocked substitution: %s", got)
+	}
+	for _, ep := range modelOverrideHTTPEndpoints {
+		if ep == endpoint.GoogleInteractions() {
+			continue
+		}
+		if got := overrideHTTPBody(t, rules, ep, `{"model":"A","agent":"A"}`); got != `{"model":"B","agent":"A"}` {
+			t.Errorf("%s: Google agent rule affected another Endpoint: %s", ep.Upstream(), got)
+		}
 	}
 }
 
@@ -299,23 +371,6 @@ func TestModelOverrideChangesNoTrafficWhenDisabledOrEmpty(t *testing.T) {
 		if emit := transform(context.Background(), message); !emit || message.Kind != MessageText || string(message.Data) != `{"type":"response.create","model":"A"}` {
 			t.Errorf("empty-map override Message = (%t, %v, %q), want emitted unchanged", emit, message.Kind, message.Data)
 		}
-	}
-}
-
-func TestModelOverrideHasNoResponseHooks(t *testing.T) {
-	chain := modelOverrideChain(t, map[string]string{"A": "B"}, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
-	if chain.HasBufferedTransformer() {
-		t.Error("HasBufferedTransformer() = true, want buffered responses to keep the unbuffered path")
-	}
-	if chain.StreamAdapter(context.Background(), nil) != nil {
-		t.Error("StreamAdapter() != nil, want the SSE byte-verbatim fast path")
-	}
-	if chain.WSServerAdapter(context.Background(), nil) != nil {
-		t.Error("WSServerAdapter() != nil, want upstream Messages untouched")
-	}
-	status, header, err := chain.RunPrelude(context.Background(), http.StatusBadRequest, http.Header{"X-Upstream": {"kept"}})
-	if err != nil || status != http.StatusBadRequest || header.Get("X-Upstream") != "kept" {
-		t.Errorf("RunPrelude() = %d, %v, %v, want upstream Prelude unchanged", status, header, err)
 	}
 }
 
@@ -350,7 +405,8 @@ func TestModelOverrideCarriesNoStateAcrossConcurrentRequests(t *testing.T) {
 	for i := range 64 {
 		wg.Go(func() {
 			tc := cases[i%len(cases)]
-			chain := registry.NewChain(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+			ep := modelOverrideHTTPEndpoints[i%len(modelOverrideHTTPEndpoints)]
+			chain := registry.NewChain(t.Context(), ep.Surface(), ep.Upstream())
 			if _, got, err := chain.RunRequest(context.Background(), "", nil, []byte(tc.body)); err != nil || string(got) != tc.want {
 				t.Errorf("request %d = %q, %v, want %q", i, got, err, tc.want)
 			}

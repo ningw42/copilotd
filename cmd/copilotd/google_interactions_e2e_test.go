@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ningw42/copilotd/internal/config"
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/sse"
@@ -22,6 +24,23 @@ const (
 	googleBackgroundError = `{"error":{"code":"invalid_request","message":"background interactions are not supported"}}`
 )
 
+func googleOverrideConfig() config.ServeConfig {
+	cfg := lifecycleConfig("fixture-oauth")
+	cfg.ShimModelOverrideEnabled = true
+	cfg.ModelOverrides = map[string]string{"gemini-4-neon": "gemini-4-neon-target"}
+	return cfg
+}
+
+func checkGoogleRequestBody(t *testing.T, r *http.Request, want string) {
+	t.Helper()
+	if r.ContentLength != int64(len(want)) {
+		t.Errorf("Content-Length = %d, want %d", r.ContentLength, len(want))
+	}
+	if got, err := io.ReadAll(r.Body); err != nil || string(got) != want {
+		t.Errorf("upstream body = %q, %v; want %q", got, err, want)
+	}
+}
+
 func TestGoogleInteractionsHTTPForward(t *testing.T) {
 	const steps = `{"type":"thought","signature":"signed+/=="},{"type":"function_call","id":"call_42","name":"read","arguments":{"file":"a"}}`
 	const upstreamError = `{ "error":{"code":400,"message":"not supported","details":[{"vendor":1.00}]} }`
@@ -29,29 +48,30 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 		name, path, query, revision string
 		request, reply, contentType string
 		status                      int
+		disabled, wantOverride      bool
 		wantStream                  bool
 	}{
 		{
-			name: "signed steps without an interaction ID", path: googleV1, query: "?alt=sse", revision: "2026-05-20",
+			name: "signed steps without an interaction ID", path: googleV1, query: "?alt=sse", revision: "2026-05-20", wantOverride: true,
 			request: `{ "model":"gemini-4-neon", "input":"hello", "store":false, "tools":[{"type":"function","name":"read"}], "generation_config":{"temperature":1.00}, "unknown":true }`,
-			reply:   `{"status":"requires_action","steps":[` + steps + `],"unknown":1.00}`, status: 200,
+			reply:   `{"model":"gemini-4-neon-target","status":"requires_action","steps":[` + steps + `],"unknown":1.00}`, status: 200,
 		},
 		{
-			name: "stateless tool replay", path: googleBeta, query: "?",
-			request: `{"model":"gemini-4-neon","input":[{"type":"user_input","content":"hello"},` + steps + `,{"type":"function_result","call_id":"call_42","result":"ok"},{"type":"model_output","content":"done"}]}`,
+			name: "stateless tool replay", path: googleBeta, query: "?", wantOverride: true,
+			request: `{"model":"gemini-4-neon", "store":false,"previous_interaction_id":"old","generation_config":{"temperature":1.00e-1},"input":[{"type":"user_input","content":"hello"},` + steps + `,{"type":"function_result","call_id":"call_42","result":{"model":"gemini-4-neon","agent":null}},{"type":"model_output","content":"done"}]}`,
 			reply:   `{"id":"","status":"completed","steps":[{"type":"model_output","content":"ok"}]}`, status: 200,
 		},
 		{
-			name: "Pi quota suffix", path: googleQuota, query: "?z=%2f&a=one+two&a=%41",
+			name: "Pi quota suffix", path: googleQuota, query: "?z=%2f&a=one+two&a=%41", wantOverride: true,
 			request: `{"model":"gemini-4-neon","input":"hello","metadata":{"background":true},"Background":true}`,
 			reply:   `{"status":"incomplete","steps":[]}`, status: 200,
 		},
 		// Synthetic @google/genai 3.6.1 and Pi 1.12.0 wire examples, not live captures.
 		// The Pi request replays the signed thought and function call from the first stream.
 		{
-			name: "genai streaming function call", path: googleV1, revision: "2026-05-20",
+			name: "genai streaming function call", path: googleV1, revision: "2026-05-20", wantOverride: true,
 			request: `{"model":"gemini-4-neon","store":false,"stream":true,"input":"read a","tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"file":{"type":"string"}}}}]}`,
-			reply: "event: interaction.created\ndata: " + `{"event_type":"interaction.created","interaction":{"id":"","status":"in_progress"}}` + "\n\n" +
+			reply: "event: interaction.created\ndata: " + `{"event_type":"interaction.created","interaction":{"id":"","model":"gemini-4-neon-target","status":"in_progress"}}` + "\n\n" +
 				"event: step.start\ndata: " + `{"event_type":"step.start","index":0,"step":{"type":"thought"}}` + "\n\n" +
 				"event: step.delta\ndata: " + `{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"signed+/=="}}` + "\n\n" +
 				"event: step.stop\ndata: " + `{"event_type":"step.stop","index":0}` + "\n\n" +
@@ -62,7 +82,7 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 			contentType: "text/event-stream", status: http.StatusCreated, wantStream: true,
 		},
 		{
-			name: "Pi stateless tool replay", path: googleQuota,
+			name: "Pi stateless tool replay", path: googleQuota, query: "?alt=sse&extra=%2F", wantOverride: true,
 			request: `{"model":"gemini-4-neon","store":false,"stream":true,"tools":[{"type":"function","name":"read","description":"read file","parameters":{"type":"object","properties":{"file":{"type":"string"}}}}],"input":[{"type":"user_input","content":[{"type":"text","text":"read a"}]},` + steps + `,{"type":"function_result","call_id":"call_42","name":"read","result":"ok"}]}`,
 			reply: "event: step.start\ndata: " + `{"event_type":"step.start","index":0,"step":{"type":"model_output"}}` + "\n\n" +
 				"event: step.delta\ndata: " + `{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"ok"},"unknown":1.00}` + "\n\n" +
@@ -70,6 +90,11 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 				"event: interaction.completed\ndata: " + `{"event_type":"interaction.completed","interaction":{"status":"completed"}}` + "\n\n",
 			contentType: "text/event-stream", status: 200, wantStream: true,
 		},
+		{name: "override disabled", path: googleV1, disabled: true, request: `{ "model":"gemini-4-neon", "input":"hello" }`, reply: `{"status":"completed"}`, status: 200},
+		{name: "agent only", path: googleV1, request: `{ "agent":"gemini-4-neon" }`, reply: `{"status":"completed"}`, status: 200},
+		{name: "agent and model", path: googleBeta, request: `{"model":"gemini-4-neon", "agent":null}`, reply: upstreamError, status: 400},
+		{name: "target rejected", path: googleV1, request: `{"model":"gemini-4-neon"}`, wantOverride: true, reply: upstreamError, status: 400},
+		{name: "target rejected with mislabeled error", path: googleQuota, request: `{"model":"gemini-4-neon","stream":true}`, wantOverride: true, reply: upstreamError, contentType: "text/event-stream", status: 400},
 		{name: "upstream rejects storage", path: googleV1, request: `{ "store": true }`, reply: upstreamError, status: 400},
 		{name: "upstream rejects state with mislabeled error", path: googleBeta, request: `{"previous_interaction_id":"old"}`, reply: upstreamError, contentType: "text/event-stream", status: 400},
 		{name: "malformed JSON", path: googleV1, request: `{"background":true,`, reply: upstreamError, status: 400},
@@ -78,7 +103,17 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 			if tc.contentType == "" {
 				tc.contentType = "application/json"
 			}
+			want := tc.request
+			if tc.wantOverride {
+				// The top-level model comes first in these fixtures; nested IDs stay put.
+				want = strings.Replace(want, `"model":"gemini-4-neon"`, `"model":"gemini-4-neon-target"`, 1)
+				if want == tc.request {
+					t.Fatal("missing mapped model in override fixture")
+				}
+			}
+			var calls atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
 				if r.Method != "POST" || r.RequestURI != "/interactions"+tc.query {
 					t.Errorf("upstream request = %s %s", r.Method, r.RequestURI)
 				}
@@ -88,18 +123,15 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 				if got := r.Header.Get("Api-Revision"); got != tc.revision {
 					t.Errorf("Api-Revision = %q, want %q", got, tc.revision)
 				}
-				if got, err := io.ReadAll(r.Body); err != nil || string(got) != tc.request {
-					t.Errorf("upstream body = %q, %v; want %q", got, err, tc.request)
-				}
+				checkGoogleRequestBody(t, r, want)
 				w.Header().Set("Content-Type", tc.contentType)
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.reply)
 			}))
 			t.Cleanup(upstream.Close)
-			cfg := lifecycleConfig("fixture-oauth")
+			cfg := googleOverrideConfig()
 			cfg.MaxBufferedResponseBytes = 1 // No Buffered hook: direct copy must bypass the cap.
-			cfg.ShimModelOverrideEnabled = true
-			cfg.ModelOverrides = map[string]string{"gemini-4-neon": "another-model"}
+			cfg.ShimModelOverrideEnabled = !tc.disabled
 			logs := newUsageReportLogs()
 			base := startPhase4Lifecycle(t, cfg, newPhase4ExchangeStub(t, upstream.URL), newPhase4Logger(t, logs))
 			resp, body := doPhase4Request(t, nil, "POST", base+tc.path+tc.query, strings.NewReader(tc.request), func(r *http.Request) {
@@ -115,6 +147,9 @@ func TestGoogleInteractionsHTTPForward(t *testing.T) {
 					r.Header.Set("Api-Revision", tc.revision)
 				}
 			})
+			if got := calls.Load(); got != 1 {
+				t.Errorf("upstream calls = %d, want exactly one", got)
+			}
 			if resp.StatusCode != tc.status || string(body) != tc.reply || resp.Header.Get("Content-Type") != tc.contentType {
 				t.Fatalf("got %d %s %q, want %d %s %q", resp.StatusCode, resp.Header.Get("Content-Type"), body, tc.status, tc.contentType, tc.reply)
 			}
@@ -148,6 +183,7 @@ func TestGoogleInteractionsFlushesBeforeCompletion(t *testing.T) {
 	const last = "data: " + `{"event_type":"interaction.completed","interaction":{"status":"incomplete"}}` + "\n\n"
 	next := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checkGoogleRequestBody(t, r, `{"model":"gemini-4-neon-target","stream":true,"input":"hello"}`)
 		if r.RequestURI != "/interactions?alt=sse" {
 			t.Errorf("unexpected upstream URI: %s", r.RequestURI)
 		}
@@ -162,7 +198,7 @@ func TestGoogleInteractionsFlushesBeforeCompletion(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 	logs := newUsageReportLogs()
-	base := startPhase4Lifecycle(t, lifecycleConfig("fixture-oauth"), newPhase4ExchangeStub(t, upstream.URL), newPhase4Logger(t, logs))
+	base := startPhase4Lifecycle(t, googleOverrideConfig(), newPhase4ExchangeStub(t, upstream.URL), newPhase4Logger(t, logs))
 	body := openGoogleStream(t, base+googleBeta+"?alt=sse")
 	got := make([]byte, len(first))
 	if _, err := io.ReadFull(body, got); err != nil || string(got) != first {
@@ -207,8 +243,7 @@ func TestGoogleInteractionsAdmission(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 	logs := newUsageReportLogs()
-	cfg := lifecycleConfig("fixture-oauth")
-	base := startPhase4Lifecycle(t, cfg, newPhase4ExchangeStub(t, upstream.URL), newPhase4Logger(t, logs))
+	base := startPhase4Lifecycle(t, googleOverrideConfig(), newPhase4ExchangeStub(t, upstream.URL), newPhase4Logger(t, logs))
 	for _, tc := range []struct {
 		method, path string
 		status       int
@@ -236,6 +271,7 @@ func TestGoogleInteractionsAdmission(t *testing.T) {
 		{"wrong Bearer", "", "{}", http.Header{"X-Goog-Api-Key": {testAPIKey}, "Authorization": {"Bearer wrong"}}, 401, `"code":"authentication"`},
 		{"encoded query key", "?alt=sse;%6bEY=query-secret", "{}", http.Header{"X-Goog-Api-Key": {testAPIKey}}, 400, `"code":"invalid_request"`},
 		{"malformed name", "?a%zz=query-secret", "{}", http.Header{"Authorization": {"Bearer " + testAPIKey}}, 400, `"code":"invalid_request"`},
+		{"mapped background", "", `{"model":"gemini-4-neon","background":true}`, http.Header{"X-Goog-Api-Key": {testAPIKey}}, 400, googleBackgroundError},
 		{"background", "", `{"background":true}`, http.Header{"X-Goog-Api-Key": {testAPIKey}}, 400, googleBackgroundError},
 		{"case variant does not override background", "", `{"background":true,"Background":false}`, http.Header{"X-Goog-Api-Key": {testAPIKey}}, 400, googleBackgroundError},
 	} {
@@ -451,18 +487,22 @@ func TestGoogleInteractionsUnmetered(t *testing.T) {
 			return
 		}
 		if r.URL.RawQuery == "alt=sse" {
+			checkGoogleRequestBody(t, r, `{"model":"gemini-4-neon","stream":true}`)
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, googleStream)
 			return
 		}
+		checkGoogleRequestBody(t, r, `{"model":"gemini-4-neon","input":"hello"}`)
 		_, _ = io.WriteString(w, google)
 	}))
 	t.Cleanup(upstream.Close)
 	cfg := meteredLifecycleConfig(t, "fixture-oauth")
+	cfg.ShimModelOverrideEnabled = true
+	cfg.ModelOverrides = map[string]string{"gemini-source": "gemini-4-neon"}
 	base := startPhase4Lifecycle(t, cfg, newPhase4ExchangeStub(t, upstream.URL), discardLogger(t))
 	for _, tc := range []struct{ path, body, reply string }{
-		{googleV1, `{"model":"gemini-4-neon","input":"hello"}`, google},
-		{googleBeta + "?alt=sse", `{"model":"gemini-4-neon","stream":true}`, googleStream},
+		{googleV1, `{"model":"gemini-source","input":"hello"}`, google},
+		{googleBeta + "?alt=sse", `{"model":"gemini-source","stream":true}`, googleStream},
 		{"/openai/v1/responses", `{"model":"meter-control"}`, control},
 	} {
 		resp, body := doUsagePOST(t, t.Context(), base, tc.path, "", tc.body)
