@@ -45,6 +45,13 @@ const costLayoutWire = `{
 
 func runCostWireCommand(t *testing.T, body string, details, jsonMode bool, surface string) (string, error) {
 	t.Helper()
+	var out bytes.Buffer
+	err := runCostWireCommandTo(t, body, details, jsonMode, surface, &out)
+	return out.String(), err
+}
+
+func runCostWireCommandTo(t *testing.T, body string, details, jsonMode bool, surface string, out io.Writer) error {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, body)
@@ -55,16 +62,14 @@ func runCostWireCommand(t *testing.T, body string, details, jsonMode bool, surfa
 		t.Fatal(err)
 	}
 	utc := "UTC"
-	var out bytes.Buffer
-	err = reportcli.Run(context.Background(), client, reportcli.Options{
+	return reportcli.Run(context.Background(), client, reportcli.Options{
 		Endpoint: server.URL,
 		Timezone: &utc,
 		Query:    report.Query{Period: "day", Since: "2026-09-01", Until: "2026-09-02", Surface: surface},
 		Details:  details,
 		JSON:     jsonMode,
 		Timeout:  time.Second,
-	}, &out)
-	return out.String(), err
+	}, out)
 }
 
 func TestCommandRoundsExactUSDHalfUpToThreeFractionalDigits(t *testing.T) {

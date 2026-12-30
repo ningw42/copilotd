@@ -1,26 +1,25 @@
 package reportcli
 
 import (
-	"io"
+	"image/color"
 	"slices"
 	"testing"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/ningw42/copilotd/internal/usage/report"
 )
 
 func TestSurfaceTitleStylesUseTerminalBaseAndDistinctBrandBackgrounds(t *testing.T) {
-	renderer := lipgloss.NewRenderer(io.Discard)
 	terminalBase := lipgloss.Color("#1E1E2E")
 	for _, tc := range []struct {
 		name       string
-		background lipgloss.Color
+		background color.Color
 	}{
-		{"Anthropic", "#D97757"},
-		{"OpenAI", "#3C6AC8"},
+		{"Anthropic", anthropicSurfaceColor},
+		{"OpenAI", openAISurfaceColor},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			style := surfaceTitleStyle(renderer, terminalBase, tc.background)
+			style := surfaceTitleStyle(terminalBase, tc.background)
 			if !style.GetBold() {
 				t.Error("Surface title is not bold")
 			}
@@ -37,13 +36,6 @@ func TestSurfaceTitleStylesUseTerminalBaseAndDistinctBrandBackgrounds(t *testing
 	}
 	if anthropicSurfaceColor == openAISurfaceColor {
 		t.Fatal("Surface backgrounds must remain distinct")
-	}
-}
-
-func TestTerminalBackgroundColorFallsBackToDefaultOutsideTTY(t *testing.T) {
-	renderer := lipgloss.NewRenderer(io.Discard)
-	if got := terminalBackgroundColor(renderer); got != (lipgloss.NoColor{}) {
-		t.Errorf("non-TTY background = %v, want default color", got)
 	}
 }
 
