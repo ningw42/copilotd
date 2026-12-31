@@ -12,6 +12,7 @@ import (
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/requestsummary"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/sse"
 )
 
@@ -677,13 +678,9 @@ func TestPreCommitHooksAreNotMonitored(t *testing.T) {
 	logs := &hookLogRecorder{minimum: slog.LevelDebug}
 	_ = NewMonitor(slog.New(logs), time.Second, WithClock(clock))
 	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
-	chain := (Registry{{
-		Name:    "pre-commit-only",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return preCommitAdvancingShim{clock: clock}
-		},
-	}}).NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := (Registry{shimtest.HTTP("pre-commit-only", func(context.Context) any {
+		return preCommitAdvancingShim{clock: clock}
+	}, endpoint.OpenAIResponsesHTTP())}).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 
 	if _, _, err := chain.RunRequest(ctx, "", nil, nil); err != nil {
 		t.Fatalf("RunRequest() error = %v", err)

@@ -13,6 +13,7 @@ import (
 	"github.com/ningw42/copilotd/internal/config"
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage/report"
 )
@@ -415,15 +416,9 @@ func TestGoogleInteractionsShims(t *testing.T) {
 	release := make(chan struct{}, 1)
 	defer close(release)
 	probe := func(name string) shim.Registration {
-		return shim.Registration{
-			Name: name, Enabled: true,
-			Scope: func(s endpoint.Surface, r endpoint.Route) bool {
-				return s == endpoint.Google && r == endpoint.RouteGoogleInteractions
-			},
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-				return &interactionProbe{name: name, release: release}
-			},
-		}
+		return shimtest.HTTP(name, func(context.Context) any {
+			return &interactionProbe{name: name, release: release}
+		}, endpoint.GoogleInteractions())
 	}
 	cfg := lifecycleConfig("fixture-oauth")
 	cfg.ShimHookOverrunThreshold = 100 * time.Millisecond

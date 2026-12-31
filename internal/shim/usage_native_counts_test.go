@@ -468,7 +468,7 @@ func observeOpenAIUsage(t *testing.T, transport syntheticOpenAITransportCase, re
 	case usage.TransportBuffered:
 		registry := CanonicalRegistry(sink, nil)
 		registry[len(registry)-1].Enabled = true
-		chain := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+		chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 		raw := []byte(response)
 		if got, err := chain.RunBuffered(ctx, raw); err != nil || !reflect.DeepEqual(got, raw) {
 			t.Fatalf("RunBuffered = %v body %q, want nil and unchanged %q", err, got, raw)

@@ -19,6 +19,7 @@ import (
 	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/upstream"
 )
@@ -455,13 +456,9 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 	proxyLogger := logging.ForComponent(base, "internal/wsforward")
 	shimLogger := logging.ForComponent(base, "internal/shim")
 	provider := identity.NewStatic(identity.Credential{BaseURL: upstream.URL, Token: "private-copilot-token"}, true)
-	registry := shim.Registry{{
-		Name:    "observed-bidirectional",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return hooks
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("observed-bidirectional", func(context.Context) any {
+		return hooks
+	})}
 	proxy := New(newTestCaller(provider, proxyLogger), time.Second, time.Second, 1<<20,
 		registry, proxyLogger, shimLogger, 375*time.Millisecond, WsMetrics{}, WithShimMonitorClock(clock))
 	defer func() {
@@ -554,15 +551,11 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 func TestProxyDroppedClientMessageIsNotForwardedOrCounted(t *testing.T) {
 	observed := &recordingWsMetrics{}
 	var logs bytes.Buffer
-	registry := shim.Registry{{
-		Name:    "drop-client-message",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return clientMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
-				return string(message.Data) != "drop"
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("drop-client-message", func(context.Context) any {
+		return clientMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
+			return string(message.Data) != "drop"
+		})
+	})}
 	received := make(chan string, 1)
 	client, handlerDone, resultSummaries, cleanup := startTelemetrySessionWithRegistry(
 		t,
@@ -614,15 +607,11 @@ func TestProxyDroppedClientMessageIsNotForwardedOrCounted(t *testing.T) {
 func TestProxyDroppedServerMessageIsNotForwardedOrCounted(t *testing.T) {
 	observed := &recordingWsMetrics{}
 	var logs bytes.Buffer
-	registry := shim.Registry{{
-		Name:    "drop-server-message",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return serverMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
-				return string(message.Data) != "drop"
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("drop-server-message", func(context.Context) any {
+		return serverMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
+			return string(message.Data) != "drop"
+		})
+	})}
 	client, handlerDone, resultSummaries, cleanup := startTelemetrySessionWithRegistry(
 		t,
 		slog.New(slog.NewTextHandler(&logs, nil)),
@@ -664,15 +653,11 @@ func TestProxyClientMessageShimPanicIsWarnedAndRedacted(t *testing.T) {
 	)
 	observed := &recordingWsMetrics{}
 	var logs bytes.Buffer
-	registry := shim.Registry{{
-		Name:    "panicking-client-message",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return clientMessageTransformFunc(func(context.Context, *shim.Message) bool {
-				panic(panicSecret)
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("panicking-client-message", func(context.Context) any {
+		return clientMessageTransformFunc(func(context.Context, *shim.Message) bool {
+			panic(panicSecret)
+		})
+	})}
 	upstreamClosed := make(chan websocket.StatusCode, 1)
 	client, handlerDone, resultSummaries, cleanup := startTelemetrySessionWithRegistry(
 		t,

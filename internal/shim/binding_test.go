@@ -1,0 +1,284 @@
+package shim_test
+
+import (
+	"context"
+	"slices"
+	"testing"
+
+	"github.com/ningw42/copilotd/internal/endpoint"
+	"github.com/ningw42/copilotd/internal/protocol/chatcompletions"
+	"github.com/ningw42/copilotd/internal/protocol/counttokens"
+	"github.com/ningw42/copilotd/internal/protocol/interactions"
+	"github.com/ningw42/copilotd/internal/protocol/messages"
+	"github.com/ningw42/copilotd/internal/protocol/responses"
+	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/sse"
+	"github.com/ningw42/copilotd/internal/usage"
+)
+
+// These assignments check the actual slots without constructing hooks.
+// Go rejects overlapping terms in the union, including aliases between
+// otherwise identical bindings. The exact WS shape excludes HTTP attribution.
+type distinctHookTypes interface {
+	messages.Hooks | counttokens.Hooks | responses.HTTPHooks | responses.WSHooks | chatcompletions.Hooks | interactions.Hooks
+}
+
+var (
+	_ func(context.Context) messages.Hooks        = shim.Registration{}.Messages
+	_ func(context.Context) counttokens.Hooks     = shim.Registration{}.CountTokens
+	_ func(context.Context) responses.HTTPHooks   = shim.Registration{}.ResponsesHTTP
+	_ func(context.Context) responses.WSHooks     = shim.Registration{}.ResponsesWS
+	_ func(context.Context) chatcompletions.Hooks = shim.Registration{}.ChatCompletions
+	_ func(context.Context) interactions.Hooks    = shim.Registration{}.Interactions
+	_ struct {
+		RewriteCreationModel func(string) (string, bool)
+		ObserveCompletion    func(responses.Completion)
+	} = responses.WSHooks{}
+)
+
+func TestBindingSnapshotsOnlyEnabledEndpointFactories(t *testing.T) {
+	var httpCalls, wsCalls int
+	registry := shim.Registry{
+		{Name: "disabled", ResponsesHTTP: func(context.Context) responses.HTTPHooks { panic("disabled factory") }},
+		{Name: "empty", Enabled: true,
+			ResponsesHTTP: func(context.Context) responses.HTTPHooks { httpCalls++; return responses.HTTPHooks{} },
+			ResponsesWS:   func(context.Context) responses.WSHooks { wsCalls++; return responses.WSHooks{} },
+		},
+	}
+	http := registry.BindHTTP(endpoint.OpenAIResponsesHTTP())
+	ws := registry.BindWS(endpoint.OpenAIResponsesWS())
+	excluded := registry.BindHTTP(endpoint.AnthropicCountTokens())
+	clear(registry)
+	if httpCalls != 0 || wsCalls != 0 {
+		t.Fatal("mount constructed a Shim")
+	}
+	ctx := t.Context()
+	for _, plan := range []shim.Plan{excluded, http, http, ws} {
+		chain := plan.NewChain(ctx)
+		if chain.HasBufferedTransformer() || chain.StreamAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil || chain.WSServerAdapter(ctx, nil) != nil {
+			t.Fatal("empty callbacks installed transport hooks")
+		}
+	}
+	if httpCalls != 2 || wsCalls != 1 {
+		t.Fatalf("constructed HTTP=%d WS=%d, want 2 and 1", httpCalls, wsCalls)
+	}
+}
+
+func TestEachHTTPBindingRunsOnlyItsOwnRewrite(t *testing.T) {
+	rewrite := func(label string) func(string) (string, bool) {
+		return func(model string) (string, bool) { return label + model, true }
+	}
+	registry := shim.Registry{{Name: "typed", Enabled: true,
+		Messages: func(context.Context) messages.Hooks { return messages.Hooks{RewriteRequestModel: rewrite("messages:")} },
+		CountTokens: func(context.Context) counttokens.Hooks {
+			return counttokens.Hooks{RewriteRequestModel: rewrite("count:")}
+		},
+		ChatCompletions: func(context.Context) chatcompletions.Hooks {
+			return chatcompletions.Hooks{RewriteRequestModel: rewrite("chat:")}
+		},
+		Interactions: func(context.Context) interactions.Hooks {
+			return interactions.Hooks{RewriteRequestModel: rewrite("interactions:")}
+		},
+		ResponsesHTTP: func(context.Context) responses.HTTPHooks {
+			return responses.HTTPHooks{RewriteRequestModel: rewrite("responses:")}
+		},
+	}}
+	ctx := t.Context()
+	for _, tc := range []struct {
+		ep   endpoint.HTTPForward
+		want string
+	}{
+		{endpoint.AnthropicMessages(), "messages:A"},
+		{endpoint.AnthropicCountTokens(), "count:A"},
+		{endpoint.OpenAIChatCompletions(), "chat:A"},
+		{endpoint.GoogleInteractions(), "interactions:A"},
+		{endpoint.OpenAIResponsesHTTP(), "responses:A"},
+	} {
+		c := registry.BindHTTP(tc.ep).NewChain(ctx)
+		if c.HasBufferedTransformer() || c.StreamAdapter(ctx, nil) != nil {
+			t.Errorf("%s: rewrite installed response hooks", tc.ep.Upstream())
+		}
+		_, got, err := c.RunRequest(ctx, "", nil, []byte(`{ "model" : "A" }`))
+		if err != nil || string(got) != `{ "model" : "`+tc.want+`" }` {
+			t.Errorf("%s: got %s, %v, want model %s", tc.ep.Upstream(), got, err, tc.want)
+		}
+	}
+	const agent = `{"model":"A","agent":null}`
+	_, got, err := registry.BindHTTP(endpoint.GoogleInteractions()).NewChain(ctx).RunRequest(ctx, "", nil, []byte(agent))
+	if err != nil || string(got) != agent {
+		t.Errorf("rewrote agent request: %s %v", got, err)
+	}
+}
+
+func TestMixedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
+	for _, outer := range []bool{true, false} {
+		var turns []usage.Turn
+		sink := recordFunc(func(turn usage.Turn) { turns = append(turns, turn) })
+		registry := shim.CanonicalRegistry(sink, map[string]string{"A": "B", "AA": "BB", "B": "C"})
+		for i := range registry {
+			registry[i].Enabled = true
+		}
+		var seen []string
+		probe := shim.Registration{Name: "probe", Enabled: true, ResponsesHTTP: func(context.Context) responses.HTTPHooks {
+			return responses.HTTPHooks{
+				RewriteRequestModel: func(model string) (string, bool) {
+					seen = append(seen, model)
+					return model + model, true
+				},
+				ObserveRequestedModel: func(model *string) { seen = append(seen, *model) },
+			}
+		}}
+		index := 0
+		want := []string{"A", "BB"}
+		if !outer {
+			// A later rewriter must also precede the bridged meter's attribution.
+			index = len(registry)
+			want = []string{"B", "BB"}
+		}
+		registry = slices.Insert(registry, index, probe)
+		ctx := t.Context()
+		c := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
+		_, got, err := c.RunRequest(ctx, "", nil, []byte(`{"model":"A"}`))
+		if err != nil || string(got) != `{"model":"BB"}` || !slices.Equal(seen, want) {
+			t.Errorf("outer=%v: got %s %v, saw %v, want %v", outer, got, err, seen, want)
+		}
+		const response = `{"id":"r","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}`
+		if got, err := c.RunBuffered(ctx, []byte(response)); err != nil || string(got) != response {
+			t.Errorf("response = %q %v", got, err)
+		}
+		if len(turns) != 1 || turns[0].RequestedModel == nil || *turns[0].RequestedModel != "BB" || turns[0].Model != "reported" {
+			t.Errorf("outer=%v: Turns = %+v", outer, turns)
+		}
+	}
+}
+
+type recordFunc func(usage.Turn)
+
+func (f recordFunc) Record(turn usage.Turn) { f(turn) }
+
+func TestMixedResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
+	const response = `{"id":"r","model":"reported","status":"completed","service_tier":"default","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`
+	const event = `{"type":"response.completed","response":` + response + `}`
+	for _, transport := range []usage.Transport{usage.TransportBuffered, usage.TransportSSE, usage.TransportWebSocket} {
+		for _, outer := range []bool{true, false} {
+			var order []string
+			var recorded usage.Turn
+			registry := shim.CanonicalRegistry(recordFunc(func(turn usage.Turn) { order = append(order, "meter"); recorded = turn }), nil)
+			registry[len(registry)-1].Enabled = true
+			observe := func(c responses.Completion) {
+				order = append(order, "probe")
+				if c.ResponseID != "r" || c.Transport != transport || c.ServiceTier == nil || *c.ServiceTier != "default" ||
+					c.Usage.TotalTokens == nil || *c.Usage.TotalTokens != 3 {
+					t.Fatalf("completion = %+v", c)
+				}
+				*c.ServiceTier = "changed"
+				*c.Usage.TotalTokens = 42
+			}
+			probe := shim.Registration{Name: "probe", Enabled: true,
+				ResponsesHTTP: func(context.Context) responses.HTTPHooks { return responses.HTTPHooks{ObserveCompletion: observe} },
+				ResponsesWS:   func(context.Context) responses.WSHooks { return responses.WSHooks{ObserveCompletion: observe} },
+			}
+			want := []string{"probe", "meter"}
+			if outer {
+				registry = append(shim.Registry{probe}, registry...)
+				want = []string{"meter", "probe"}
+			} else {
+				registry = append(registry, probe)
+			}
+			ctx := t.Context()
+			switch transport {
+			case usage.TransportBuffered:
+				c := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
+				if got, err := c.RunBuffered(ctx, []byte(response)); err != nil || string(got) != response {
+					t.Fatalf("buffered response = %q, %v", got, err)
+				}
+			case usage.TransportSSE:
+				stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, nil)
+				const raw = "event: response.completed\ndata: " + event + "\n\n"
+				if got := stream.Transform(ctx, sse.Frame{Type: "response.completed", Raw: []byte(raw)}); len(got) != 1 || string(got[0].Raw) != raw {
+					t.Fatalf("SSE = %q", got)
+				}
+			case usage.TransportWebSocket:
+				server := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
+				msg := &shim.Message{Kind: shim.MessageBinary, Data: []byte(event)}
+				if !server(ctx, msg) || msg.Kind != shim.MessageBinary || string(msg.Data) != event {
+					t.Fatalf("Message = %+v", msg)
+				}
+			}
+			native, ok := recorded.Usage.(usage.OpenAIUsage)
+			if !slices.Equal(order, want) || recorded.Transport != transport || recorded.OpenAIServiceTier == nil || *recorded.OpenAIServiceTier != "default" ||
+				!ok || native.TotalTokens == nil || *native.TotalTokens != 3 {
+				t.Errorf("%s: order %v, want %v with independent evidence; Turn=%+v", transport, order, want, recorded)
+			}
+		}
+	}
+}
+
+func TestMessagesObserversKeepRequestAndStreamStatePerInstance(t *testing.T) {
+	var got []string
+	registry := shim.Registry{{Name: "messages", Enabled: true, Messages: func(context.Context) messages.Hooks {
+		var requested string
+		return messages.Hooks{
+			ObserveRequestedModel: func(model *string) { requested = *model },
+			ObserveCompletion: func(c messages.Completion) {
+				if c.Usage.InputTokens != 1 || c.Usage.OutputTokens != 2 || c.Model != "model" {
+					t.Errorf("bad evidence: %+v", c)
+				}
+				got = append(got, requested+":"+string(c.Transport)+":"+c.ResponseID)
+			},
+		}
+	}}}
+	plan := registry.BindHTTP(endpoint.AnthropicMessages())
+	ctx := t.Context()
+	start := func(model string) *shim.Chain {
+		c := plan.NewChain(ctx)
+		if _, _, err := c.RunRequest(ctx, "", nil, []byte(`{"model":"`+model+`"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if !c.HasBufferedTransformer() {
+			t.Fatal("completion observer did not request buffering")
+		}
+		return c
+	}
+	const buffered = `{"type":"message","id":"m","model":"model","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}`
+	if body, err := start("one").RunBuffered(ctx, []byte(buffered)); err != nil || string(body) != buffered {
+		t.Fatalf("body = %q, %v", body, err)
+	}
+	a, b := start("two").StreamAdapter(ctx, nil), start("three").StreamAdapter(ctx, nil)
+	send := func(stream sse.FrameTransformer, kind, data string) {
+		raw := "event: " + kind + "\ndata: " + data + "\n\n"
+		if frames := stream.Transform(ctx, sse.Frame{Type: kind, Raw: []byte(raw)}); len(frames) != 1 || string(frames[0].Raw) != raw {
+			t.Fatalf("frames = %q", frames)
+		}
+	}
+	send(a, "message_start", `{"type":"message_start","message":{"id":"a","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`)
+	send(b, "message_start", `{"type":"message_start","message":{"id":"b","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`)
+	send(b, "message_stop", `{"type":"message_stop"}`)
+	send(a, "message_stop", `{"type":"message_stop"}`)
+	if want := []string{"one:buffered:m", "three:sse:b", "two:sse:a"}; !slices.Equal(got, want) {
+		t.Fatalf("observations = %v, want %v", got, want)
+	}
+}
+
+func TestReplacingOneSlotDoesNotRunItsBridgeOrDisplaceAnotherBinding(t *testing.T) {
+	// Simulate migrating just the HTTP side of an existing registration.
+	registry := shim.CanonicalRegistry(nil, map[string]string{"a": "legacy", "typed": "twice"})
+	for i := range registry {
+		if registry[i].Name == "model-override" {
+			registry[i].Enabled = true
+			registry[i].ResponsesHTTP = func(context.Context) responses.HTTPHooks {
+				return responses.HTTPHooks{RewriteRequestModel: func(model string) (string, bool) { return "typed", model == "a" }}
+			}
+		}
+	}
+	ctx := t.Context()
+	http := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
+	if _, got, err := http.RunRequest(ctx, "", nil, []byte(`{"model":"a"}`)); err != nil || string(got) != `{"model":"typed"}` {
+		t.Fatalf("HTTP: got %s, %v", got, err)
+	}
+	client := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSClientAdapter(ctx, nil)
+	msg := &shim.Message{Kind: shim.MessageText, Data: []byte(`{"type":"response.create","model":"a"}`)}
+	if client == nil || !client(ctx, msg) || string(msg.Data) != `{"type":"response.create","model":"legacy"}` {
+		t.Fatalf("WebSocket: got %s", msg.Data)
+	}
+}

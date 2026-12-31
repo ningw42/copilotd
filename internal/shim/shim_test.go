@@ -12,15 +12,11 @@ import (
 
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/logging"
+	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/requestsummary"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/sse"
 )
-
-type surfaceRouteRecorder struct {
-	surface endpoint.Surface
-	route   endpoint.Route
-	calls   int
-}
 
 type wrappingShim struct {
 	name   string
@@ -54,90 +50,10 @@ func (f streamOutcomeObserverFunc) ObserveStreamOutcome(surface string, outcome 
 
 func TestChainConstructionMarksHookOverrunCountApplicable(t *testing.T) {
 	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
-	_ = (Registry(nil)).NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	_ = (Registry(nil)).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 
 	publication := summary.Finish(requestsummary.ResponseResult{})
 	assertHookOverrunsAttr(t, publication, 0)
-}
-
-func TestChainConstructsEnabledShimsOnceWithSurfaceAndRoute(t *testing.T) {
-	ctx := context.Background()
-	disabledCalls := 0
-	recorded := surfaceRouteRecorder{}
-	registry := Registry{
-		{
-			Name:    "disabled",
-			Enabled: false,
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-				disabledCalls++
-				return NopShim{}
-			},
-		},
-		{
-			Name:    "enabled",
-			Enabled: true,
-			New: func(_ context.Context, surface endpoint.Surface, route endpoint.Route) any {
-				recorded.surface = surface
-				recorded.route = route
-				recorded.calls++
-				return NopShim{}
-			},
-		},
-	}
-
-	_ = registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
-
-	if disabledCalls != 0 {
-		t.Fatalf("disabled constructor calls = %d, want 0", disabledCalls)
-	}
-	if recorded.calls != 1 || recorded.surface != endpoint.OpenAI || recorded.route != "/responses" {
-		t.Fatalf("enabled constructor = %+v, want one call for OpenAI /responses", recorded)
-	}
-}
-
-func TestChainConstructsEnabledShimOnlyWithinItsScope(t *testing.T) {
-	ctx := context.Background()
-	scopeCalls := surfaceRouteRecorder{}
-	constructorCalls := 0
-	registry := Registry{{
-		Name:    "scoped",
-		Enabled: true,
-		Scope: func(surface endpoint.Surface, route endpoint.Route) bool {
-			scopeCalls.surface = surface
-			scopeCalls.route = route
-			scopeCalls.calls++
-			return surface == endpoint.OpenAI && route == endpoint.RouteOpenAIResponses
-		},
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			constructorCalls++
-			return allPostCommitHooks{}
-		},
-	}}
-
-	excluded := registry.NewChain(ctx, endpoint.Anthropic, endpoint.RouteAnthropicMessages)
-
-	if scopeCalls.calls != 1 || scopeCalls.surface != endpoint.Anthropic || scopeCalls.route != endpoint.RouteAnthropicMessages {
-		t.Fatalf("scope predicate = %+v, want one call for Anthropic /v1/messages", scopeCalls)
-	}
-	if constructorCalls != 0 {
-		t.Fatalf("out-of-scope constructor calls = %d, want 0", constructorCalls)
-	}
-
-	if excluded.StreamAdapter(ctx, nil) != nil || excluded.WSClientAdapter(ctx, nil) != nil || excluded.WSServerAdapter(ctx, nil) != nil {
-		t.Error("out-of-scope registration installed post-commit adapters")
-	}
-
-	included := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
-
-	if scopeCalls.calls != 2 || scopeCalls.surface != endpoint.OpenAI || scopeCalls.route != endpoint.RouteOpenAIResponses {
-		t.Fatalf("scope predicate after matching Surface/Route pair = %+v, want second call for OpenAI /responses", scopeCalls)
-	}
-	if constructorCalls != 1 {
-		t.Fatalf("in-scope constructor calls = %d, want 1", constructorCalls)
-	}
-	if included.StreamAdapter(ctx, nil) == nil || included.WSClientAdapter(ctx, nil) == nil || included.WSServerAdapter(ctx, nil) == nil {
-		t.Error("in-scope registration missing post-commit adapters")
-	}
 }
 
 func TestChainRunsRequestOutwardAndPreludeInward(t *testing.T) {
@@ -146,15 +62,11 @@ func TestChainRunsRequestOutwardAndPreludeInward(t *testing.T) {
 	registry := Registry{}
 	for _, name := range []string{"one", "two", "three"} {
 		name := name
-		registry = append(registry, Registration{
-			Name:    name,
-			Enabled: true,
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-				return &wrappingShim{name: name, events: &events}
-			},
-		})
+		registry = append(registry, shimtest.HTTP(name, func(context.Context) any {
+			return &wrappingShim{name: name, events: &events}
+		}, endpoint.AnthropicMessages()))
 	}
-	chain := registry.NewChain(ctx, endpoint.Anthropic, endpoint.RouteAnthropicMessages)
+	chain := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
 
 	header, body, err := chain.RunRequest(ctx, "model=x%2Fy", http.Header{"X-Request-Order": {"seed"}}, []byte("seed"))
 	if err != nil {
@@ -201,13 +113,9 @@ func (s *queryReadingShim) TransformRequest(_ context.Context, r *Request) error
 
 func TestRunRequestOwnsCarrierAndReturnsWholeFieldReassignments(t *testing.T) {
 	instance := &queryReadingShim{}
-	chain := (Registry{{
-		Name:    "reader",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return instance
-		},
-	}}).NewChain(context.Background(), endpoint.Anthropic, endpoint.RouteAnthropicMessages)
+	chain := (Registry{shimtest.HTTP("reader", func(context.Context) any {
+		return instance
+	}, endpoint.AnthropicMessages())}).BindHTTP(endpoint.AnthropicMessages()).NewChain(context.Background())
 
 	header, body, err := chain.RunRequest(context.Background(), "q=a%2Fb", http.Header{"X-Old": {"value"}}, []byte("old"))
 	if err != nil {
@@ -239,15 +147,11 @@ func TestChainRunsBufferedResponseInwardAndOwnsCarrier(t *testing.T) {
 	registry := Registry{}
 	for _, name := range []string{"one", "two", "three"} {
 		name := name
-		registry = append(registry, Registration{
-			Name:    name,
-			Enabled: true,
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-				return &bufferedWrappingShim{name: name, events: &events}
-			},
-		})
+		registry = append(registry, shimtest.HTTP(name, func(context.Context) any {
+			return &bufferedWrappingShim{name: name, events: &events}
+		}, endpoint.AnthropicMessages()))
 	}
-	chain := registry.NewChain(context.Background(), endpoint.Anthropic, endpoint.RouteAnthropicMessages)
+	chain := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(context.Background())
 
 	body, err := chain.RunBuffered(context.Background(), []byte("seed"))
 	if err != nil {
@@ -265,20 +169,10 @@ func TestChainRunsBufferedResponseInwardAndOwnsCarrier(t *testing.T) {
 
 func TestChainBuffersResponseOnlyWhenEnabledInstanceImplementsHook(t *testing.T) {
 	ctx := context.Background()
-	withoutHook := (Registry{{
-		Name:    "nop",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return NopShim{}
-		},
-	}}).NewChain(ctx, endpoint.Anthropic, endpoint.RouteAnthropicMessages)
-	withHook := (Registry{{
-		Name:    "buffered",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return &bufferedWrappingShim{}
-		},
-	}}).NewChain(ctx, endpoint.Anthropic, endpoint.RouteAnthropicMessages)
+	withoutHook := (Registry{{Name: "nop", Enabled: true}}).BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
+	withHook := (Registry{shimtest.HTTP("buffered", func(context.Context) any {
+		return &bufferedWrappingShim{}
+	}, endpoint.AnthropicMessages())}).BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
 
 	if withoutHook.HasBufferedTransformer() {
 		t.Error("nop chain unexpectedly opts into buffering")
@@ -318,16 +212,12 @@ func TestStreamAdapterMonitorsDirectEventTransform(t *testing.T) {
 	logs := &hookLogRecorder{minimum: slog.LevelDebug}
 	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
 	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
-	chain := (Registry{{
-		Name:    "slow-event",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return eventTransformFunc(func(_ context.Context, frame sse.Frame) []sse.Frame {
-				clock.Advance(time.Second)
-				return []sse.Frame{frame}
-			})
-		},
-	}}).NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := (Registry{shimtest.HTTP("slow-event", func(context.Context) any {
+		return eventTransformFunc(func(_ context.Context, frame sse.Frame) []sse.Frame {
+			clock.Advance(time.Second)
+			return []sse.Frame{frame}
+		})
+	}, endpoint.OpenAIResponsesHTTP())}).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	adapter := chain.StreamAdapter(ctx, monitor)
 
 	got := adapter.Transform(ctx, sse.Frame{Type: "delta", Raw: []byte("verbatim")})
@@ -356,17 +246,13 @@ func TestStreamAdapterContinuesMonitoringAfterRequestCancellation(t *testing.T) 
 	ctx, summary := requestsummary.Begin(ctx, streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	chain := (Registry{{
-		Name:    "canceled-sse",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return eventTransformFunc(func(_ context.Context, frame sse.Frame) []sse.Frame {
-				close(entered)
-				<-release
-				return []sse.Frame{frame}
-			})
-		},
-	}}).NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := (Registry{shimtest.HTTP("canceled-sse", func(context.Context) any {
+		return eventTransformFunc(func(_ context.Context, frame sse.Frame) []sse.Frame {
+			close(entered)
+			<-release
+			return []sse.Frame{frame}
+		})
+	}, endpoint.OpenAIResponsesHTTP())}).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	adapter := chain.StreamAdapter(ctx, monitor)
 	done := make(chan struct{})
 	go func() {
@@ -392,16 +278,12 @@ func TestStreamAdapterMonitoredPanicKeepsValueAndAttribution(t *testing.T) {
 	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
 	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	panicValue := &struct{ label string }{label: "original"}
-	chain := (Registry{{
-		Name:    "panicking-event",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return eventTransformFunc(func(context.Context, sse.Frame) []sse.Frame {
-				clock.Advance(time.Second)
-				panic(panicValue)
-			})
-		},
-	}}).NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := (Registry{shimtest.HTTP("panicking-event", func(context.Context) any {
+		return eventTransformFunc(func(context.Context, sse.Frame) []sse.Frame {
+			clock.Advance(time.Second)
+			panic(panicValue)
+		})
+	}, endpoint.OpenAIResponsesHTTP())}).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 
 	var recovered any
 	func() {
@@ -425,16 +307,12 @@ func TestStreamAdapterConfiguredZeroDisablesMonitoring(t *testing.T) {
 	logs := &hookLogRecorder{minimum: slog.LevelDebug}
 	monitor := NewMonitor(slog.New(logs), 0, WithClock(clock))
 	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
-	chain := (Registry{{
-		Name:    "unmonitored-event",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return eventTransformFunc(func(_ context.Context, frame sse.Frame) []sse.Frame {
-				clock.Advance(10 * time.Second)
-				return []sse.Frame{frame}
-			})
-		},
-	}}).NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := (Registry{shimtest.HTTP("unmonitored-event", func(context.Context) any {
+		return eventTransformFunc(func(_ context.Context, frame sse.Frame) []sse.Frame {
+			clock.Advance(10 * time.Second)
+			return []sse.Frame{frame}
+		})
+	}, endpoint.OpenAIResponsesHTTP())}).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 
 	frames := chain.StreamAdapter(ctx, monitor).Transform(ctx, sse.Frame{Raw: []byte("verbatim")})
 	publication := summary.Finish(requestsummary.ResponseResult{})
@@ -455,18 +333,18 @@ func TestStreamAdapterFoldsInnerToOuterWithFanout(t *testing.T) {
 		}
 	}
 	registry := Registry{
-		{Name: "outer", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return wrap("outer") }},
-		{Name: "fanout", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any {
+		shimtest.HTTP("outer", func(context.Context) any { return wrap("outer") }, endpoint.AnthropicMessages()),
+		shimtest.HTTP("fanout", func(context.Context) any {
 			return eventTransformFunc(func(_ context.Context, frame sse.Frame) []sse.Frame {
 				return []sse.Frame{
 					{Type: frame.Type, Raw: []byte("left(" + string(frame.Raw) + ")")},
 					{Type: frame.Type, Raw: []byte("right(" + string(frame.Raw) + ")")},
 				}
 			})
-		}},
-		{Name: "inner", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return wrap("inner") }},
+		}, endpoint.AnthropicMessages()),
+		shimtest.HTTP("inner", func(context.Context) any { return wrap("inner") }, endpoint.AnthropicMessages()),
 	}
-	adapter := registry.NewChain(context.Background(), endpoint.Anthropic, endpoint.RouteAnthropicMessages).StreamAdapter(context.Background(), nil)
+	adapter := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(context.Background()).StreamAdapter(context.Background(), nil)
 
 	frames := adapter.Transform(context.Background(), sse.Frame{Type: "delta", Raw: []byte("seed")})
 	want := []sse.Frame{
@@ -492,9 +370,9 @@ func TestStreamAdapterMonitorsFinalizerAndFinalizationSweepTransforms(t *testing
 		return []sse.Frame{{Type: "message_stop", Raw: []byte("terminal")}}
 	})
 	adapter := (Registry{
-		{Name: "outer-transform", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return outer }},
-		{Name: "inner-finalize", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return inner }},
-	}).NewChain(ctx, endpoint.Anthropic, endpoint.RouteAnthropicMessages).StreamAdapter(ctx, monitor)
+		shimtest.HTTP("outer-transform", func(context.Context) any { return outer }, endpoint.AnthropicMessages()),
+		shimtest.HTTP("inner-finalize", func(context.Context) any { return inner }, endpoint.AnthropicMessages()),
+	}).BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx).StreamAdapter(ctx, monitor)
 
 	frames := adapter.Finalize(ctx)
 
@@ -536,10 +414,10 @@ func TestStreamAdapterRetransformsInnerFinalizeOutputThroughOuterHooks(t *testin
 		return []sse.Frame{{Type: frame.Type, Raw: []byte("altered(" + string(frame.Raw) + ")")}}
 	})
 	registry := Registry{
-		{Name: "outer-alter", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return outer }},
-		{Name: "inner-hold", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return inner }},
+		shimtest.HTTP("outer-alter", func(context.Context) any { return outer }, endpoint.AnthropicMessages()),
+		shimtest.HTTP("inner-hold", func(context.Context) any { return inner }, endpoint.AnthropicMessages()),
 	}
-	adapter := registry.NewChain(context.Background(), endpoint.Anthropic, endpoint.RouteAnthropicMessages).StreamAdapter(context.Background(), nil)
+	adapter := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(context.Background()).StreamAdapter(context.Background(), nil)
 
 	frames := adapter.Transform(context.Background(), sse.Frame{Type: "message_stop", Raw: []byte("X")})
 	if len(frames) != 0 {
@@ -556,13 +434,7 @@ func TestNilPostCommitAdaptersBypassEnabledMonitor(t *testing.T) {
 	clock := newFakeMonitorClock()
 	monitor := NewMonitor(slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second, WithClock(clock))
 	ctx := context.Background()
-	chain := (Registry{{
-		Name:    "no-post-commit-hooks",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return NopShim{}
-		},
-	}}).NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := (Registry{{Name: "no-post-commit-hooks", Enabled: true}}).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 
 	if adapter := chain.StreamAdapter(ctx, monitor); adapter != nil {
 		t.Errorf("StreamAdapter() = %T, want nil", adapter)
@@ -580,18 +452,14 @@ func TestNilPostCommitAdaptersBypassEnabledMonitor(t *testing.T) {
 
 func TestStreamAdapterSelectionAndHoldSemantics(t *testing.T) {
 	ctx := context.Background()
-	if adapter := (Registry{{Name: "nop", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return NopShim{} }}}).
-		NewChain(ctx, endpoint.Anthropic, endpoint.RouteAnthropicMessages).StreamAdapter(ctx, nil); adapter != nil {
+	if adapter := (Registry{{Name: "nop", Enabled: true}}).
+		BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx).StreamAdapter(ctx, nil); adapter != nil {
 		t.Errorf("nop StreamAdapter() = %T, want nil fast path", adapter)
 	}
-	finalizerOnly := Registry{{
-		Name:    "finalizer-only",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return streamFinalizerFunc(func(context.Context) []sse.Frame { return nil })
-		},
-	}}
-	if adapter := finalizerOnly.NewChain(ctx, endpoint.Anthropic, endpoint.RouteAnthropicMessages).StreamAdapter(ctx, nil); adapter == nil {
+	finalizerOnly := Registry{shimtest.HTTP("finalizer-only", func(context.Context) any {
+		return streamFinalizerFunc(func(context.Context) []sse.Frame { return nil })
+	}, endpoint.AnthropicMessages())}
+	if adapter := finalizerOnly.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx).StreamAdapter(ctx, nil); adapter == nil {
 		t.Error("finalizer-only StreamAdapter() = nil, want composed transformer")
 	}
 
@@ -602,45 +470,14 @@ func TestStreamAdapterSelectionAndHoldSemantics(t *testing.T) {
 	})
 	hold := eventTransformFunc(func(context.Context, sse.Frame) []sse.Frame { return nil })
 	adapter := (Registry{
-		{Name: "outer", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return outer }},
-		{Name: "inner-hold", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return hold }},
-	}).NewChain(ctx, endpoint.Anthropic, endpoint.RouteAnthropicMessages).StreamAdapter(ctx, nil)
+		shimtest.HTTP("outer", func(context.Context) any { return outer }, endpoint.AnthropicMessages()),
+		shimtest.HTTP("inner-hold", func(context.Context) any { return hold }, endpoint.AnthropicMessages()),
+	}).BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx).StreamAdapter(ctx, nil)
 	frames := adapter.Transform(ctx, sse.Frame{Type: "delta", Raw: []byte("held")})
 	if len(frames) != 0 || outerCalls != 0 {
 		t.Errorf("held Transform() = %#v, outer calls %d; want no output/calls", frames, outerCalls)
 	}
 }
-
-func TestNopShimImplementsNoHooks(t *testing.T) {
-	nop := any(NopShim{})
-	if _, ok := nop.(RequestTransformer); ok {
-		t.Error("NopShim unexpectedly implements RequestTransformer")
-	}
-	if _, ok := nop.(PreludeTransformer); ok {
-		t.Error("NopShim unexpectedly implements PreludeTransformer")
-	}
-	if _, ok := nop.(BufferedTransformer); ok {
-		t.Error("NopShim unexpectedly implements BufferedTransformer")
-	}
-	if _, ok := nop.(EventTransformer); ok {
-		t.Error("NopShim unexpectedly implements EventTransformer")
-	}
-	if _, ok := nop.(StreamFinalizer); ok {
-		t.Error("NopShim unexpectedly implements StreamFinalizer")
-	}
-}
-
-type allPostCommitHooks struct{}
-
-func (allPostCommitHooks) TransformEvent(_ context.Context, frame sse.Frame) []sse.Frame {
-	return []sse.Frame{frame}
-}
-
-func (allPostCommitHooks) Finalize(context.Context) []sse.Frame { return nil }
-
-func (allPostCommitHooks) TransformClientMessage(context.Context, *Message) bool { return true }
-
-func (allPostCommitHooks) TransformServerMessage(context.Context, *Message) bool { return true }
 
 type monitoredWebSocketHooks struct {
 	clock     *fakeMonitorClock
@@ -668,13 +505,9 @@ func TestWebSocketAdaptersMonitorBothDirectionsWithSharedRecorder(t *testing.T) 
 	executionCtx := context.WithValue(context.Background(), struct{ name string }{"context"}, "process-rooted execution")
 	logCtx := context.WithValue(requestCtx, struct{ name string }{"context"}, "correlated response")
 	hooks := &monitoredWebSocketHooks{clock: clock}
-	chain := (Registry{{
-		Name:    "both-directions",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return hooks
-		},
-	}}).NewChain(requestCtx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := (Registry{shimtest.WS("both-directions", func(context.Context) any {
+		return hooks
+	})}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(requestCtx)
 
 	if emit := chain.WSClientAdapter(logCtx, monitor)(executionCtx, &Message{}); !emit {
 		t.Fatal("client adapter dropped message")
@@ -723,13 +556,9 @@ func TestWebSocketDirectionsCountConcurrentOverrunsOnSharedRecorder(t *testing.T
 	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
 	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	hooks := &blockingWebSocketHooks{entered: make(chan string, 2), release: make(chan struct{})}
-	chain := (Registry{{
-		Name:    "concurrent-directions",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return hooks
-		},
-	}}).NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := (Registry{shimtest.WS("concurrent-directions", func(context.Context) any {
+		return hooks
+	})}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 	client := chain.WSClientAdapter(ctx, monitor)
 	server := chain.WSServerAdapter(ctx, monitor)
 
@@ -763,13 +592,9 @@ func TestWebSocketAdapterContinuesMonitoringAfterServerDrain(t *testing.T) {
 	requestCtx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	drainCtx, startDrain := context.WithCancel(context.Background())
 	hooks := &blockingWebSocketHooks{entered: make(chan string, 1), release: make(chan struct{})}
-	chain := (Registry{{
-		Name:    "draining-websocket",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return hooks
-		},
-	}}).NewChain(requestCtx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := (Registry{shimtest.WS("draining-websocket", func(context.Context) any {
+		return hooks
+	})}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(requestCtx)
 	adapter := chain.WSClientAdapter(requestCtx, monitor)
 	done := make(chan struct{})
 	go func() {
@@ -795,13 +620,9 @@ func TestWebSocketAdaptersConfiguredZeroDisableMonitoring(t *testing.T) {
 	monitor := NewMonitor(slog.New(logs), 0, WithClock(clock))
 	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	hooks := &monitoredWebSocketHooks{clock: clock}
-	chain := (Registry{{
-		Name:    "disabled-monitoring",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return hooks
-		},
-	}}).NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := (Registry{shimtest.WS("disabled-monitoring", func(context.Context) any {
+		return hooks
+	})}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 
 	if !chain.WSClientAdapter(ctx, monitor)(context.Background(), &Message{}) ||
 		!chain.WSServerAdapter(ctx, monitor)(context.Background(), &Message{}) {
@@ -815,26 +636,58 @@ func TestWebSocketAdaptersConfiguredZeroDisableMonitoring(t *testing.T) {
 	assertHookOverrunsAttr(t, publication, 0)
 }
 
-func TestPostCommitAdaptersRetainExactRegistrationIdentity(t *testing.T) {
-	chain := (Registry{
-		{Name: "first", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return allPostCommitHooks{} }},
-		{Name: "second", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return allPostCommitHooks{} }},
-	}).NewChain(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses)
-
-	if got := []string{chain.instances[0].name, chain.instances[1].name}; !reflect.DeepEqual(got, []string{"first", "second"}) {
-		t.Fatalf("Chain registration names = %v, want [first second]", got)
+func TestMixedPostCommitStepsAttributeEachOverrunToItsRegistration(t *testing.T) {
+	clock := newFakeMonitorClock()
+	logs := &hookLogRecorder{}
+	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
+	slow := func(responses.Completion) { clock.Advance(time.Second) }
+	typed := Registration{Name: "typed", Enabled: true,
+		ResponsesHTTP: func(context.Context) responses.HTTPHooks { return responses.HTTPHooks{ObserveCompletion: slow} },
+		ResponsesWS: func(context.Context) responses.WSHooks {
+			return responses.WSHooks{
+				RewriteCreationModel: func(model string) (string, bool) {
+					clock.Advance(time.Second)
+					return model, false
+				},
+				ObserveCompletion: slow,
+			}
+		},
 	}
-	stream := chain.StreamAdapter(context.Background(), nil).(*sseAdapter)
-	if got := []string{stream.instances[0].name, stream.instances[1].name}; !reflect.DeepEqual(got, []string{"first", "second"}) {
-		t.Fatalf("SSE participant names = %v, want [first second]", got)
+	registry := Registry{
+		shimtest.HTTP("legacy-http", func(context.Context) any {
+			return eventTransformFunc(func(_ context.Context, f sse.Frame) []sse.Frame {
+				clock.Advance(time.Second)
+				return []sse.Frame{f}
+			})
+		}, endpoint.OpenAIResponsesHTTP()),
+		typed,
+		shimtest.WS("legacy-ws", func(context.Context) any { return &monitoredWebSocketHooks{clock: clock} }),
 	}
-	clients := chain.clientMessageParticipants()
-	if got := []string{clients[0].name, clients[1].name}; !reflect.DeepEqual(got, []string{"first", "second"}) {
-		t.Fatalf("client-message participant names = %v, want [first second]", got)
+	const event = `{"type":"response.completed","response":{"id":"r","status":"completed","model":"m","usage":{"input_tokens":0,"output_tokens":1}}}`
+	ctx, httpSummary := requestsummary.Begin(t.Context(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
+	stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, monitor)
+	stream.Transform(ctx, sse.Frame{Type: "response.completed", Raw: []byte("event: response.completed\ndata: " + event + "\n\n")})
+	assertHookOverrunsAttr(t, httpSummary.Finish(requestsummary.ResponseResult{}), 2)
+	ctx, wsSummary := requestsummary.Begin(t.Context(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
+	session := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
+	session.WSClientAdapter(ctx, monitor)(ctx, &Message{Kind: MessageText, Data: []byte(`{"type":"response.create","model":"m"}`)})
+	session.WSServerAdapter(ctx, monitor)(ctx, &Message{Kind: MessageBinary, Data: []byte(event)})
+	assertHookOverrunsAttr(t, wsSummary.Finish(requestsummary.ResponseResult{}), 4)
+	want := []string{
+		"typed:event_transform", "legacy-http:event_transform",
+		"typed:client_message_transform", "legacy-ws:client_message_transform",
+		"legacy-ws:server_message_transform", "typed:server_message_transform",
 	}
-	servers := chain.serverMessageParticipants()
-	if got := []string{servers[0].name, servers[1].name}; !reflect.DeepEqual(got, []string{"first", "second"}) {
-		t.Fatalf("server-message participant names = %v, want [first second]", got)
+	records := logs.snapshot()
+	if len(records) != 2*len(want) {
+		t.Fatalf("overrun records = %d, want %d", len(records), 2*len(want))
+	}
+	for i, record := range records {
+		got := record.attrs[logging.ShimKey].String() + ":" + record.attrs[logging.HookKey].String()
+		state := []hookState{hookStateInFlight, hookStateReturned}[i%2]
+		if got != want[i/2] || recordedHookState(record) != state {
+			t.Errorf("record %d = %s %s, want %s %s", i, got, recordedHookState(record), want[i/2], state)
+		}
 	}
 }
 
@@ -856,10 +709,12 @@ func TestCanonicalRegistryShipsDisabledNop(t *testing.T) {
 	if len(registry) < 1 || registry[0].Name != "nop" || registry[0].Enabled {
 		t.Fatalf("CanonicalRegistry()[0] = %+v, want disabled nop first", registry)
 	}
-	if registry[0].Scope != nil {
-		t.Fatal("nop registration unexpectedly gained Surface/Route scope")
-	}
-	if registry[0].New == nil {
-		t.Fatal("nop registration has nil factory")
+	registry[0].Enabled = true
+	ctx := t.Context()
+	for _, plan := range []Plan{registry.BindHTTP(endpoint.AnthropicMessages()), registry.BindWS(endpoint.OpenAIResponsesWS())} {
+		c := plan.NewChain(ctx)
+		if c.HasBufferedTransformer() || c.StreamAdapter(ctx, nil) != nil || c.WSClientAdapter(ctx, nil) != nil || c.WSServerAdapter(ctx, nil) != nil {
+			t.Fatal("nop installed a transport hook")
+		}
 	}
 }

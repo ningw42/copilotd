@@ -7,6 +7,7 @@ import (
 
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 )
 
 type clientMessageTransformFunc func(context.Context, *shim.Message) bool
@@ -22,13 +23,7 @@ func (f serverMessageTransformFunc) TransformServerMessage(ctx context.Context, 
 }
 
 func TestWebSocketAdaptersAreNilWithoutDirectionalParticipants(t *testing.T) {
-	chain := (shim.Registry{{
-		Name:    "nop",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return shim.NopShim{}
-		},
-	}}).NewChain(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := (shim.Registry{{Name: "nop", Enabled: true}}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(context.Background())
 
 	if adapter := chain.WSClientAdapter(context.Background(), nil); adapter != nil {
 		t.Errorf("WSClientAdapter() = %T, want nil", adapter)
@@ -42,19 +37,15 @@ func TestWSClientAdapterFoldsParticipantsInRegistrationOrder(t *testing.T) {
 	registry := shim.Registry{}
 	for _, name := range []string{"outer", "middle", "inner"} {
 		name := name
-		registry = append(registry, shim.Registration{
-			Name:    name,
-			Enabled: true,
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-				return clientMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
-					message.Data = []byte(name + "(" + string(message.Data) + ")")
-					message.Kind = shim.MessageBinary
-					return true
-				})
-			},
-		})
+		registry = append(registry, shimtest.WS(name, func(context.Context) any {
+			return clientMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
+				message.Data = []byte(name + "(" + string(message.Data) + ")")
+				message.Kind = shim.MessageBinary
+				return true
+			})
+		}))
 	}
-	adapter := registry.NewChain(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses).WSClientAdapter(context.Background(), nil)
+	adapter := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(context.Background()).WSClientAdapter(context.Background(), nil)
 	if adapter == nil {
 		t.Fatal("WSClientAdapter() = nil, want composed transform")
 	}
@@ -77,19 +68,15 @@ func TestWSServerAdapterFoldsParticipantsInReverseRegistrationOrder(t *testing.T
 	registry := shim.Registry{}
 	for _, name := range []string{"outer", "middle", "inner"} {
 		name := name
-		registry = append(registry, shim.Registration{
-			Name:    name,
-			Enabled: true,
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-				return serverMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
-					message.Data = []byte(name + "(" + string(message.Data) + ")")
-					message.Kind = shim.MessageText
-					return true
-				})
-			},
-		})
+		registry = append(registry, shimtest.WS(name, func(context.Context) any {
+			return serverMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
+				message.Data = []byte(name + "(" + string(message.Data) + ")")
+				message.Kind = shim.MessageText
+				return true
+			})
+		}))
 	}
-	adapter := registry.NewChain(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses).WSServerAdapter(context.Background(), nil)
+	adapter := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(context.Background()).WSServerAdapter(context.Background(), nil)
 	if adapter == nil {
 		t.Fatal("WSServerAdapter() = nil, want composed transform")
 	}
@@ -117,17 +104,17 @@ func TestWSClientAdapterDropShortCircuitsRemainingParticipants(t *testing.T) {
 		}
 	}
 	registry := shim.Registry{
-		{Name: "first", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any {
+		shimtest.WS("first", func(context.Context) any {
 			return clientTransform("first", true)
-		}},
-		{Name: "drop", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any {
+		}),
+		shimtest.WS("drop", func(context.Context) any {
 			return clientTransform("drop", false)
-		}},
-		{Name: "never", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any {
+		}),
+		shimtest.WS("never", func(context.Context) any {
 			return clientTransform("never", true)
-		}},
+		}),
 	}
-	adapter := registry.NewChain(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses).WSClientAdapter(context.Background(), nil)
+	adapter := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(context.Background()).WSClientAdapter(context.Background(), nil)
 
 	if emit := adapter(context.Background(), &shim.Message{}); emit {
 		t.Fatal("adapter() = emit true, want intentional drop")
@@ -146,17 +133,17 @@ func TestWSServerAdapterDropShortCircuitsRemainingParticipants(t *testing.T) {
 		}
 	}
 	registry := shim.Registry{
-		{Name: "never", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any {
+		shimtest.WS("never", func(context.Context) any {
 			return serverTransform("never", true)
-		}},
-		{Name: "drop", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any {
+		}),
+		shimtest.WS("drop", func(context.Context) any {
 			return serverTransform("drop", false)
-		}},
-		{Name: "first", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any {
+		}),
+		shimtest.WS("first", func(context.Context) any {
 			return serverTransform("first", true)
-		}},
+		}),
 	}
-	adapter := registry.NewChain(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses).WSServerAdapter(context.Background(), nil)
+	adapter := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(context.Background()).WSServerAdapter(context.Background(), nil)
 
 	if emit := adapter(context.Background(), &shim.Message{}); emit {
 		t.Fatal("adapter() = emit true, want intentional drop")

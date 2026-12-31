@@ -1,6 +1,9 @@
-package shim
+package wire
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestScanTopLevelMembersReportsOccurrencesSpansAndStrictStrings(t *testing.T) {
 	for _, tc := range []struct {
@@ -104,7 +107,7 @@ func TestScanTopLevelMembersYieldsNoEvidenceUnlessPayloadIsOneObject(t *testing.
 		{name: "invalid UTF-8 in the member", payload: "{\"model\":\"A\xff\"}"},
 		{name: "invalid UTF-8 elsewhere", payload: "{\"model\":\"A\",\"input\":\"\xff\"}"},
 		// Go's JSON decoders stop at 10,000 levels of nesting.
-		{name: "nesting beyond the decoder's depth limit", payload: `{"model":"A","x":` + nestedArrays(20000) + `}`},
+		{name: "nesting beyond the decoder's depth limit", payload: `{"model":"A","x":` + strings.Repeat("[", 20000) + "0" + strings.Repeat("]", 20000) + `}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := []byte(tc.payload)

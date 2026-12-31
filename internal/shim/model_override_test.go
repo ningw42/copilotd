@@ -26,18 +26,11 @@ func enableOnly(t *testing.T, registry Registry, names ...string) Registry {
 	return registry
 }
 
-// modelOverrideChain builds the request or session chain exactly as the
-// forwarders do, with only the canonical model-override registration enabled.
-func modelOverrideChain(t *testing.T, rules map[string]string, surface endpoint.Surface, route endpoint.Route) *Chain {
-	t.Helper()
-	return enableOnly(t, CanonicalRegistry(nil, rules), "model-override").NewChain(context.Background(), surface, route)
-}
-
 // overrideHTTPBody runs one inbound HTTP request body through the enabled
 // Model override on ep and returns the upstream-bound body.
 func overrideHTTPBody(t *testing.T, rules map[string]string, ep endpoint.HTTPForward, body string) string {
 	t.Helper()
-	chain := modelOverrideChain(t, rules, ep.Surface(), ep.Upstream())
+	chain := enableOnly(t, CanonicalRegistry(nil, rules), "model-override").BindHTTP(ep).NewChain(t.Context())
 	_, got, err := chain.RunRequest(context.Background(), "", http.Header{}, []byte(body))
 	if err != nil {
 		t.Fatalf("RunRequest() error = %v, want the Model override to never reject", err)
@@ -193,9 +186,15 @@ func TestModelOverrideDeclinesUninterpretableRequestsByPassthrough(t *testing.T)
 	}
 }
 
+func overrideWSClient(t *testing.T, rules map[string]string) MessageTransform {
+	t.Helper()
+	registry := enableOnly(t, CanonicalRegistry(nil, rules), "model-override")
+	chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(t.Context())
+	return chain.WSClientAdapter(t.Context(), nil)
+}
+
 func TestModelOverrideRewritesEachResponseCreateTextMessageIndependently(t *testing.T) {
-	chain := modelOverrideChain(t, map[string]string{"A": "B", "B": "C"}, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
-	transform := chain.WSClientAdapter(context.Background(), nil)
+	transform := overrideWSClient(t, map[string]string{"A": "B", "B": "C"})
 	if transform == nil {
 		t.Fatal("WSClientAdapter() = nil, want the Model override to participate in client Messages")
 	}
@@ -247,53 +246,19 @@ func TestModelOverrideRegistrationIsDisabledAndScopedToInferenceRequests(t *test
 		t.Errorf("usage-meter at %d, want after model-override at %d so it observes the substituted model", meter, index)
 	}
 	registry[index].Enabled = true
-	check := func(t *testing.T, surface endpoint.Surface, route endpoint.Route, wantWS bool) {
-		t.Helper()
-		ctx := t.Context()
-		reg := registry[index]
-		if !reg.Scope(surface, route) || !CanonicalRegistry(nil, nil)[index].Scope(surface, route) {
-			t.Fatalf("Scope(%v, %q) must include this Endpoint even with no rules", surface, route)
-		}
-		first, second := reg.New(ctx, surface, route), reg.New(ctx, surface, route)
-		if _, ok := first.(RequestTransformer); !ok || first == second {
-			t.Errorf("New returned %T, %T; want distinct request transformers", first, second)
-		}
-		if _, ok := first.(PreludeTransformer); ok {
-			t.Error("Model override installed a Prelude hook")
-		}
-		chain := registry.NewChain(ctx, surface, route)
-		if got := chain.WSClientAdapter(ctx, nil) != nil; got != wantWS {
-			t.Errorf("WSClientAdapter present = %t, want %t", got, wantWS)
-		}
-		if chain.HasBufferedTransformer() || chain.StreamAdapter(ctx, nil) != nil || chain.WSServerAdapter(ctx, nil) != nil {
-			t.Error("Model override installed a response hook")
-		}
-	}
+	ctx := t.Context()
 	for _, ep := range modelOverrideHTTPEndpoints {
-		t.Run("HTTP"+string(ep.Upstream()), func(t *testing.T) {
-			check(t, ep.Surface(), ep.Upstream(), ep == endpoint.OpenAIResponsesHTTP())
-		})
-	}
-	t.Run("WebSocket", func(t *testing.T) {
-		ep := endpoint.OpenAIResponsesWS()
-		check(t, ep.Surface(), ep.Upstream(), true)
-	})
-	for _, tc := range []struct {
-		surface endpoint.Surface
-		route   endpoint.Route
-	}{
-		{endpoint.Anthropic, endpoint.RouteModels},
-		{endpoint.OpenAI, endpoint.RouteModels},
-		{endpoint.GitHubCopilot, endpoint.RouteModels},
-		{endpoint.GitHubCopilot, endpoint.RouteOpenAIResponses},
-		{endpoint.Anthropic, endpoint.RouteOpenAIResponses},
-		{endpoint.OpenAI, endpoint.RouteAnthropicMessages},
-		{endpoint.OpenAI, endpoint.RouteGoogleInteractions},
-		{endpoint.Google, endpoint.RouteOpenAIChatCompletions},
-	} {
-		if registry[index].Scope(tc.surface, tc.route) {
-			t.Errorf("Scope(%v, %q) = true, want false", tc.surface, tc.route)
+		chain := registry.BindHTTP(ep).NewChain(ctx)
+		if chain.WSClientAdapter(ctx, nil) != nil || chain.HasBufferedTransformer() || chain.StreamAdapter(ctx, nil) != nil || chain.WSServerAdapter(ctx, nil) != nil {
+			t.Errorf("%s: Model override installed more than a request hook", ep.Upstream())
 		}
+	}
+	ws := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
+	if ws.WSClientAdapter(ctx, nil) == nil || ws.WSServerAdapter(ctx, nil) != nil || ws.HasBufferedTransformer() || ws.StreamAdapter(ctx, nil) != nil {
+		t.Error("expected only a client Message hook")
+	}
+	if _, body, err := ws.RunRequest(ctx, "", nil, []byte(`{"model":"A"}`)); err != nil || string(body) != `{"model":"A"}` {
+		t.Errorf("WebSocket installed request hook: %s, %v", body, err)
 	}
 }
 
@@ -307,7 +272,7 @@ func TestModelOverrideGoogleInteractionsPreservesSignedReplay(t *testing.T) {
 	const body = replay + `"A"` + tail
 	const want = replay + `"longer-target"` + tail
 	ep := endpoint.GoogleInteractions()
-	chain := modelOverrideChain(t, map[string]string{"A": "longer-target"}, ep.Surface(), ep.Upstream())
+	chain := enableOnly(t, CanonicalRegistry(nil, map[string]string{"A": "longer-target"}), "model-override").BindHTTP(ep).NewChain(t.Context())
 	input := []byte(body)
 	_, got, err := chain.RunRequest(t.Context(), "", nil, input)
 	if err != nil || string(got) != want || string(input) != body {
@@ -349,17 +314,17 @@ func TestModelOverrideGoogleInteractionsAgent(t *testing.T) {
 
 func TestModelOverrideChangesNoTrafficWhenDisabledOrEmpty(t *testing.T) {
 	body := `{"model":"A"}`
-	disabled := CanonicalRegistry(nil, map[string]string{"A": "B"}).NewChain(context.Background(), endpoint.Anthropic, endpoint.RouteAnthropicMessages)
+	disabled := CanonicalRegistry(nil, map[string]string{"A": "B"}).BindHTTP(endpoint.AnthropicMessages()).NewChain(context.Background())
 	if _, got, err := disabled.RunRequest(context.Background(), "", nil, []byte(body)); err != nil || string(got) != body {
 		t.Errorf("disabled override request = %q, %v, want unchanged", got, err)
 	}
-	if transform := CanonicalRegistry(nil, map[string]string{"A": "B"}).NewChain(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses).WSClientAdapter(context.Background(), nil); transform != nil {
+	if transform := CanonicalRegistry(nil, map[string]string{"A": "B"}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(context.Background()).WSClientAdapter(context.Background(), nil); transform != nil {
 		t.Error("disabled override installed a client Message transform")
 	}
 	for _, rules := range []map[string]string{nil, {}} {
 		assertOverride(t, rules, body, body)
 		message := &Message{Kind: MessageText, Data: []byte(`{"type":"response.create","model":"A"}`)}
-		transform := modelOverrideChain(t, rules, endpoint.OpenAI, endpoint.RouteOpenAIResponses).WSClientAdapter(context.Background(), nil)
+		transform := overrideWSClient(t, rules)
 		if emit := transform(context.Background(), message); !emit || message.Kind != MessageText || string(message.Data) != `{"type":"response.create","model":"A"}` {
 			t.Errorf("empty-map override Message = (%t, %v, %q), want emitted unchanged", emit, message.Kind, message.Data)
 		}
@@ -370,7 +335,7 @@ func TestModelOverrideRunsBeforeUsageMeterSoRequestedModelIsSubstituted(t *testi
 	ctx := context.Background()
 	sink := &memoryUsageSink{}
 	registry := enableOnly(t, CanonicalRegistry(sink, map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast"}), "model-override", "usage-meter")
-	chain := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	if _, got, err := chain.RunRequest(ctx, "", nil, []byte(`{"model":"gpt-5.6-sol","service_tier":"priority"}`)); err != nil || string(got) != `{"model":"gpt-5.6-sol-fast","service_tier":"priority"}` {
 		t.Fatalf("RunRequest() = %q, %v, want substituted model and preserved service_tier intent", got, err)
 	}
@@ -398,7 +363,7 @@ func TestModelOverrideCarriesNoStateAcrossConcurrentRequests(t *testing.T) {
 	for _, ep := range modelOverrideHTTPEndpoints {
 		for _, tc := range cases {
 			wg.Go(func() {
-				chain := registry.NewChain(ctx, ep.Surface(), ep.Upstream())
+				chain := registry.BindHTTP(ep).NewChain(ctx)
 				if _, got, err := chain.RunRequest(ctx, "", nil, []byte(tc.body)); err != nil || string(got) != tc.want {
 					t.Errorf("%s request %q = %q, %v, want %q", ep.Upstream(), tc.body, got, err, tc.want)
 				}

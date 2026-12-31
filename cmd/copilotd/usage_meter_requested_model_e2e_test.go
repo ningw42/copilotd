@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -12,17 +11,15 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ningw42/copilotd/internal/endpoint"
+	"github.com/ningw42/copilotd/internal/protocol/messages"
+	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/shim"
 )
 
 // This test-only earlier Shim makes the original client selection observably
 // different from the exact payload sent upstream. The meter must see the latter.
-type requestedModelRewrite struct{}
-
-func (requestedModelRewrite) TransformRequest(_ context.Context, request *shim.Request) error {
-	request.Body = bytes.ReplaceAll(request.Body, []byte(`"client-before-shim"`), []byte(`"gpt-5.6-sol-fast"`))
-	return nil
+func requestedModelRewrite(model string) (string, bool) {
+	return "gpt-5.6-sol-fast", model == "client-before-shim"
 }
 
 func TestServeLifecycleRequestedModelFourHTTPPathsAndRequestIsolation(t *testing.T) {
@@ -107,7 +104,12 @@ func TestServeLifecycleRequestedModelFourHTTPPathsAndRequestIsolation(t *testing
 			}))
 			t.Cleanup(upstream.Close)
 			harness := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), nil, func(registry shim.Registry) shim.Registry {
-				return append(shim.Registry{{Name: "test-request-rewrite", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return requestedModelRewrite{} }}}, registry...)
+				return append(shim.Registry{{Name: "test-request-rewrite", Enabled: true, Messages: func(context.Context) messages.Hooks {
+					return messages.Hooks{RewriteRequestModel: requestedModelRewrite}
+				},
+					ResponsesHTTP: func(context.Context) responses.HTTPHooks {
+						return responses.HTTPHooks{RewriteRequestModel: requestedModelRewrite}
+					}}}, registry...)
 			})
 			// Concurrent keep-alive dials can leave unused new connections in
 			// net/http's pool past the harness's short shutdown deadline. Give

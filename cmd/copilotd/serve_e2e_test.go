@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -20,9 +21,9 @@ import (
 	"github.com/coder/websocket"
 	"github.com/ningw42/copilotd/internal/catalog"
 	"github.com/ningw42/copilotd/internal/config"
-	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/impersonation"
 	"github.com/ningw42/copilotd/internal/logging"
+	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/shim"
 )
 
@@ -150,110 +151,145 @@ func newSequencedGitHubExchangeStub(t *testing.T, apiURL string, statuses ...int
 	return s, &calls
 }
 
-type suppliedRegistryShim struct{}
-
-var (
-	_ shim.BufferedTransformer      = (*suppliedRegistryShim)(nil)
-	_ shim.ServerMessageTransformer = (*suppliedRegistryShim)(nil)
-)
-
-func (*suppliedRegistryShim) TransformBuffered(_ context.Context, body *shim.Body) error {
-	body.Bytes = []byte(`{"registry":"supplied-http"}`)
-	return nil
+func shimEchoUpstream(t *testing.T) string {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.Copy(w, r.Body)
+			return
+		}
+		if r.Header.Get("X-Request-Id") == "rejected" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Errorf("accept: %v", err)
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		for {
+			kind, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if err := conn.Write(r.Context(), kind, data); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream.URL
 }
 
-func (*suppliedRegistryShim) TransformServerMessage(_ context.Context, message *shim.Message) bool {
-	message.Data = []byte(`{"registry":"supplied-websocket"}`)
-	return true
+func checkRejectedSession(t *testing.T, ctx context.Context, base string, logs *usageReportLogs) {
+	t.Helper()
+	_, resp, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(base, "http")+"/openai/v1/responses", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization": {"Bearer " + testAPIKey},
+			"X-Request-Id":  {"rejected"},
+		},
+	})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("rejected handshake: %v, %v", resp, err)
+	}
+	_ = resp.Body.Close()
+	if line := logs.await(t, "msg=access", "request_id=rejected"); strings.Contains(line, "hook_overruns=") {
+		t.Fatalf("rejected handshake constructed a chain: %s", line)
+	}
+}
+
+func TestServedEmptyAndNopWebSocketPassthroughAndSummary(t *testing.T) {
+	upstream := shimEchoUpstream(t)
+	for _, nop := range []bool{false, true} {
+		cfg := lifecycleConfig("gho-phase3")
+		cfg.ShimNopEnabled = nop
+		cfg.WebSocketHandshakeTimeout = 5 * time.Second
+		logs := newUsageReportLogs()
+		base := startPhase3Lifecycle(t, cfg, upstream, newPhase4Logger(t, logs), nil)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		checkRejectedSession(t, ctx, base, logs)
+		conn := dialUsageMeterWebSocket(t, base, "established")
+		defer func() { _ = conn.CloseNow() }()
+		for _, msg := range []struct {
+			kind    websocket.MessageType
+			payload string
+		}{
+			{websocket.MessageText, `{ "type":"response.create", "model":"a" }`},
+			{websocket.MessageBinary, "\xff\x00"},
+		} {
+			if err := conn.Write(ctx, msg.kind, []byte(msg.payload)); err != nil {
+				t.Fatal(err)
+			}
+			kind, got, err := conn.Read(ctx)
+			if err != nil || kind != msg.kind || string(got) != msg.payload {
+				t.Fatalf("nop=%v: echo = %v %q %v, want %v %q", nop, kind, got, err, msg.kind, msg.payload)
+			}
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "done")
+		logs.await(t, "msg=access", "request_id=established", "hook_overruns=0", "msgs_c2u=2", "msgs_u2c=2")
+	}
 }
 
 func TestServeLifecycleUsesSuppliedShimRegistryForHTTPAndWebSocket(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-			conn, err := websocket.Accept(w, r, nil)
-			if err != nil {
-				t.Errorf("accept upstream WebSocket: %v", err)
-				return
-			}
-			defer func() { _ = conn.CloseNow() }()
-			messageType, _, err := conn.Read(r.Context())
-			if err != nil {
-				t.Errorf("read upstream WebSocket message: %v", err)
-				return
-			}
-			if err := conn.Write(r.Context(), messageType, []byte(`{"registry":"upstream-websocket"}`)); err != nil {
-				t.Errorf("write upstream WebSocket message: %v", err)
-			}
-			return
+	upstream := shimEchoUpstream(t)
+	var httpInstances, wsInstances atomic.Int64
+	rewrite := func(transport string, instance int64) func(string) (string, bool) {
+		n := 0
+		return func(model string) (string, bool) {
+			n++
+			return fmt.Sprintf("%s-%d-%d-%s", transport, instance, n, model), true
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"registry":"upstream-http"}`)
-	}))
-	t.Cleanup(upstream.Close)
-
-	cfg := lifecycleConfig("gho-supplied-registry")
-	cfg.WebSocketHandshakeTimeout = 5 * time.Second
-	github := lifecycleExchangeStub(t, upstream.URL, make(chan http.Header, 1))
-	registry := shim.Registry{{
-		Name:    "supplied-registry-probe",
-		Enabled: true,
-		Scope: func(surface endpoint.Surface, route endpoint.Route) bool {
-			return surface == endpoint.OpenAI && route == endpoint.RouteOpenAIResponses
+	}
+	registry := shim.Registry{{Name: "supplied", Enabled: true,
+		ResponsesHTTP: func(context.Context) responses.HTTPHooks {
+			return responses.HTTPHooks{RewriteRequestModel: rewrite("http", httpInstances.Add(1))}
 		},
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return &suppliedRegistryShim{}
+		ResponsesWS: func(ctx context.Context) responses.WSHooks {
+			id, _ := logging.RequestIDFrom(ctx)
+			return responses.WSHooks{RewriteCreationModel: rewrite(id, wsInstances.Add(1))}
 		},
 	}}
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	run := startServeLifecycle(t, discardLogger(t), serveInput{
-		Config:   cfg,
-		Edges:    exchangeServeEdges(github),
-		Listener: ln,
-		// This test's point is the supplied registry, so it replaces the
-		// configured one rather than decorating it.
-		DecorateRegistry: func(shim.Registry) shim.Registry { return registry },
-	})
-
-	base := "http://" + ln.Addr().String()
-	run.awaitHealthy(t, base)
-
-	resp, body := post(t, base+"/openai/v1/responses", `{"model":"gpt"}`)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || body != `{"registry":"supplied-http"}` {
-		t.Errorf("HTTP response = %d %q, want supplied registry transform", resp.StatusCode, body)
-	}
-
-	webSocketURL := "ws" + strings.TrimPrefix(base, "http") + "/openai/v1/responses"
-	conn, response, err := websocket.Dial(context.Background(), webSocketURL, &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + testAPIKey}},
-	})
-	if err != nil {
-		if response != nil {
-			_ = response.Body.Close()
+	cfg := lifecycleConfig("gho-supplied-registry")
+	cfg.WebSocketHandshakeTimeout = 5 * time.Second
+	logs := newUsageReportLogs()
+	base := startPhase3Lifecycle(t, cfg, upstream, newPhase4Logger(t, logs), func(shim.Registry) shim.Registry { return registry })
+	check := func(path, want string) {
+		t.Helper()
+		resp, body := post(t, base+path, `{"model":"gpt"}`)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 || body != want {
+			t.Fatalf("%s = %d %q, want %q", path, resp.StatusCode, body, want)
 		}
-		t.Fatalf("dial WebSocket transport: %v", err)
 	}
-	wsCtx, wsCancel := context.WithTimeout(context.Background(), time.Second)
-	defer wsCancel()
-	if err := conn.Write(wsCtx, websocket.MessageText, []byte(`{"type":"response.create"}`)); err != nil {
-		t.Fatalf("write WebSocket message: %v", err)
+	check("/openai/v1/chat/completions", `{"model":"gpt"}`)
+	check("/openai/v1/responses", `{"model":"http-1-1-gpt"}`)
+	check("/openai/v1/responses", `{"model":"http-2-1-gpt"}`)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	checkRejectedSession(t, ctx, base, logs)
+	if wsInstances.Load() != 0 {
+		t.Fatal("created a WebSocket instance before establishment")
 	}
-	_, message, err := conn.Read(wsCtx)
-	if err != nil {
-		t.Fatalf("read WebSocket message: %v", err)
+	for session := 1; session <= 2; session++ {
+		conn := dialUsageMeterWebSocket(t, base, "session")
+		defer func() { _ = conn.CloseNow() }()
+		for msg := 1; msg <= 2; msg++ {
+			if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt"}`)); err != nil {
+				t.Fatal(err)
+			}
+			kind, got, err := conn.Read(ctx)
+			want := fmt.Sprintf(`{"type":"response.create","model":"session-%d-%d-gpt"}`, session, msg)
+			if err != nil || kind != websocket.MessageText || string(got) != want {
+				t.Fatalf("echo = %v %q %v, want Text %q", kind, got, err, want)
+			}
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "done")
 	}
-	if got := string(message); got != `{"registry":"supplied-websocket"}` {
-		t.Errorf("WebSocket message = %q, want supplied registry transform", got)
-	}
-	_ = conn.Close(websocket.StatusNormalClosure, "done")
-	http.DefaultClient.CloseIdleConnections()
-	run.cancel()
-	if result := run.await(t, 5*time.Second); result.Outcome != serveClean || result.Err != nil {
-		t.Errorf("serve lifecycle after cancellation = %v (%v), want clean", result.Outcome, result.Err)
+	if httpInstances.Load() != 2 || wsInstances.Load() != 2 {
+		t.Fatalf("constructed HTTP=%d WS=%d", httpInstances.Load(), wsInstances.Load())
 	}
 }
 

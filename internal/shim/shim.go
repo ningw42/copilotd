@@ -1,54 +1,16 @@
-// Package shim defines copilotd's composable inference-extension contract.
-//
-// A Shim may close a parity gap by transforming inference data, apply an
-// explicit operator-selected Model override, or observe inference data
-// read-only by returning every input unchanged. Shims may alter, drop, hold, or
-// coalesce information derived from a request or upstream response, but must not
-// fabricate information without an upstream basis; only the Model override
-// substitutes operator-configured request values (ADR-0020). A hook must not access
-// Copilot or drive an upstream retry. These rules are policy invariants enforced
-// by review rather than by the type system.
-//
-// SSE stream hooks run synchronously in the SSE pump and therefore must be
-// prompt and non-blocking: CPU-bound transformation only, with no I/O or
-// waiting. A shim that holds content must also hold its terminal and release
-// both together in order at Finalize. Terminal position is an author
-// obligation; the framework prevents a second synthesized terminal but does
-// not police content emitted after a terminal.
-//
-// WebSocket message hooks are opt-in through ClientMessageTransformer and
-// ServerMessageTransformer. They run synchronously in their respective pumps
-// and carry the same prompt, non-blocking obligation. A transform maps one
-// message to at most one message, or drops it; the framework never holds an
-// emission for later release.
-//
-// A shim instance is per-request on the HTTP path but per-session on the
-// long-lived, multi-turn WebSocket path. A shim that spans both transports must
-// not assume a request-scoped lifetime and must bound any per-turn accumulation.
-// Registrations may declaratively restrict construction to selected
-// Surface/Route pairs with Scope; a nil Scope includes every pair.
-//
-// The Model override is registered as model-override and is governed by the
-// --shim-model-override-enabled and --model-overrides flags, represented in
-// configuration as ShimModelOverrideEnabled and ModelOverrides. It is opt-in,
-// off by default, and request-only. It covers HTTP requests for Anthropic
-// Messages and Count Tokens, OpenAI Responses and Chat Completions, and Google
-// Interactions, plus OpenAI Responses WebSocket response.create Text Messages.
-// One exact lookup replaces only the unique top-level string model value;
-// every other byte, Catalog, and response is unchanged. The Shim declines by
-// passthrough on uncertain input or any top-level agent on Google Interactions.
-// It runs before the Usage meter, so metered HTTP Turns record the substituted
-// ID as the Requested model.
+// Package shim projects protocol-specific registrations onto mounted Endpoints
+// and executes the selected hooks in onion order. Hooks run synchronously and
+// must be prompt and non-blocking. See ADR-0021. The raw transport interfaces
+// below survive only for unmigrated Shims and transport tests (#323).
 package shim
 
 import (
 	"context"
 	"net/http"
+	"slices"
 
-	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/sse"
-	"github.com/ningw42/copilotd/internal/usage"
 )
 
 // Request carries the mutable inbound payload. Query is deliberately private:
@@ -143,62 +105,43 @@ type StreamFinalizer interface {
 	Finalize(context.Context) []sse.Frame
 }
 
-// Registration describes one ordered shim and its instance factory. HTTP
-// forwarding creates one instance per request; WebSocket forwarding creates
-// one instance per session.
-type Registration struct {
-	Name    string
-	Enabled bool
-	// Scope reports whether this shim participates in a Surface/Route pair.
-	// Nil includes every pair.
-	Scope func(endpoint.Surface, endpoint.Route) bool
-	New   func(context.Context, endpoint.Surface, endpoint.Route) any
+// hooks is the private execution step, not a feature-facing contract.
+type hooks struct {
+	request        func(context.Context, *Request) error
+	observeRequest func([]byte)
+	prelude        func(context.Context, *Prelude) error
+	buffered       func(context.Context, *Body) error
+	event          func(context.Context, sse.Frame) []sse.Frame
+	finalize       func(context.Context) []sse.Frame
+	client, server MessageTransform
 }
 
-// Registry is an ordered set of shim registrations. Registration order is
-// onion order.
-type Registry []Registration
-
-// namedInstance keeps the stable registration identity beside the per-request
-// or per-session implementation. Post-commit adapters preserve this association
-// through each individual hook call boundary.
 type namedInstance struct {
-	name     string
-	instance any
+	name string
+	hooks
 }
 
-// Chain holds the enabled shim instances for one HTTP request or WebSocket
-// session.
+// Chain holds one request's or session's ordered instances.
 type Chain struct {
 	instances []namedInstance
 	overruns  *requestsummary.HookOverrunRecorder
-}
-
-// NewChain marks Hook overrun counts as applicable to the terminal request
-// summary, then constructs each enabled shim once in registration order for the
-// caller's request or session lifetime. Applicability includes an explicit zero
-// even when monitoring is disabled or no post-commit hook participates.
-func (r Registry) NewChain(ctx context.Context, surface endpoint.Surface, route endpoint.Route) *Chain {
-	chain := &Chain{overruns: requestsummary.NewHookOverrunRecorder(ctx)}
-	for _, registration := range r {
-		if registration.Enabled && (registration.Scope == nil || registration.Scope(surface, route)) {
-			chain.instances = append(chain.instances, namedInstance{
-				name:     registration.Name,
-				instance: registration.New(ctx, surface, route),
-			})
-		}
-	}
-	return chain
 }
 
 // RunRequest applies the request half of the onion.
 func (c *Chain) RunRequest(ctx context.Context, query string, header http.Header, body []byte) (http.Header, []byte, error) {
 	request := &Request{Header: header, Body: body, query: query}
 	for _, registered := range c.instances {
-		if transformer, ok := registered.instance.(RequestTransformer); ok {
-			if err := transformer.TransformRequest(ctx, request); err != nil {
+		if transform := registered.request; transform != nil {
+			if err := transform(ctx, request); err != nil {
 				return request.Header, request.Body, err
 			}
+		}
+	}
+	// Attribution observes the final upstream-bound bytes, even when a
+	// later registration rewrites the model. Each observer decodes afresh.
+	for _, registered := range c.instances {
+		if observe := registered.observeRequest; observe != nil {
+			observe(request.Body)
 		}
 	}
 	return request.Header, request.Body, nil
@@ -208,8 +151,8 @@ func (c *Chain) RunRequest(ctx context.Context, query string, header http.Header
 func (c *Chain) RunPrelude(ctx context.Context, status int, header http.Header) (int, http.Header, error) {
 	prelude := &Prelude{Status: status, Header: header}
 	for i := len(c.instances) - 1; i >= 0; i-- {
-		if transformer, ok := c.instances[i].instance.(PreludeTransformer); ok {
-			if err := transformer.TransformPrelude(ctx, prelude); err != nil {
+		if transform := c.instances[i].prelude; transform != nil {
+			if err := transform(ctx, prelude); err != nil {
 				return prelude.Status, prelude.Header, err
 			}
 		}
@@ -221,8 +164,8 @@ func (c *Chain) RunPrelude(ctx context.Context, status int, header http.Header) 
 func (c *Chain) RunBuffered(ctx context.Context, body []byte) ([]byte, error) {
 	buffered := &Body{Bytes: body}
 	for i := len(c.instances) - 1; i >= 0; i-- {
-		if transformer, ok := c.instances[i].instance.(BufferedTransformer); ok {
-			if err := transformer.TransformBuffered(ctx, buffered); err != nil {
+		if transform := c.instances[i].buffered; transform != nil {
+			if err := transform(ctx, buffered); err != nil {
 				return buffered.Bytes, err
 			}
 		}
@@ -234,7 +177,7 @@ func (c *Chain) RunBuffered(ctx context.Context, body []byte) ([]byte, error) {
 // whole-body buffering.
 func (c *Chain) HasBufferedTransformer() bool {
 	for _, registered := range c.instances {
-		if _, ok := registered.instance.(BufferedTransformer); ok {
+		if registered.buffered != nil {
 			return true
 		}
 	}
@@ -246,9 +189,7 @@ func (c *Chain) HasBufferedTransformer() bool {
 func (c *Chain) StreamAdapter(logCtx context.Context, monitor *Monitor) sse.FrameTransformer {
 	var streamInstances []namedInstance
 	for _, registered := range c.instances {
-		_, transforms := registered.instance.(EventTransformer)
-		_, finalizes := registered.instance.(StreamFinalizer)
-		if transforms || finalizes {
+		if registered.event != nil || registered.finalize != nil {
 			streamInstances = append(streamInstances, registered)
 		}
 	}
@@ -261,82 +202,42 @@ func (c *Chain) StreamAdapter(logCtx context.Context, monitor *Monitor) sse.Fram
 	}
 }
 
-type namedClientMessageTransformer struct {
-	name        string
-	transformer ClientMessageTransformer
-}
-
-type namedServerMessageTransformer struct {
-	name        string
-	transformer ServerMessageTransformer
-}
-
-func (c *Chain) clientMessageParticipants() []namedClientMessageTransformer {
-	var participants []namedClientMessageTransformer
-	for _, registered := range c.instances {
-		if transformer, ok := registered.instance.(ClientMessageTransformer); ok {
-			participants = append(participants, namedClientMessageTransformer{name: registered.name, transformer: transformer})
-		}
-	}
-	return participants
-}
-
-func (c *Chain) serverMessageParticipants() []namedServerMessageTransformer {
-	var participants []namedServerMessageTransformer
-	for _, registered := range c.instances {
-		if transformer, ok := registered.instance.(ServerMessageTransformer); ok {
-			participants = append(participants, namedServerMessageTransformer{name: registered.name, transformer: transformer})
-		}
-	}
-	return participants
-}
-
-// WSClientAdapter composes enabled client-to-upstream WebSocket message hooks.
+// WSClientAdapter runs client hooks in registration order.
 func (c *Chain) WSClientAdapter(logCtx context.Context, monitor *Monitor) MessageTransform {
-	participants := c.clientMessageParticipants()
-	if len(participants) == 0 {
-		return nil
-	}
-	watchdog := monitor.NewWatchdog(logCtx, c.overruns)
-	return func(ctx context.Context, message *Message) bool {
-		for _, participant := range participants {
-			if watchdog == nil {
-				if !participant.transformer.TransformClientMessage(ctx, message) {
-					return false
-				}
-				continue
-			}
-			emit := false
-			watchdog.Invoke(participant.name, hookClientMessageTransform, func() {
-				emit = participant.transformer.TransformClientMessage(ctx, message)
-			})
-			if !emit {
-				return false
-			}
-		}
-		return true
-	}
+	return c.messageAdapter(logCtx, monitor, hookClientMessageTransform)
 }
 
-// WSServerAdapter composes enabled upstream-to-client WebSocket message hooks.
+// WSServerAdapter runs server hooks in reverse registration order.
 func (c *Chain) WSServerAdapter(logCtx context.Context, monitor *Monitor) MessageTransform {
-	participants := c.serverMessageParticipants()
+	return c.messageAdapter(logCtx, monitor, hookServerMessageTransform)
+}
+
+func (c *Chain) messageAdapter(logCtx context.Context, monitor *Monitor, role hookRole) MessageTransform {
+	type participant struct {
+		name      string
+		transform MessageTransform
+	}
+	var participants []participant
+	for _, step := range c.instances {
+		transform := step.client
+		if role == hookServerMessageTransform {
+			transform = step.server
+		}
+		if transform != nil {
+			participants = append(participants, participant{step.name, transform})
+		}
+	}
 	if len(participants) == 0 {
 		return nil
 	}
+	if role == hookServerMessageTransform {
+		slices.Reverse(participants)
+	}
 	watchdog := monitor.NewWatchdog(logCtx, c.overruns)
 	return func(ctx context.Context, message *Message) bool {
-		for i := len(participants) - 1; i >= 0; i-- {
-			if watchdog == nil {
-				if !participants[i].transformer.TransformServerMessage(ctx, message) {
-					return false
-				}
-				continue
-			}
-			emit := false
-			watchdog.Invoke(participants[i].name, hookServerMessageTransform, func() {
-				emit = participants[i].transformer.TransformServerMessage(ctx, message)
-			})
+		for _, p := range participants {
+			var emit bool
+			watchdog.Invoke(p.name, role, func() { emit = p.transform(ctx, message) })
 			if !emit {
 				return false
 			}
@@ -357,11 +258,10 @@ var _ sse.FrameTransformer = (*sseAdapter)(nil)
 func (a *sseAdapter) Transform(ctx context.Context, frame sse.Frame) []sse.Frame {
 	frames := []sse.Frame{frame}
 	for i := len(a.instances) - 1; i >= 0; i-- {
-		transformer, ok := a.instances[i].instance.(EventTransformer)
-		if !ok {
+		if a.instances[i].event == nil {
 			continue
 		}
-		frames = a.transformFrames(ctx, a.instances[i].name, transformer, frames)
+		frames = a.transformFrames(ctx, a.instances[i], frames)
 	}
 	return frames
 }
@@ -372,17 +272,17 @@ func (a *sseAdapter) Transform(ctx context.Context, frame sse.Frame) []sse.Frame
 func (a *sseAdapter) Finalize(ctx context.Context) []sse.Frame {
 	var pending []sse.Frame
 	for i := len(a.instances) - 1; i >= 0; i-- {
-		if transformer, ok := a.instances[i].instance.(EventTransformer); ok {
-			pending = a.transformFrames(ctx, a.instances[i].name, transformer, pending)
+		if a.instances[i].event != nil {
+			pending = a.transformFrames(ctx, a.instances[i], pending)
 		}
-		if finalizer, ok := a.instances[i].instance.(StreamFinalizer); ok {
+		if finalize := a.instances[i].finalize; finalize != nil {
 			if a.watchdog == nil {
-				pending = append(pending, finalizer.Finalize(ctx)...)
+				pending = append(pending, finalize(ctx)...)
 				continue
 			}
 			var output []sse.Frame
 			a.watchdog.Invoke(a.instances[i].name, hookStreamFinalize, func() {
-				output = finalizer.Finalize(ctx)
+				output = finalize(ctx)
 			})
 			pending = append(pending, output...)
 		}
@@ -390,67 +290,18 @@ func (a *sseAdapter) Finalize(ctx context.Context) []sse.Frame {
 	return pending
 }
 
-func (a *sseAdapter) transformFrames(ctx context.Context, shimName string, transformer EventTransformer, frames []sse.Frame) []sse.Frame {
+func (a *sseAdapter) transformFrames(ctx context.Context, step namedInstance, frames []sse.Frame) []sse.Frame {
 	var transformed []sse.Frame
 	for _, frame := range frames {
 		if a.watchdog == nil {
-			transformed = append(transformed, transformer.TransformEvent(ctx, frame)...)
+			transformed = append(transformed, step.event(ctx, frame)...)
 			continue
 		}
 		var output []sse.Frame
-		a.watchdog.Invoke(shimName, hookEventTransform, func() {
-			output = transformer.TransformEvent(ctx, frame)
+		a.watchdog.Invoke(step.name, hookEventTransform, func() {
+			output = step.event(ctx, frame)
 		})
 		transformed = append(transformed, output...)
 	}
 	return transformed
-}
-
-// NopShim is the canonical no-op. It intentionally implements no hook.
-type NopShim struct{}
-
-// CanonicalRegistry returns a fresh copy of the canonical registration order.
-// Every registration starts disabled; the composition root enables the ones
-// configuration selects, and must leave the Usage meter disabled for a nil
-// sink. modelOverrides is the Model override's source-to-target map as
-// validated by configuration: nonempty, valid UTF-8 model IDs. Instances share
-// it, so the caller must not modify it afterwards.
-func CanonicalRegistry(sink usage.Sink, modelOverrides map[string]string) Registry {
-	return Registry{
-		{
-			Name:    "nop",
-			Enabled: false,
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-				return NopShim{}
-			},
-		},
-		// The Usage meter observes the substituted upstream-bound model.
-		modelOverrideRegistration(modelOverrides),
-		{
-			Name:    "usage-meter",
-			Enabled: false,
-			Scope: func(surface endpoint.Surface, route endpoint.Route) bool {
-				return usageMeterFactory(surface, route) != nil
-			},
-			New: func(ctx context.Context, surface endpoint.Surface, route endpoint.Route) any {
-				if factory := usageMeterFactory(surface, route); factory != nil {
-					return factory(ctx, sink)
-				}
-				return nil
-			},
-		},
-	}
-}
-
-// Both scope and construction use this allowlist. No Surface inherits a
-// meter just because it shares a Route or a response shape with another.
-func usageMeterFactory(surface endpoint.Surface, route endpoint.Route) func(context.Context, usage.Sink) any {
-	switch {
-	case surface == endpoint.Anthropic && route == endpoint.RouteAnthropicMessages:
-		return func(ctx context.Context, sink usage.Sink) any { return newAnthropicUsageMeter(ctx, sink) }
-	case surface == endpoint.OpenAI && route == endpoint.RouteOpenAIResponses:
-		return func(ctx context.Context, sink usage.Sink) any { return newOpenAIUsageMeter(ctx, sink) }
-	default:
-		return nil
-	}
 }

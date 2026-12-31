@@ -17,7 +17,7 @@ func TestUsageMeterObservesRequestedModelWithoutChangingRequestOrReportedModel(t
 	sink := &memoryUsageSink{}
 	registry := CanonicalRegistry(sink, nil)
 	registry[len(registry)-1].Enabled = true
-	chain := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	// Synthetic request and response literals isolate Requested-model intent
 	// from the response-authoritative tier without altering recorded fixtures.
 	request := []byte(`{"model":"gpt-5.6-sol-fast","service_tier":"priority","input":"private prompt"}`)
@@ -66,7 +66,7 @@ func TestUsageMeterOpenAISSEUsesResponseTierWithoutRequestFallback(t *testing.T)
 	sink := &memoryUsageSink{}
 	registry := CanonicalRegistry(sink, nil)
 	registry[len(registry)-1].Enabled = true
-	chain := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	// Synthetic SSE literals exercise a priority/Fast request followed by one
 	// downgraded default response and one response with no tier evidence.
 	request := []byte(`{"model":"gpt-5.6-sol-fast","service_tier":"priority"}`)
@@ -173,10 +173,8 @@ func TestUsageMeterWebSocketIgnoresSyntheticRequestMetadataAndHasNoClientHook(t 
 	sink := &memoryUsageSink{}
 	registry := CanonicalRegistry(sink, nil)
 	registry[len(registry)-1].Enabled = true
-	chain := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
-	// Explicitly invoke the HTTP request hook to populate metadata. Production
-	// WebSocket forwarding does not run this hook; the synthetic setup tests
-	// defensive nil attribution, not actual handshake wiring.
+	chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
+	// A session must not install the HTTP attribution hook.
 	if _, _, err := chain.RunRequest(ctx, "", nil, []byte(`{"model":"not-websocket-attribution"}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -225,13 +223,13 @@ func TestUsageMeterRequestedModelNeverBackfillsCompletionRequirements(t *testing
 func enabledBufferedUsageFixture(ctx context.Context, surface endpoint.Surface, sink *memoryUsageSink) (*Chain, []byte) {
 	registry := CanonicalRegistry(sink, nil)
 	registry[len(registry)-1].Enabled = true
-	route := endpoint.RouteOpenAIResponses
+	ep := endpoint.OpenAIResponsesHTTP()
 	response := `{"id":"r","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}`
 	if surface == endpoint.Anthropic {
-		route = endpoint.RouteAnthropicMessages
+		ep = endpoint.AnthropicMessages()
 		response = `{"id":"m","type":"message","model":"reported","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}`
 	}
-	return registry.NewChain(ctx, surface, route), []byte(response)
+	return registry.BindHTTP(ep).NewChain(ctx), []byte(response)
 }
 
 func stringPointer(value string) *string { return &value }
