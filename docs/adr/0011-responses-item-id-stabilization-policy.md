@@ -5,8 +5,9 @@
 copilotd now forwards Responses item IDs as Copilot sends them on SSE and
 WebSocket, even when they differ between events or in the terminal snapshot.
 The opt-in rewrite introduced for [#103](https://github.com/ningw42/copilotd/issues/103)
-and its [operator toggle](../../CONFIGURATION.md#serve) are gone. The general
-Shim hooks, registration scope and SSE frame interface remain unchanged.
+and its [operator toggle](../../CONFIGURATION.md#serve) are gone. That removal preserved
+the generic hooks and SSE frame interface. [ADR-0021](0021-protocol-specific-shim-contracts.md)
+revisits them separately.
 
 The v0.11.0 checks in #321 used an empty enabled Shim chain and covered all
 33 advertised model/transport pairs across 17 Catalog entries. Text and

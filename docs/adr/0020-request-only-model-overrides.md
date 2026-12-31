@@ -82,10 +82,10 @@ follows flags > environment > TOML > default, replacing rather than merging
 maps across layers. Invalid configuration fails before binding, even when the
 Shim is disabled. A disabled Shim or an empty map changes no traffic.
 
-The canonical registry orders this request transform before the Usage meter.
-The existing request and client-Message hooks own the transform; the Forwarder
-stays payload-opaque outside its existing seams. There are no response hooks
-for this Shim and no changes to usage persistence or valuation.
+Under [ADR-0021](0021-protocol-specific-shim-contracts.md), each protocol adapter
+checks eligibility and replaces only the model value. The Model override owns
+one lookup across all six bindings. It runs before the Usage meter, which reads
+the resulting HTTP Requested model. The override has no response hooks.
 
 The request-only Alteration is recorded in the
 [divergence ledger](../divergence-ledger.md). No output claims that the configured target was accepted or that

@@ -1,18 +1,12 @@
 # Make post-commit shim hooks infallible
 
-**Status:** accepted
+**Status:** accepted; [ADR-0021](0021-protocol-specific-shim-contracts.md)
+supersedes the hook signatures and pre-commit rejection policy.
 
-Post-commit shim hooks are infallible across the SSE and WebSocket transports.
-`EventTransformer.TransformEvent` and `StreamFinalizer.Finalize` return frames
-only. `ClientMessageTransformer.TransformClientMessage` and
-`ServerMessageTransformer.TransformServerMessage` return only whether to emit the
-message. A post-commit shim that cannot confidently interpret an input declines by
-passing it through unchanged; intentional drop or hold semantics remain available
-through an empty frame result or `emit=false`.
-
-Pre-commit hooks remain fallible. `RequestTransformer`, `PreludeTransformer`, and
-`BufferedTransformer` retain their error returns because the forwarder can still
-honor those errors as a clean HTTP rejection before committing the response.
+Post-commit Shim hooks are infallible. If a Shim cannot interpret an SSE frame
+or WebSocket Message, it must decline by passthrough. Under ADR-0021, Shims
+cannot hold or drop input or reject HTTP requests. The Forwarder still owns
+HTTP checks and failures.
 
 ## Why
 
@@ -28,31 +22,15 @@ Copilot sent is copilotd's baseline behavior. Making that discipline part of the
 hook signatures lets the compiler prevent routine post-commit error propagation
 rather than relying on review.
 
-This decision is not based on usage counts. Pre-commit hook errors remain sound
-because they can be rendered before commit, whether or not a shipped Shim returns
-one; the commit boundary, not usage, makes this contract correct.
+## Original trade-off
 
-## Considered options
-
-- **Keep fallible post-commit hooks and retain transport error machinery:**
-  rejected. The signature promises a recoverable outcome that neither transport
-  can honor soundly, and the SSE finalize sweep must preserve subtle partial-output
-  rules solely to service that promise.
-- **Make every shim hook infallible:** rejected. Before commit, a request, Prelude,
-  or buffered-body transform can legitimately reject with a provider-shaped HTTP
-  response. Removing that channel would discard useful behavior for no
-  post-commit reason.
-- **Make only post-commit hooks infallible and decline by passthrough** (chosen):
-  the type boundary follows the point at which an error can no longer be honored.
+The original contract rejected fallible post-commit hooks but kept pre-commit
+errors because HTTP could still render them. That distinction explains when a
+rejection is possible, not which features need one. Neither Model override nor
+the Usage meter needs rejection authority.
 
 ## Consequences
 
-- The SSE frame-transformer seam and shim stream adapter are infallible. Their
-  per-frame fold and finalize sweep are straight inner-to-outer compositions; the
-  retain-versus-discard state space and its content-loss limitation disappear.
-- The WebSocket directional adapters are infallible linear folds. `emit=false`
-  still deliberately drops a message, while uncertainty leaves the message
-  byte-verbatim and returns `emit=true`.
 - A panic remains a programmer bug and is contained at the transport pump. Before
   an SSE terminal, it renders the existing shim-failure terminal and
   `shim_error` outcome. After a terminal, no further bytes are emitted; the clean
@@ -65,14 +43,10 @@ one; the commit boundary, not usage, makes this contract correct.
 - The no-op registry continues to select the byte-verbatim fast paths. A Shim
   that cannot interpret a malformed or unrecognized payload passes it through
   unchanged on either transport.
-- Promptness and SSE terminal position remain review-enforced authoring
-  obligations; this decision adds no execution-time bound and no framework
-  policing of post-terminal content.
-- The WebSocket seam in
-  [ADR-0006](0006-openai-responses-websocket-transport.md) is amended, not
-  superseded. Its bidirectional seam, fold order, one-to-at-most-one
-  cardinality, and payload-opacity decisions remain in force; only routine
-  transform errors are removed, leaving panic as the shim-originated fatal path.
+- Promptness remains an authoring obligation. The SSE pump owns terminal
+  position; observers cannot emit frames. The
+  [WebSocket transport](0006-openai-responses-websocket-transport.md) preserves
+  one-for-one forwarding in both directions.
 
 See `docs/design/2026-07-16-phase-3-middleware-framework-design.md` and
 `docs/design/2026-07-22-websocket-shim-message-transform-design.md`.

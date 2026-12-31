@@ -98,7 +98,7 @@ review. That review is needed because every recognized metric object is
 mandatory in report JSON, so a new metric affects mixed old/new client and daemon
 pairs.
 
-The declaration drives the Usage meter's count decoding and Anthropic SSE merge.
+The declaration drives native count decoding and the Messages SSE merge.
 It also drives the writer's count columns and arguments, and the reader's
 SELECT, damaged-schema probe count columns, empty totals and typed per-Turn
 valuation. It also drives the report metric list and the HTTP report
@@ -133,12 +133,11 @@ the [service-tier pricing design](../design/2026-09-12-openai-service-tier-prici
 
 ## Observer policy
 
-The existing Shim mechanism admits both parity transforms and read-only
-observers; no `Observer shim` subtype is introduced. A Usage meter Shim observes
-at the existing buffered, SSE, and WebSocket hook seams and returns every payload
-unchanged. This admission does not relax the hook contract: it performs no I/O
-or waiting, never drives an upstream retry, and submits only to a prompt
-non-blocking sink.
+Under [ADR-0021](0021-protocol-specific-shim-contracts.md), protocol adapters
+qualify completions and own any stream accumulation. The Usage meter receives
+native evidence, not a payload to return or rewrite. It owns attribution and
+Turn submission to the non-blocking sink. No hook performs I/O, waits or
+retries an upstream call. This changes neither coverage nor storage.
 
 The [native usage evidence](../research/2026-09-05-native-usage-shapes.md) and
 [Usage meter design](../design/2026-07-26-token-usage-meter-design.md) record the

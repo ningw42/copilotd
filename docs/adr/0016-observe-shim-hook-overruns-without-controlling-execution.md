@@ -1,6 +1,7 @@
 # Observe shim hook overruns without controlling execution
 
-**Status:** accepted
+**Status:** accepted; [ADR-0021](0021-protocol-specific-shim-contracts.md)
+retires only the `stream_finalize` role.
 
 copilotd detects a **Hook overrun** when one individual post-commit **Shim
 registration** invocation remains in flight beyond one global threshold. The
@@ -14,6 +15,10 @@ conservative for hooks whose contract is prompt CPU-bound work: it avoids
 turning transient scheduler pressure into routine warnings while still surfacing
 an overrun promptly. Per-role and per-registration overrides are not provided.
 
+Under ADR-0021, time each participating registration’s full post-commit
+invocation, including adapter decoding even when no feature callback fires.
+Preparing an Endpoint’s factory list does not construct a Chain.
+
 ## Cross-transport record contract
 
 Every threshold crossing produces one Warn record with:
@@ -21,8 +26,8 @@ Every threshold crossing produces one Warn record with:
 - Component `internal/shim`;
 - message `shim hook overrun`;
 - `shim`, the stable registration name;
-- `hook`, one of `event_transform`, `stream_finalize`,
-  `client_message_transform`, or `server_message_transform`;
+- `hook`, one of `event_transform`, `client_message_transform` or
+  `server_message_transform` (stable labels, not permission to rewrite);
 - `hook_state=in_flight`;
 - `duration`, the actual monotonic elapsed time when the watchdog publishes the
   record, which may exceed the configured threshold because of scheduling; and
@@ -127,9 +132,8 @@ implementation in `internal/shim/monitor.go` and its tests.
 
 ## Consequences
 
-- All four post-commit roles are observable with one bounded vocabulary and one
-  Component across SSE and WebSocket transports.
-- Pre-commit request, Prelude, and buffered-body hooks remain unmonitored.
+- The three remaining roles share one Component across SSE and WebSocket.
+- Pre-commit request and buffered-body hooks remain unmonitored.
 - Existing stream and WebSocket metric shapes, access-level policy, and wire
   behavior are unchanged.
 - Long-lived streams may legitimately emit many warning pairs; operators can

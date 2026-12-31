@@ -12,7 +12,7 @@ Named-event streams are classified by `event:` or, if absent, by the JSON
 
 - **Byte-level flushing passthrough** (`io.Copy` + flush): rejected — it cannot
   inject keepalive at event boundaries, cannot detect terminal events to enforce a
-  clean stream end, and would force Phase 3's middleware to retrofit framing.
+  clean stream end, and would force the Shim framework to retrofit framing.
 - **Full parse into typed events**: rejected — re-serializing through typed structs
   silently drops unknown fields and breaks on new event types, violating
   the [raw-passthrough principle](../../README.md#design-principles). Both APIs
@@ -36,8 +36,9 @@ Named-event streams are classified by `event:` or, if absent, by the JSON
   identified by exactly one data field with value `[DONE]`, not by event name
   or choice `finish_reason`. The Forwarder flushes it and closes without waiting for EOF.
 - The engine stays payload-opaque: unknown fields and unknown event types pass
-  through untouched, and a future middleware pays the full
-  unmarshal/mutate/re-marshal cost only for the specific events it rewrites.
+  through untouched. Under [ADR-0021](0021-protocol-specific-shim-contracts.md),
+  opted-in protocol adapters read event data but cannot rewrite frames.
+  The pump retains ownership of [Terminal events](0003-synthesized-stream-terminals-off-band-origin.md).
 
 See `docs/design/2026-07-15-phase-2-sse-streaming-engine-design.md` §§1, 3, 5.
 
