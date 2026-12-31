@@ -2,11 +2,13 @@ package shim
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ningw42/copilotd/internal/endpoint"
 )
@@ -186,15 +188,15 @@ func TestModelOverrideDeclinesUninterpretableRequestsByPassthrough(t *testing.T)
 	}
 }
 
-func overrideWSClient(t *testing.T, rules map[string]string) MessageTransform {
+func overrideWSClient(t *testing.T, rules map[string]string, monitor *Monitor) MessageTransform {
 	t.Helper()
 	registry := enableOnly(t, CanonicalRegistry(nil, rules), "model-override")
 	chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(t.Context())
-	return chain.WSClientAdapter(t.Context(), nil)
+	return chain.WSClientAdapter(t.Context(), monitor)
 }
 
 func TestModelOverrideRewritesEachResponseCreateTextMessageIndependently(t *testing.T) {
-	transform := overrideWSClient(t, map[string]string{"A": "B", "B": "C"})
+	transform := overrideWSClient(t, map[string]string{"A": "B", "B": "C"}, nil)
 	if transform == nil {
 		t.Fatal("WSClientAdapter() = nil, want the Model override to participate in client Messages")
 	}
@@ -239,8 +241,13 @@ func TestModelOverrideRegistrationIsDisabledAndScopedToInferenceRequests(t *test
 	if index < 0 {
 		t.Fatal("CanonicalRegistry has no model-override registration")
 	}
-	if registry[index].Enabled {
+	override := registry[index]
+	if override.Enabled {
 		t.Error("model-override is enabled by default, want opt-in")
+	}
+	if override.Messages == nil || override.CountTokens == nil || override.ResponsesHTTP == nil ||
+		override.ResponsesWS == nil || override.ChatCompletions == nil || override.Interactions == nil {
+		t.Error("model-override must explicitly bind all six typed factories")
 	}
 	if meter := slices.IndexFunc(registry, func(r Registration) bool { return r.Name == "usage-meter" }); meter <= index {
 		t.Errorf("usage-meter at %d, want after model-override at %d so it observes the substituted model", meter, index)
@@ -324,9 +331,17 @@ func TestModelOverrideChangesNoTrafficWhenDisabledOrEmpty(t *testing.T) {
 	for _, rules := range []map[string]string{nil, {}} {
 		assertOverride(t, rules, body, body)
 		message := &Message{Kind: MessageText, Data: []byte(`{"type":"response.create","model":"A"}`)}
-		transform := overrideWSClient(t, rules)
+		clock := newFakeMonitorClock()
+		monitor := NewMonitor(slog.New(&hookLogRecorder{}), time.Second, WithClock(clock))
+		transform := overrideWSClient(t, rules, monitor)
+		if transform == nil {
+			t.Fatal("enabled override with empty rules did not participate in client Messages")
+		}
 		if emit := transform(context.Background(), message); !emit || message.Kind != MessageText || string(message.Data) != `{"type":"response.create","model":"A"}` {
 			t.Errorf("empty-map override Message = (%t, %v, %q), want emitted unchanged", emit, message.Kind, message.Data)
+		}
+		if clock.armed != 1 {
+			t.Errorf("watchdog armed %d times, want one invocation even for empty rules", clock.armed)
 		}
 	}
 }

@@ -49,6 +49,14 @@ func forbiddenShimImport(path, name string) bool {
 	if name == internalPath+"shim/shimtest" {
 		return true
 	}
+	// Only registry assembly needs the concrete feature. Its factories take
+	// construction context and bind semantic callbacks, never wire codecs.
+	if name == internalPath+"modeloverride" {
+		return path != "../shim/registry.go"
+	}
+	if strings.HasPrefix(path, "../modeloverride/") {
+		return name != "context" && !strings.HasPrefix(name, internalPath+"protocol/")
+	}
 	if path == "../shim/usage_turn_recorder.go" {
 		return name == internalPath+"shim/internal/wire"
 	}

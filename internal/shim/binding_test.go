@@ -12,6 +12,7 @@ import (
 	"github.com/ningw42/copilotd/internal/protocol/messages"
 	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shim/internal/binding"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage"
 )
@@ -166,20 +167,20 @@ func TestMixedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
 	}
 }
 
-func TestMixedCreationRewritesReadCurrentMessageOnce(t *testing.T) {
+func TestOrderedCreationRewritesReadCurrentMessageOnce(t *testing.T) {
 	const creation = `{"type":"response.create","model":"A"}`
 	for _, tc := range []struct {
 		name       string
 		outer      bool
 		seen, want string
 	}{
-		{"typed first", true, "A", "after-both"},
-		{"bridged first", false, "B", "typed-B"},
+		{"probe first", true, "A", "after-both"},
+		{"override first", false, "B", "probe-B"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// A second application of the bridged rule would also be visible.
+			// A second application of the override would also be visible.
 			registry := shim.CanonicalRegistry(nil, map[string]string{
-				"A": "B", "B": "twice", "typed-A": "after-both", "after-both": "twice", "typed-B": "twice",
+				"A": "B", "B": "twice", "probe-A": "after-both", "after-both": "twice", "probe-B": "twice",
 			})
 			for i := range registry {
 				registry[i].Enabled = registry[i].Name == "model-override"
@@ -188,7 +189,7 @@ func TestMixedCreationRewritesReadCurrentMessageOnce(t *testing.T) {
 			probe := shim.Registration{Name: "probe", Enabled: true, ResponsesWS: func(context.Context) responses.WSHooks {
 				return responses.WSHooks{RewriteCreationModel: func(model string) (string, bool) {
 					seen = append(seen, model)
-					return "typed-" + model, true
+					return "probe-" + model, true
 				}}
 			}}
 			if tc.outer {
@@ -362,16 +363,24 @@ func TestMessagesObserversKeepRequestAndStreamStatePerInstance(t *testing.T) {
 }
 
 func TestReplacingOneSlotDoesNotRunItsBridgeOrDisplaceAnotherBinding(t *testing.T) {
-	// Simulate migrating just the HTTP side of an existing registration.
-	registry := shim.CanonicalRegistry(nil, map[string]string{"a": "legacy", "typed": "twice"})
-	for i := range registry {
-		if registry[i].Name == "model-override" {
-			registry[i].Enabled = true
-			registry[i].ResponsesHTTP = func(context.Context) responses.HTTPHooks {
-				return responses.HTTPHooks{RewriteRequestModel: func(model string) (string, bool) { return "typed", model == "a" }}
-			}
-		}
+	// Simulate migrating only the HTTP binding of a legacy registration.
+	legacyHTTP := func(context.Context) any {
+		t.Fatal("constructed a legacy instance despite a typed HTTP factory")
+		return nil
 	}
+	legacyWS := func(context.Context) any {
+		return clientMessageTransformFunc(func(_ context.Context, msg *shim.Message) bool {
+			msg.Data = []byte(`{"type":"response.create","model":"legacy"}`)
+			return true
+		})
+	}
+	row := binding.Bridge(shim.Registration{Name: "probe", Enabled: true}, map[endpoint.HTTPForward]binding.Factory[any]{
+		endpoint.OpenAIResponsesHTTP(): legacyHTTP,
+	}, legacyWS)
+	row.ResponsesHTTP = func(context.Context) responses.HTTPHooks {
+		return responses.HTTPHooks{RewriteRequestModel: func(model string) (string, bool) { return "typed", model == "a" }}
+	}
+	registry := shim.Registry{row}
 	ctx := t.Context()
 	http := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	if _, got, err := http.RunRequest(ctx, "", nil, []byte(`{"model":"a"}`)); err != nil || string(got) != `{"model":"typed"}` {

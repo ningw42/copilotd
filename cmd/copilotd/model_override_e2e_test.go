@@ -119,6 +119,67 @@ var modelOverrideWebSocketMessages = []modelOverrideWSMessage{
 	{kind: websocket.MessageText, data: `{"type":"response.create","model":"gpt-5.6-luna"}`, upstream: `{"type":"response.create","model":"gpt-5.6-luna"}`},
 }
 
+// The upstream echoes the exact outbound bytes. A nested agent and signed
+// replay survive substitution, but a top-level agent vetoes it on all three
+// Interactions paths.
+func TestServeLifecycleModelOverrideBindings(t *testing.T) {
+	const replay = `{ "type":"response.create", "input":[{"type":"thought","signature":"signed+\/=="},{"model":"A","agent":null,"n":1.00}], "Agent":true, "mod\u0065l" : `
+	const request = replay + `"\u0041" }`
+	const target = replay + `"B" }`
+	const duplicate = replay + `"A", "model":"A" }`
+	const agent = `{ "model":"A", "ag\u0065nt":null }`
+	rules := map[string]string{"A": "B", "B": "C"}
+	upstream := shimEchoUpstream(t)
+	for _, tc := range []struct {
+		name      string
+		enabled   bool
+		rules     map[string]string
+		want, log string
+	}{
+		{"disabled", false, rules, request, "enabled_shims=[]"},
+		{"empty", true, nil, request, "enabled_shims=[model-override]"},
+		{"one lookup", true, rules, target, "enabled_shims=[model-override]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := lifecycleConfig("fixture-oauth")
+			cfg.ShimModelOverrideEnabled, cfg.ModelOverrides = tc.enabled, tc.rules
+			cfg.WebSocketHandshakeTimeout = 5 * time.Second
+			logs := newUsageReportLogs()
+			base := startPhase3Lifecycle(t, cfg, upstream, newPhase4Logger(t, logs), nil)
+			logs.await(t, tc.log)
+			check := func(path, body, want string) {
+				t.Helper()
+				resp, got := doUsagePOST(t, t.Context(), base, path, "", body)
+				if resp.StatusCode != http.StatusOK || string(got) != want {
+					t.Errorf("%s: echo = %d %q, want 200 %q", path, resp.StatusCode, got, want)
+				}
+			}
+			for _, path := range []string{"/anthropic/v1/messages", "/anthropic/v1/messages/count_tokens", "/openai/v1/responses", chatPath} {
+				check(path, request, tc.want)
+				check(path, duplicate, duplicate)
+			}
+			for _, path := range []string{googleV1, googleBeta, googleQuota} {
+				check(path, request, tc.want)
+				check(path, agent, agent)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			conn := dialUsageMeterWebSocket(t, base, "override-echo")
+			defer func() { _ = conn.CloseNow() }()
+			if err := conn.Write(ctx, websocket.MessageText, []byte(request)); err != nil {
+				t.Fatal(err)
+			}
+			kind, got, err := conn.Read(ctx)
+			if err != nil || kind != websocket.MessageText || string(got) != tc.want {
+				t.Fatalf("WebSocket echo = %v %q %v, want Text %q", kind, got, err, tc.want)
+			}
+			_ = conn.Close(websocket.StatusNormalClosure, "done")
+			logs.await(t, "msg=access", "request_id=override-echo", "hook_overruns=0", "msgs_c2u=1", "msgs_u2c=1")
+		})
+	}
+}
+
 // TestServeLifecycleModelOverrideReachesEveryInferenceTransport drives the
 // production lifecycle with the Usage meter enabled and no catalog. Configured
 // rules substitute only the matched model on every supported HTTP operation and
@@ -164,7 +225,11 @@ func TestServeLifecycleModelOverrideReachesEveryInferenceTransport(t *testing.T)
 	t.Cleanup(upstream.Close)
 	harness := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), func(cfg *config.ServeConfig) {
 		cfg.ShimModelOverrideEnabled = true
-		cfg.ModelOverrides = map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast", "claude-src": "claude-target"}
+		cfg.ModelOverrides = map[string]string{
+			"gpt-5.6-sol":      "gpt-5.6-sol-fast",
+			"gpt-5.6-sol-fast": "must-not-chain",
+			"claude-src":       "claude-target",
+		}
 	}, nil)
 
 	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
