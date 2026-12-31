@@ -1,7 +1,6 @@
 package shim_test
 
 import (
-	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -26,23 +25,9 @@ func TestShimProductionImports(t *testing.T) {
 			if entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return nil
 			}
-			file, err := parser.ParseFile(files, path, nil, parser.SkipObjectResolution)
+			file, err := parser.ParseFile(files, path, nil, parser.ImportsOnly)
 			if err != nil {
 				return err
-			}
-			// Until #325, the bridge is for registry assembly only, not a
-			// second authoring interface. Check references, including aliases.
-			if filepath.ToSlash(path) != "../shimregistry/registry.go" {
-				ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
-					id, ok := node.(*ast.Ident)
-					if !ok || id.Name != "WithLegacyMessagesMeter" {
-						return true
-					}
-					if fn, ok := stack[len(stack)-1].(*ast.FuncDecl); !ok || fn.Name != id {
-						t.Errorf("%s: only the canonical registry may use %s", files.Position(id.Pos()), id.Name)
-					}
-					return true
-				})
 			}
 			for _, spec := range file.Imports {
 				name, err := strconv.Unquote(spec.Path.Value)

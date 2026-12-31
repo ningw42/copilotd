@@ -1,5 +1,5 @@
-// Package wire contains protocol interpretation shared by the typed adapters
-// and their temporary legacy counterparts. No feature policy belongs here.
+// Package wire interprets payloads for the typed protocol adapters.
+// No feature policy belongs here.
 package wire
 
 import "encoding/json/jsontext"
