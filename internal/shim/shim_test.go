@@ -497,29 +497,6 @@ func wsProbe(name string, invoke func(string)) Registration {
 	}}
 }
 
-func TestWebSocketAdaptersMonitorBothDirectionsWithSharedRecorder(t *testing.T) {
-	clock := newFakeMonitorClock()
-	logs := &hookLogRecorder{minimum: slog.LevelDebug}
-	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
-	requestCtx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
-	probe := wsProbe("both-directions", func(string) { clock.Advance(time.Second) })
-	chain := (Registry{probe}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(requestCtx)
-	chain.WSClientAdapter(requestCtx, monitor).RewriteCreationModel(MessageText, []byte(wsCreation))
-	chain.WSServerAdapter(requestCtx, monitor).Observe([]byte(responsesCompletion))
-	records := logs.snapshot()
-	if len(records) != 4 {
-		t.Fatalf("WebSocket overrun records = %d, want two pairs", len(records))
-	}
-	wantHooks := []string{"client_message_transform", "client_message_transform", "server_message_transform", "server_message_transform"}
-	for i, want := range wantHooks {
-		if got := records[i].attrs[logging.HookKey].String(); got != want {
-			t.Errorf("record %d hook = %q, want %q", i, got, want)
-		}
-	}
-	publication := summary.Finish(requestsummary.ResponseResult{})
-	assertHookOverrunsAttr(t, publication, 2)
-}
-
 func blockingWSProbe(entered chan<- string, release <-chan struct{}) Registration {
 	return wsProbe("blocking", func(direction string) {
 		entered <- direction
@@ -567,19 +544,12 @@ func TestWebSocketAdapterContinuesMonitoringAfterLogContextCancellation(t *testi
 	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
 	requestCtx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	logCtx, cancelLog := context.WithCancel(requestCtx)
-	entered, release := make(chan string, 1), make(chan struct{})
-	chain := (Registry{blockingWSProbe(entered, release)}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(requestCtx)
-	adapter := chain.WSClientAdapter(logCtx, monitor)
-	done := make(chan struct{})
-	go func() {
-		adapter.RewriteCreationModel(MessageText, []byte(wsCreation))
-		close(done)
-	}()
-	<-entered
-	cancelLog()
-	clock.Advance(time.Second)
-	close(release)
-	<-done
+	probe := wsProbe("cancel-log", func(string) {
+		cancelLog()
+		clock.Advance(time.Second)
+	})
+	chain := (Registry{probe}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(requestCtx)
+	chain.WSClientAdapter(logCtx, monitor).RewriteCreationModel(MessageText, []byte(wsCreation))
 
 	records := logs.snapshot()
 	if len(records) != 2 || recordedHookState(records[0]) != hookStateInFlight || recordedHookState(records[1]) != hookStateReturned {

@@ -1347,7 +1347,7 @@ func (h blockingForcedDrainWarnHandler) WithGroup(name string) slog.Handler {
 // Pause a chosen completion before or after the real meter, without access
 // to the Message or the ability to change what is written.
 type usageMeterHold struct {
-	marker       string
+	responseID   string
 	entered      chan struct{}
 	release      chan struct{}
 	observed     chan struct{}
@@ -1356,16 +1356,16 @@ type usageMeterHold struct {
 	observedOnce sync.Once
 }
 
-func newUsageMeterHold(marker string) *usageMeterHold {
-	return &usageMeterHold{marker: marker, entered: make(chan struct{}), release: make(chan struct{}), observed: make(chan struct{})}
+func newUsageMeterHold(responseID string) *usageMeterHold {
+	return &usageMeterHold{responseID: responseID, entered: make(chan struct{}), release: make(chan struct{}), observed: make(chan struct{})}
 }
 
 func (h *usageMeterHold) Release() { h.releaseOnce.Do(func() { close(h.release) }) }
 
-func observeCompletionProbe(name, marker string, onMatch func()) shim.Registration {
+func observeCompletionProbe(name, responseID string, onMatch func()) shim.Registration {
 	return shim.Registration{Name: name, Enabled: true, ResponsesWS: func(context.Context) responses.WSHooks {
 		return responses.WSHooks{ObserveCompletion: func(c responses.Completion) {
-			if c.ResponseID == marker {
+			if c.ResponseID == responseID {
 				onMatch()
 			}
 		}}
@@ -1378,14 +1378,14 @@ func (h *usageMeterHold) pause() {
 }
 
 func holdAfterUsageMeter(hold *usageMeterHold) func(shim.Registry) shim.Registry {
-	return withOuterShim(observeCompletionProbe("after-meter", hold.marker, hold.pause))
+	return withOuterShim(observeCompletionProbe("after-meter", hold.responseID, hold.pause))
 }
 
 // Two completion probes bracket the real meter in reverse (server) order.
 func holdBeforeUsageMeter(hold *usageMeterHold) func(shim.Registry) shim.Registry {
 	return func(registry shim.Registry) shim.Registry {
-		before := observeCompletionProbe("before-meter", hold.marker, hold.pause)
-		after := observeCompletionProbe("after-meter", hold.marker, func() {
+		before := observeCompletionProbe("before-meter", hold.responseID, hold.pause)
+		after := observeCompletionProbe("after-meter", hold.responseID, func() {
 			hold.observedOnce.Do(func() { close(hold.observed) })
 		})
 		return append(append(shim.Registry{after}, registry...), before)
