@@ -3,7 +3,6 @@ package shim
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -225,42 +224,57 @@ func TestOpenAIUsageMeterAdvancesDuplicateSSESubmissionOrdinalWhenSinkDrops(t *t
 	}
 }
 
-func TestOpenAIUsageMeterObservesUpstreamBasisInsideItemIDStabilizer(t *testing.T) {
-	sink := &memoryUsageSink{}
-	registry := CanonicalRegistry(sink, nil)
-	registry[1].Enabled = true
-	registry[len(registry)-1].Enabled = true
-	if registry[1].Name != "responses-item-id-stabilizer" || registry[len(registry)-1].Name != "usage-meter" {
-		t.Fatalf("registry order = %+v, want stabilizer outer and meter innermost", registry)
+func TestCanonicalShimsPreserveResponsesItemIDsAndMeterNativeUsage(t *testing.T) {
+	// One output index, deliberately different IDs at each point in its lifecycle.
+	events := []struct {
+		name    string
+		kind    MessageKind
+		payload string
+	}{
+		{"response.output_item.added", MessageText, `{"type":"response.output_item.added","output_index":0,"item":{"id":"item-first"}}`},
+		{"response.output_text.delta", MessageText, `{"type":"response.output_text.delta","output_index":0,"item_id":"item-delta","delta":"hello"}`},
+		{"response.completed", MessageBinary, `{"type":"response.completed","response":{"id":"response-upstream","model":"model-upstream","status":"completed","output":[{"id":"item-final","content":[ 1, 2 ]}],"usage":{"input_tokens":13,"output_tokens":21}}}`},
 	}
-	adapter := registry.NewChain(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses).StreamAdapter(context.Background(), nil)
-	added := sse.Frame{Type: "response.output_item.added", Raw: []byte("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"item-upstream-first\"}}\n\n")}
-	if got := adapter.Transform(context.Background(), added); !reflect.DeepEqual(got, []sse.Frame{added}) {
-		t.Fatalf("first item frame = %#v, want verbatim %#v", got, added)
-	}
-	completed := sse.Frame{Type: "response.completed", Raw: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"response-upstream\",\"model\":\"model-upstream\",\"status\":\"completed\",\"output\":[{\"id\":\"item-upstream-churned\",\"content\":[ 1, 2 ]}],\"usage\":{\"input_tokens\":13,\"output_tokens\":21}}}\n\n")}
+	for _, transport := range []usage.Transport{usage.TransportSSE, usage.TransportWebSocket} {
+		t.Run(string(transport), func(t *testing.T) {
+			ctx := t.Context()
+			sink := &memoryUsageSink{}
+			registry := CanonicalRegistry(sink, nil)
+			for i := range registry {
+				registry[i].Enabled = true
+			}
+			chain := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+			switch transport {
+			case usage.TransportSSE:
+				stream := chain.StreamAdapter(ctx, nil)
+				for _, event := range events {
+					raw := "event: " + event.name + "\ndata: " + event.payload + "\n\n"
+					got := stream.Transform(ctx, sse.Frame{Type: event.name, Raw: []byte(raw)})
+					if len(got) != 1 || got[0].Type != event.name || string(got[0].Raw) != raw {
+						t.Fatalf("%s: got %q, want one verbatim frame %q", event.name, got, raw)
+					}
+				}
+			case usage.TransportWebSocket:
+				server := chain.WSServerAdapter(ctx, nil)
+				for _, event := range events {
+					msg := &Message{Kind: event.kind, Data: []byte(event.payload)}
+					if emit := server(ctx, msg); !emit || msg.Kind != event.kind || string(msg.Data) != event.payload {
+						t.Fatalf("%s: emit=%t kind=%v data=%q, want %v %q", event.name, emit, msg.Kind, msg.Data, event.kind, event.payload)
+					}
+				}
+			}
 
-	got := adapter.Transform(context.Background(), completed)
-
-	if len(got) != 1 || reflect.DeepEqual(got[0], completed) {
-		t.Fatalf("stabilized completion = %#v, want one output-id-altered frame", got)
-	}
-	payload, present := got[0].Data()
-	if !present {
-		t.Fatal("stabilized completion lost data")
-	}
-	output := responseOutput(t, payload)
-	if id := rawString(t, rawObject(t, output[0])["id"]); id != "item-upstream-first" {
-		t.Errorf("stabilized output item id = %q, want first upstream id", id)
-	}
-	turns := sink.snapshot()
-	if len(turns) != 1 {
-		t.Fatalf("recorded Turns = %+v", turns)
-	}
-	native := turns[0].Usage.(usage.OpenAIUsage)
-	if turns[0].ResponseID != "response-upstream" || turns[0].Model != "model-upstream" ||
-		turns[0].Transport != usage.TransportSSE || native.InputTokens != 13 || native.OutputTokens != 21 {
-		t.Errorf("upstream-basis Turn = %+v usage=%+v", turns[0], native)
+			turns := sink.snapshot()
+			if len(turns) != 1 {
+				t.Fatalf("recorded Turns = %+v, want one completion", turns)
+			}
+			turn := turns[0]
+			native := turn.Usage.(usage.OpenAIUsage)
+			if turn.ResponseID != "response-upstream" || turn.Model != "model-upstream" ||
+				turn.Transport != transport || native.InputTokens != 13 || native.OutputTokens != 21 {
+				t.Errorf("upstream-basis Turn = %+v usage=%+v", turn, native)
+			}
+		})
 	}
 }
 
@@ -420,50 +434,6 @@ func TestOpenAIUsageMeterHandlesSustainedWebSocketTurnsWithoutHistoryDependence(
 	}
 }
 
-func TestOpenAIUsageMeterObservesUpstreamBasisInsideItemIDStabilizerWebSocket(t *testing.T) {
-	sink := &memoryUsageSink{}
-	registry := CanonicalRegistry(sink, nil)
-	registry[1].Enabled = true
-	registry[len(registry)-1].Enabled = true
-	adapter := registry.NewChain(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses).WSServerAdapter(context.Background(), nil)
-	addedPayload := []byte(`{"type":"response.output_item.added","output_index":0,"item":{"id":"item-upstream-first"}}`)
-	added := &Message{Kind: MessageText, Data: append([]byte(nil), addedPayload...)}
-	if emit := adapter(context.Background(), added); !emit || added.Kind != MessageText || !bytes.Equal(added.Data, addedPayload) {
-		t.Fatalf("first upstream item Message = emit:%t %+v, want exact input", emit, added)
-	}
-	completionPayload := []byte(`{"type":"response.completed","response":{"id":"response-upstream","model":"model-upstream","status":"completed","output":[{"id":"item-upstream-churned","content":[1,2]}],"usage":{"input_tokens":13,"output_tokens":21}}}`)
-	completion := &Message{Kind: MessageBinary, Data: append([]byte(nil), completionPayload...)}
-
-	if emit := adapter(context.Background(), completion); !emit {
-		t.Fatal("completion returned emit=false")
-	}
-	if completion.Kind != MessageBinary || bytes.Equal(completion.Data, completionPayload) {
-		t.Fatalf("stabilized completion = kind:%v data:%s, want binary with output-id alteration", completion.Kind, completion.Data)
-	}
-	var want, got map[string]any
-	if err := json.Unmarshal(completionPayload, &want); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(completion.Data, &got); err != nil {
-		t.Fatal(err)
-	}
-	wantResponse := want["response"].(map[string]any)
-	wantOutput := wantResponse["output"].([]any)
-	wantOutput[0].(map[string]any)["id"] = "item-upstream-first"
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("stabilizer changed fields beyond the output id:\n got: %#v\nwant: %#v", got, want)
-	}
-	turns := sink.snapshot()
-	if len(turns) != 1 {
-		t.Fatalf("recorded Turns = %+v", turns)
-	}
-	native := turns[0].Usage.(usage.OpenAIUsage)
-	if turns[0].ResponseID != "response-upstream" || turns[0].Model != "model-upstream" ||
-		turns[0].Transport != usage.TransportWebSocket || native.InputTokens != 13 || native.OutputTokens != 21 {
-		t.Errorf("upstream-basis Turn = %+v usage=%+v", turns[0], native)
-	}
-}
-
 func TestOpenAIUsageMeterRecordsRecordedBufferedCompletionWithoutChangingBody(t *testing.T) {
 	fixture, err := os.ReadFile(filepath.Join("testdata", "usage", "openai-responses-buffered.recorded.json"))
 	if err != nil {
@@ -584,7 +554,7 @@ func TestOpenAIUsageMeterDoesNotAddCrossFieldArithmeticValidation(t *testing.T) 
 
 func TestCanonicalRegistryKeepsUsageMeterExactLastWithOpenAIStreamingHooksActive(t *testing.T) {
 	withoutSink := CanonicalRegistry(nil, nil)
-	if len(withoutSink) != 4 || withoutSink[3].Name != "usage-meter" || withoutSink[3].Enabled {
+	if len(withoutSink) != 3 || withoutSink[2].Name != "usage-meter" || withoutSink[2].Enabled {
 		t.Fatalf("CanonicalRegistry(nil, nil) = %+v, want disabled usage-meter last", withoutSink)
 	}
 	sink := &memoryUsageSink{}

@@ -22,11 +22,10 @@ redaction procedure.
   separator for the retained `response.completed` event. The WebSocket fixture
   retains one server Message as one JSONL record.
 
-The running daemon had `responses-item-id-stabilizer` enabled. That transform
-can rewrite only output-item IDs; it does not rewrite the response object's
-`id`, `model`, `status`, or `usage` fields. Those are exactly the retained
-fields. The buffered path does not invoke that transform. See
-[`responses_item_id.go`](../../responses_item_id.go).
+The capture daemon had `responses-item-id-stabilizer` enabled. That now-retired
+Shim could rewrite output-item IDs on SSE and WebSocket, but not the retained
+response `id`, `model`, `status` or `usage` fields. It did not run on buffered
+responses. See the [implementation when these fixtures were committed](https://github.com/ningw42/copilotd/blob/d101a320f3e56bd232c5281cef5f5e77fe1cc26d/internal/shim/responses_item_id.go).
 
 No recorded Anthropic fixture is present. The same capture session found zero
 raw Copilot catalog entries advertising `/v1/messages`, the provider-shaped

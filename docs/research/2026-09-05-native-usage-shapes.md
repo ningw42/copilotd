@@ -45,12 +45,13 @@ approved projection.
 Capture used an already-running local copilotd endpoint. The daemon was neither
 changed nor restarted. Its configured `responses-item-id-stabilizer` was on;
 the no-op shim was off. The exact daemon build version was not exposed and is a
-recorded limitation. The shipped stabilizer rewrites only per-output-item IDs,
-including IDs under `response.output`; it does not touch top-level response
+recorded limitation. The now-retired Shim rewrote only output-item IDs,
+including IDs under `response.output`; it did not touch top-level response
 `id`, `model`, `status`, or `usage`. The recorded projections retain only those
-unaffected fields and omit `output` completely. Buffered Responses does not run
-that SSE/WebSocket-only transform. See
-[`responses_item_id.go`](../../internal/shim/responses_item_id.go).
+unaffected fields and omit `output` completely. Buffered Responses did not run
+that SSE/WebSocket-only transform. See the [implementation when these fixtures
+were committed](https://github.com/ningw42/copilotd/blob/d101a320f3e56bd232c5281cef5f5e77fe1cc26d/internal/shim/responses_item_id.go)
+and [retired ADR-0011](../adr/0011-responses-item-id-stabilization-policy.md).
 
 The successful requests asked for `gpt-5.6-sol-fast`; every completion reported
 `gpt-5.6-sol`. Fixtures retain the returned model because the meter must not use

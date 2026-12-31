@@ -283,10 +283,17 @@ file/schema replacement remains unsupported.
 
 ## `serve`
 
+**Before upgrading**, remove `--shim-responses-item-id-stabilizer-enabled` from
+`copilotd serve` commands. It is now an unknown flag and prevents startup even
+with `=false`. The former TOML key `shim-responses-item-id-stabilizer-enabled` and
+environment variable `COPILOTD_SHIM_RESPONSES_ITEM_ID_STABILIZER_ENABLED` are
+ignored like other unknown settings. Responses SSE and WebSocket clients now
+receive Copilot's item IDs unchanged, even if they differ between events and
+the terminal snapshot. See [retired ADR-0011](docs/adr/0011-responses-item-id-stabilization-policy.md).
+
 | CLI flag (highest precedence) | Environment variable | TOML key | Default (lowest precedence) |
 | --- | --- | --- | --- |
 | [`--config <PATH>`](#--config) | `COPILOTD_CONFIG` | — | No file |
-| [`--shim-responses-item-id-stabilizer-enabled=<BOOL>`](#--shim-responses-item-id-stabilizer-enabled) | `COPILOTD_SHIM_RESPONSES_ITEM_ID_STABILIZER_ENABLED` | `shim-responses-item-id-stabilizer-enabled` | `false` |
 | [`--shim-model-override-enabled=<BOOL>`](#--shim-model-override-enabled) | `COPILOTD_SHIM_MODEL_OVERRIDE_ENABLED` | `shim-model-override-enabled` | `false` |
 | [`--model-overrides <MAP>`](#--model-overrides) | `COPILOTD_MODEL_OVERRIDES` | `model-overrides` | Empty |
 | [`--shim-usage-meter-enabled=<BOOL>`](#--shim-usage-meter-enabled) | `COPILOTD_SHIM_USAGE_METER_ENABLED` | `shim-usage-meter-enabled` | `false` |
@@ -433,16 +440,6 @@ Disabled by default, preserving Copilot's IDs.
 ### `--shim-nop-enabled`
 
 Enables the canonical no-op response shim.
-
-### `--shim-responses-item-id-stabilizer-enabled`
-
-Enables the opt-in OpenAI Responses item-id stabilizer shim. When enabled, it
-pins one genuine upstream item `id` per `output_index` on the `/responses` SSE
-and WebSocket transports and rewrites the later id-bearing events on that index
-to it; no id is minted, and any payload it cannot confidently rewrite is
-forwarded verbatim. Scoped to the OpenAI `/responses` endpoint, so every other
-surface is untouched. Disabled by default, leaving both transports
-byte-for-byte verbatim.
 
 ### `--shim-model-override-enabled`
 

@@ -1,6 +1,25 @@
 # Stabilize churning OpenAI Responses item ids, opt-in and off by default
 
-**Status:** accepted
+**Status:** retired by [#321](https://github.com/ningw42/copilotd/issues/321).
+
+copilotd now forwards Responses item IDs as Copilot sends them on SSE and
+WebSocket, even when they differ between events or in the terminal snapshot.
+The opt-in rewrite introduced for [#103](https://github.com/ningw42/copilotd/issues/103)
+and its [operator toggle](../../CONFIGURATION.md#serve) are gone. The general
+Shim hooks, registration scope and SSE frame interface remain unchanged.
+
+The v0.11.0 checks in #321 used an empty enabled Shim chain and covered all
+33 advertised model/transport pairs across 17 Catalog entries. Text and
+function-call requests produced 66 streams and 109 items. None of 1,731
+comparisons with the initial item ID found a mismatch. The same checker
+found five IDs for one message in the [July 2026 SSE capture](https://github.com/ningw42/copilotd/blob/eb90b0e46fd93f038245373184186b29027ac5b6/internal/shim/testdata/responses_item_id_churn.sse).
+The maintainer independently confirmed the lack of churn on another machine.
+That evidence no longer justifies a rewrite; it does not guarantee future ID
+stability.
+
+## Original decision (historical)
+
+The following records the policy and upstream behavior at the time of adoption.
 
 copilotd will, **opt-in and off by default**, stabilize the per-item `id` that GitHub
 Copilot churns on the OpenAI Responses stream: it pins one genuine upstream id per
@@ -63,4 +82,4 @@ fix, and the only stable per-item anchor upstream is `output_index`.
 References ADR-0002 (payload-opaque SSE), ADR-0003 (off-band origin of copilotd's own
 signals), and ADR-0006 (WebSocket transport and transform seam).
 
-See `docs/design/2026-07-23-responses-item-id-stabilization-design.md`.
+See the [original design](../design/2026-07-23-responses-item-id-stabilization-design.md).

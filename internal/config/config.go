@@ -48,7 +48,6 @@ const (
 	defaultMaxBufferedResponseBytes                    = 33554432
 	defaultAnthropicCatalogModelIDNormalizationEnabled = false
 	defaultShimNopEnabled                              = false
-	defaultShimResponsesItemIDStabilizerEnabled        = false
 	defaultShimModelOverrideEnabled                    = false
 	defaultShimUsageMeterEnabled                       = false
 	defaultUsagePricingRefreshInterval                 = 24 * time.Hour
@@ -141,10 +140,6 @@ type ServeConfig struct {
 	// ShimNopEnabled controls the canonical no-op shim. It is disabled by
 	// default, like the shim-defined default in the canonical registry.
 	ShimNopEnabled bool
-
-	// ShimResponsesItemIDStabilizerEnabled controls the opt-in OpenAI Responses
-	// item-id stabilizer shim. It is disabled by default.
-	ShimResponsesItemIDStabilizerEnabled bool
 
 	// ShimModelOverrideEnabled controls the opt-in, request-only Model override
 	// Shim. ModelOverrides is its exact source-to-target model ID map. The map is
@@ -319,7 +314,6 @@ func serveSpecs() ([]spec[ServeConfig], *configPathField[ServeConfig]) {
 		int64Field("max-buffered-response-bytes", defaultMaxBufferedResponseBytes, func(c *ServeConfig) *int64 { return &c.MaxBufferedResponseBytes }, positive, "maximum buffered upstream response body size in bytes"),
 		boolField("anthropic-catalog-model-id-normalization-enabled", defaultAnthropicCatalogModelIDNormalizationEnabled, func(c *ServeConfig) *bool { return &c.AnthropicCatalogModelIDNormalizationEnabled }, "normalize Anthropic-vendored Claude model IDs to hyphenated slugs (opt-in)"),
 		boolField("shim-nop-enabled", defaultShimNopEnabled, func(c *ServeConfig) *bool { return &c.ShimNopEnabled }, "enable the canonical no-op shim"),
-		boolField("shim-responses-item-id-stabilizer-enabled", defaultShimResponsesItemIDStabilizerEnabled, func(c *ServeConfig) *bool { return &c.ShimResponsesItemIDStabilizerEnabled }, "stabilize churning OpenAI Responses item ids (opt-in)"),
 		boolField("shim-model-override-enabled", defaultShimModelOverrideEnabled, func(c *ServeConfig) *bool { return &c.ShimModelOverrideEnabled }, "substitute configured upstream model IDs in inference requests (opt-in)"),
 		stringMapField("model-overrides", func(c *ServeConfig) *map[string]string { return &c.ModelOverrides }, parseModelOverrides, "request model overrides (source=target,...)"),
 		boolField("shim-usage-meter-enabled", defaultShimUsageMeterEnabled, func(c *ServeConfig) *bool { return &c.ShimUsageMeterEnabled }, "persist native Turns; exposes unauthenticated reports on --addr (opt-in)"),

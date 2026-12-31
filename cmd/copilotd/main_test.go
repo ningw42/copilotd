@@ -44,19 +44,17 @@ func (*discardUsageSink) Record(usage.Turn) {}
 
 func TestConfiguredShimRegistryFoldsTogglesAndLogsEnabledOrder(t *testing.T) {
 	tests := []struct {
-		name              string
-		nopEnabled        bool
-		stabilizerEnabled bool
-		overrideEnabled   bool
-		meterEnabled      bool
-		wantLog           string
+		name            string
+		nopEnabled      bool
+		overrideEnabled bool
+		meterEnabled    bool
+		wantLog         string
 	}{
 		{name: "empty enabled chain", wantLog: "enabled_shims=[]"},
 		{name: "enabled nop chain", nopEnabled: true, wantLog: "enabled_shims=[nop]"},
-		{name: "enabled stabilizer chain", stabilizerEnabled: true, wantLog: "enabled_shims=[responses-item-id-stabilizer]"},
 		{name: "enabled model override chain", overrideEnabled: true, wantLog: "enabled_shims=[model-override]"},
 		{name: "requested meter without sink remains disabled", meterEnabled: true, wantLog: "enabled_shims=[]"},
-		{name: "canonical enabled order", nopEnabled: true, stabilizerEnabled: true, overrideEnabled: true, meterEnabled: true, wantLog: "enabled_shims=\"[nop responses-item-id-stabilizer model-override usage-meter]\""},
+		{name: "canonical enabled order", nopEnabled: true, overrideEnabled: true, meterEnabled: true, wantLog: "enabled_shims=\"[nop model-override usage-meter]\""},
 	}
 
 	for _, tc := range tests {
@@ -66,15 +64,13 @@ func TestConfiguredShimRegistryFoldsTogglesAndLogsEnabledOrder(t *testing.T) {
 				sink = &discardUsageSink{}
 			}
 			registry := configuredShimRegistry(config.ServeConfig{
-				ShimNopEnabled:                       tc.nopEnabled,
-				ShimResponsesItemIDStabilizerEnabled: tc.stabilizerEnabled,
-				ShimModelOverrideEnabled:             tc.overrideEnabled,
-				ShimUsageMeterEnabled:                tc.meterEnabled,
+				ShimNopEnabled:           tc.nopEnabled,
+				ShimModelOverrideEnabled: tc.overrideEnabled,
+				ShimUsageMeterEnabled:    tc.meterEnabled,
 			}, sink)
-			if len(registry) != 4 || registry[0].Name != "nop" || registry[0].Enabled != tc.nopEnabled ||
-				registry[1].Name != "responses-item-id-stabilizer" || registry[1].Enabled != tc.stabilizerEnabled ||
-				registry[2].Name != "model-override" || registry[2].Enabled != tc.overrideEnabled ||
-				registry[3].Name != "usage-meter" || registry[3].Enabled != (tc.meterEnabled && sink != nil) {
+			if len(registry) != 3 || registry[0].Name != "nop" || registry[0].Enabled != tc.nopEnabled ||
+				registry[1].Name != "model-override" || registry[1].Enabled != tc.overrideEnabled ||
+				registry[2].Name != "usage-meter" || registry[2].Enabled != (tc.meterEnabled && sink != nil) {
 				t.Fatalf("configured registry = %+v", registry)
 			}
 
@@ -343,27 +339,35 @@ func TestRunRejectsRemovedVersionFlags(t *testing.T) {
 	}
 }
 
-func TestRunRejectsRemovedUpstreamBaseFlag(t *testing.T) {
-	var stdout, stderr bytes.Buffer
-	code := run([]string{"serve", "--upstream-base", "https://redirect.example.invalid"}, noEnv(), &stdout, &stderr)
-	if code != 1 {
-		t.Errorf("exit code = %d, want 1", code)
-	}
-	if stdout.Len() != 0 {
-		t.Errorf("stdout = %q, want empty", stdout.String())
-	}
-	if !strings.Contains(stderr.String(), "unknown flag") || !strings.Contains(stderr.String(), "upstream-base") {
-		t.Errorf("stderr = %q, want parser unknown-flag error for --upstream-base", stderr.String())
+func TestRunRejectsRemovedServeFlags(t *testing.T) {
+	for _, arg := range []string{
+		"--upstream-base=https://redirect.example.invalid",
+		"--shim-responses-item-id-stabilizer-enabled=true",
+		"--shim-responses-item-id-stabilizer-enabled=false",
+	} {
+		t.Run(arg, func(t *testing.T) {
+			flag, _, _ := strings.Cut(arg, "=")
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"serve", arg}, noEnv(), &stdout, &stderr)
+			if code != 1 || stdout.Len() != 0 {
+				t.Errorf("exit code = %d, stdout = %q, want 1 and empty stdout", code, stdout.String())
+			}
+			if !strings.Contains(stderr.String(), "unknown flag") || !strings.Contains(stderr.String(), flag) {
+				t.Errorf("stderr = %q, want parser unknown-flag error for %s", stderr.String(), flag)
+			}
+		})
 	}
 }
 
-func TestRunServeHelpCoversPricingRefreshAndOmitsRemovedUpstreamBase(t *testing.T) {
+func TestRunServeHelpCoversPricingRefreshAndOmitsRemovedFlags(t *testing.T) {
 	help := runSuccessfully(t, "help", "serve")
 	if !strings.Contains(help, "--usage-pricing-refresh-interval DURATION") || !strings.Contains(help, "models.dev pricing refresh cadence (0 pins the embedded floor) (default: 24h)") {
 		t.Errorf("serve help does not describe pricing refresh and its default:\n%s", help)
 	}
-	if strings.Contains(help, "upstream-base") {
-		t.Errorf("serve help unexpectedly lists the removed --upstream-base flag:\n%s", help)
+	for _, flag := range []string{"upstream-base", "shim-responses-item-id-stabilizer-enabled"} {
+		if strings.Contains(help, flag) {
+			t.Errorf("serve help unexpectedly lists the removed --%s flag:\n%s", flag, help)
+		}
 	}
 }
 

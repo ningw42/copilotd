@@ -110,11 +110,11 @@ func TestChainConstructsEnabledShimOnlyWithinItsScope(t *testing.T) {
 		},
 		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
 			constructorCalls++
-			return NopShim{}
+			return allPostCommitHooks{}
 		},
 	}}
 
-	_ = registry.NewChain(ctx, endpoint.Anthropic, endpoint.RouteAnthropicMessages)
+	excluded := registry.NewChain(ctx, endpoint.Anthropic, endpoint.RouteAnthropicMessages)
 
 	if scopeCalls.calls != 1 || scopeCalls.surface != endpoint.Anthropic || scopeCalls.route != endpoint.RouteAnthropicMessages {
 		t.Fatalf("scope predicate = %+v, want one call for Anthropic /v1/messages", scopeCalls)
@@ -123,13 +123,20 @@ func TestChainConstructsEnabledShimOnlyWithinItsScope(t *testing.T) {
 		t.Fatalf("out-of-scope constructor calls = %d, want 0", constructorCalls)
 	}
 
-	_ = registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	if excluded.StreamAdapter(ctx, nil) != nil || excluded.WSClientAdapter(ctx, nil) != nil || excluded.WSServerAdapter(ctx, nil) != nil {
+		t.Error("out-of-scope registration installed post-commit adapters")
+	}
+
+	included := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
 
 	if scopeCalls.calls != 2 || scopeCalls.surface != endpoint.OpenAI || scopeCalls.route != endpoint.RouteOpenAIResponses {
 		t.Fatalf("scope predicate after matching Surface/Route pair = %+v, want second call for OpenAI /responses", scopeCalls)
 	}
 	if constructorCalls != 1 {
 		t.Fatalf("in-scope constructor calls = %d, want 1", constructorCalls)
+	}
+	if included.StreamAdapter(ctx, nil) == nil || included.WSClientAdapter(ctx, nil) == nil || included.WSServerAdapter(ctx, nil) == nil {
+		t.Error("in-scope registration missing post-commit adapters")
 	}
 }
 
@@ -854,77 +861,5 @@ func TestCanonicalRegistryShipsDisabledNop(t *testing.T) {
 	}
 	if registry[0].New == nil {
 		t.Fatal("nop registration has nil factory")
-	}
-}
-
-func TestCanonicalRegistryShipsDisabledResponsesItemIDStabilizerScopedToOpenAIResponses(t *testing.T) {
-	registry := CanonicalRegistry(nil, nil)
-	if len(registry) != 4 {
-		t.Fatalf("len(CanonicalRegistry(nil, nil)) = %d, want nop, responses item-id stabilizer, model override, and usage meter", len(registry))
-	}
-	registration := registry[1]
-	if registration.Name != "responses-item-id-stabilizer" || registration.Enabled {
-		t.Fatalf("CanonicalRegistry()[1] = %+v, want disabled responses-item-id-stabilizer", registration)
-	}
-	if registration.Scope == nil {
-		t.Fatal("responses-item-id-stabilizer registration has nil scope")
-	}
-	for _, tc := range []struct {
-		name    string
-		surface endpoint.Surface
-		route   endpoint.Route
-		want    bool
-	}{
-		{name: "OpenAI Responses", surface: endpoint.OpenAI, route: endpoint.RouteOpenAIResponses, want: true},
-		{name: "Anthropic Messages", surface: endpoint.Anthropic, route: endpoint.RouteAnthropicMessages},
-		{name: "OpenAI catalog", surface: endpoint.OpenAI, route: endpoint.RouteModels},
-		{name: "GitHub Copilot Responses route", surface: endpoint.GitHubCopilot, route: endpoint.RouteOpenAIResponses},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := registration.Scope(tc.surface, tc.route); got != tc.want {
-				t.Errorf("Scope(%q, %q) = %t, want %t", tc.surface, tc.route, got, tc.want)
-			}
-		})
-	}
-	if _, ok := registration.New(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses).(*responsesItemIDStabilizer); !ok {
-		t.Fatal("responses-item-id-stabilizer factory did not construct a stabilizer")
-	}
-}
-
-func TestResponsesItemIDStabilizerRegistrationSelectsOnlyResponsesTransports(t *testing.T) {
-	registry := CanonicalRegistry(nil, nil)
-	registry[1].Enabled = true
-	originalNew := registry[1].New
-	constructorCalls := 0
-	registry[1].New = func(ctx context.Context, surface endpoint.Surface, route endpoint.Route) any {
-		constructorCalls++
-		return originalNew(ctx, surface, route)
-	}
-	for _, tc := range []struct {
-		name                 string
-		surface              endpoint.Surface
-		route                endpoint.Route
-		wantConstructorCalls int
-		wantStreamAdapter    bool
-		wantWSServerAdapter  bool
-	}{
-		{name: "out of scope", surface: endpoint.Anthropic, route: endpoint.RouteAnthropicMessages},
-		{name: "in scope", surface: endpoint.OpenAI, route: endpoint.RouteOpenAIResponses, wantConstructorCalls: 1, wantStreamAdapter: true, wantWSServerAdapter: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			chain := registry.NewChain(context.Background(), tc.surface, tc.route)
-			if constructorCalls != tc.wantConstructorCalls {
-				t.Fatalf("stabilizer constructor calls = %d, want %d", constructorCalls, tc.wantConstructorCalls)
-			}
-			if got := chain.StreamAdapter(context.Background(), nil) != nil; got != tc.wantStreamAdapter {
-				t.Errorf("StreamAdapter() presence = %t, want %t", got, tc.wantStreamAdapter)
-			}
-			if chain.WSClientAdapter(context.Background(), nil) != nil {
-				t.Error("WSClientAdapter() is non-nil, want server-direction-only stabilizer")
-			}
-			if got := chain.WSServerAdapter(context.Background(), nil) != nil; got != tc.wantWSServerAdapter {
-				t.Errorf("WSServerAdapter() presence = %t, want %t", got, tc.wantWSServerAdapter)
-			}
-		})
 	}
 }

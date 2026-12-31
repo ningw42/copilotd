@@ -493,6 +493,44 @@ func TestServeLifecycleMetersOpenAISSECompletionWithoutChangingFrames(t *testing
 	}
 }
 
+func TestServeLifecycleMetersResponsesSSEWithChangingItemIDs(t *testing.T) {
+	const stream = "event: response.output_item.added\ndata: " + `{"type":"response.output_item.added","output_index":0,"item":{"id":"item-first"}}` + "\n\n" +
+		"event: response.output_text.delta\ndata: " + `{"type":"response.output_text.delta","output_index":0,"item_id":"item-delta","delta":"hello"}` + "\n\n" +
+		"event: response.completed\ndata: " + `{"type":"response.completed","response":{"id":"response-native","model":"model-native","status":"completed","output":[{"id":"item-final"}],"usage":{"input_tokens":8012,"input_tokens_details":{"cached_tokens":6000,"cache_write_tokens":2000},"output_tokens":9,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":8021}}}` + "\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, stream)
+	}))
+	t.Cleanup(upstream.Close)
+	harness := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), nil, nil)
+	resp, body := doUsagePOST(t, t.Context(), harness.baseURL, "/openai/v1/responses", "changing-item-ids", `{"model":"requested-model","stream":true}`)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("SSE response = %d %q: %s", resp.StatusCode, resp.Header.Get("Content-Type"), body)
+	}
+	if string(body) != stream {
+		t.Errorf("forwarded SSE frames changed:\n got: %q\nwant: %q", body, stream)
+	}
+
+	db, report := externalUsageDB(t, harness)
+	assertCleanUsageReport(t, report)
+	if got := queryUsageCount(t, db, "openai_turn", ""); got != 1 {
+		t.Fatalf("usage rows = %d, want one completion", got)
+	}
+	var requestID, responseID, model, transport string
+	var turnIndex, input, cached, cacheWrite, output, reasoning, total int64
+	err := db.QueryRow(`SELECT request_id, response_id, model, transport, turn_index,
+		input_tokens, cached_tokens, cache_write_tokens, output_tokens, reasoning_tokens, total_tokens FROM openai_turn`).Scan(
+		&requestID, &responseID, &model, &transport, &turnIndex, &input, &cached, &cacheWrite, &output, &reasoning, &total)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requestID != "changing-item-ids" || responseID != "response-native" || model != "model-native" || transport != "sse" || turnIndex != 0 ||
+		input != 8012 || cached != 6000 || cacheWrite != 2000 || output != 9 || reasoning != 4 || total != 8021 {
+		t.Errorf("persisted native completion = %q %q %q %q turn=%d counts=[%d %d %d %d %d %d]",
+			requestID, responseID, model, transport, turnIndex, input, cached, cacheWrite, output, reasoning, total)
+	}
+}
+
 func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t *testing.T) {
 	recorded, err := os.ReadFile(filepath.Join("..", "..", "internal", "shim", "testdata", "usage", "openai-responses-websocket.recorded.jsonl"))
 	if err != nil {

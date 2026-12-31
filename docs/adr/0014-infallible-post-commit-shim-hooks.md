@@ -62,9 +62,9 @@ one; the commit boundary, not usage, makes this contract correct.
 - The panic paths reuse the existing bounded metric outcomes and warn-level access
   or session logging. They do not expose payloads, panic values, or stacks on the
   client-visible surface.
-- The no-op registry continues to select the byte-verbatim fast paths. The
-  Responses item-id stabilizer is the canonical decline-by-passthrough example:
-  malformed or unrecognized payloads remain unchanged on both transports.
+- The no-op registry continues to select the byte-verbatim fast paths. A Shim
+  that cannot interpret a malformed or unrecognized payload passes it through
+  unchanged on either transport.
 - Promptness and SSE terminal position remain review-enforced authoring
   obligations; this decision adds no execution-time bound and no framework
   policing of post-terminal content.

@@ -123,8 +123,8 @@ func TestChatCompletionsInterrupted(t *testing.T) {
 	}
 }
 
-// Include unknown fields that would qualify for the Responses shims. Chat
-// must not inherit those shims just because it shares their OpenAI Surface.
+// Model override applies to Chat, but sharing the OpenAI Surface with
+// Responses must not bring Chat completions into Usage meter scope.
 func TestChatCompletionsShimScope(t *testing.T) {
 	const request = `{ "model":"alias", "messages":[], "unknown":{"model":"alias","n":1.00} }`
 	const upstream = `{ "model":"gemini-fixture", "messages":[], "unknown":{"model":"alias","n":1.00} }`
@@ -132,7 +132,6 @@ func TestChatCompletionsShimScope(t *testing.T) {
 	const stream = "data: " + `{"choices":[],"output_index":0,"item_id":"first"}` + "\n\ndata: " + `{"choices":[],"output_index":0,"item_id":"second","usage":{"total_tokens":10}}` + "\n\ndata: [DONE]\n\n"
 	const control = `{"id":"resp-1","model":"meter-control","status":"completed","usage":{"input_tokens":8,"output_tokens":2}}`
 	cfg := meteredLifecycleConfig(t, "fixture-oauth")
-	cfg.ShimResponsesItemIDStabilizerEnabled = true
 	cfg.ShimModelOverrideEnabled = true
 	cfg.ModelOverrides = map[string]string{"alias": "gemini-fixture"}
 	base := serveChatFixture(t, cfg, func(w http.ResponseWriter, r *http.Request) {

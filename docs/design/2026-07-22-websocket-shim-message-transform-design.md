@@ -19,10 +19,9 @@ can implement HTTP, SSE, and WebSocket hooks and share logic and state across th
 
 This delivers the *capability*; it ships **no concrete shim**. The canonical
 registry stays a disabled no-op, so default behavior is byte-for-byte identical to
-the current payload-opaque forwarder. A future parity shim (for example, stabilizing
-OpenAI Responses item IDs that Copilot does not preserve) is the anticipated first
-consumer, but this design is deliberately **not bound** to that task — it defines a
-general bidirectional seam.
+the original payload-opaque forwarder. The anticipated first consumer, the
+[now-retired Responses item-ID Shim](../adr/0011-responses-item-id-stabilization-policy.md),
+did not define the scope of this general bidirectional seam.
 
 ### In scope
 
@@ -214,7 +213,7 @@ not yet emitted. On this transport that capability has no consumer:
   a shim's accumulated-but-unemitted state. Flushing a partial reconstruction to a
   client whose upstream just died is dubious value, and not worth importing the
   finalize machinery.
-- The horizon consumer (item-ID stabilization) is pure in-place remapping — state
+- The original consumer (item-ID stabilization) needed in-place remapping — state
   only, zero holding. Coalescing (N→1) is expressible whenever an in-band "last"
   marker — OpenAI's per-item `response.*.done` event, or the turn terminal —
   identifies the final input: accumulate in state, drop each input, and emit the
