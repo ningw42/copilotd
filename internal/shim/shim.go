@@ -276,10 +276,6 @@ func (a *sseAdapter) Finalize(ctx context.Context) []sse.Frame {
 			pending = a.transformFrames(ctx, a.instances[i], pending)
 		}
 		if finalize := a.instances[i].finalize; finalize != nil {
-			if a.watchdog == nil {
-				pending = append(pending, finalize(ctx)...)
-				continue
-			}
 			var output []sse.Frame
 			a.watchdog.Invoke(a.instances[i].name, hookStreamFinalize, func() {
 				output = finalize(ctx)
@@ -293,10 +289,6 @@ func (a *sseAdapter) Finalize(ctx context.Context) []sse.Frame {
 func (a *sseAdapter) transformFrames(ctx context.Context, step namedInstance, frames []sse.Frame) []sse.Frame {
 	var transformed []sse.Frame
 	for _, frame := range frames {
-		if a.watchdog == nil {
-			transformed = append(transformed, step.event(ctx, frame)...)
-			continue
-		}
 		var output []sse.Frame
 		a.watchdog.Invoke(step.name, hookEventTransform, func() {
 			output = step.event(ctx, frame)

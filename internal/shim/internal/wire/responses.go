@@ -86,7 +86,6 @@ func decodeOpenAIResponseObject(raw []byte) (map[string]json.RawMessage, *string
 		return nil, nil, false
 	}
 	object := make(map[string]json.RawMessage)
-	var tierRaw json.RawMessage
 	tierOccurrences := 0
 	for decoder.More() {
 		token, err := decoder.Token()
@@ -101,9 +100,6 @@ func decodeOpenAIResponseObject(raw []byte) (map[string]json.RawMessage, *string
 		object[key] = value
 		if key == "service_tier" {
 			tierOccurrences++
-			if tierOccurrences == 1 {
-				tierRaw = value
-			}
 		}
 	}
 	if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
@@ -115,7 +111,7 @@ func decodeOpenAIResponseObject(raw []byte) (map[string]json.RawMessage, *string
 	if tierOccurrences != 1 {
 		return object, nil, true
 	}
-	decoded, err := jsontext.AppendUnquote(nil, bytes.TrimSpace(tierRaw))
+	decoded, err := jsontext.AppendUnquote(nil, bytes.TrimSpace(object["service_tier"]))
 	if err != nil {
 		return object, nil, true
 	}

@@ -11,23 +11,28 @@ import (
 // Keep the legacy request and client Message hooks until #327. Both paths
 // share the read-only rule map; the wire reader is shared with attribution.
 func modelOverrideRegistration(rules map[string]string) Registration {
-	factory := func(scan wire.ModelScan) binding.Factory[any] {
-		return func(context.Context) any { return &modelOverride{rules: rules, scan: scan} }
+	factory := func(apply modelRewrite) binding.Factory[any] {
+		return func(context.Context) any { return &modelOverride{rules: rules, apply: apply} }
 	}
-	request := factory(wire.ScanRequestModel)
+	request := factory(wire.RewriteRequestModel)
 	return binding.Bridge(Registration{Name: "model-override"}, map[endpoint.HTTPForward]binding.Factory[any]{
 		endpoint.AnthropicMessages():     request,
 		endpoint.AnthropicCountTokens():  request,
 		endpoint.OpenAIResponsesHTTP():   request,
 		endpoint.OpenAIChatCompletions(): request,
-		endpoint.GoogleInteractions():    factory(wire.ScanInteractionModel),
-	}, factory(wire.ScanCreationModel))
+		endpoint.GoogleInteractions():    factory(wire.RewriteInteractionModel),
+	}, factory(wire.RewriteCreationModel))
 }
 
 type modelOverride struct {
 	rules map[string]string
-	scan  wire.ModelScan
+	apply modelRewrite
 }
+
+var (
+	_ RequestTransformer       = (*modelOverride)(nil)
+	_ ClientMessageTransformer = (*modelOverride)(nil)
+)
 
 func (o *modelOverride) TransformRequest(_ context.Context, request *Request) error {
 	request.Body = o.rewrite(request.Body)
@@ -45,7 +50,7 @@ func (o *modelOverride) rewrite(payload []byte) []byte {
 	if len(o.rules) == 0 {
 		return payload
 	}
-	return wire.Rewrite(payload, o.scan, func(model string) (string, bool) {
+	return o.apply(payload, func(model string) (string, bool) {
 		target, mapped := o.rules[model]
 		return target, mapped
 	})

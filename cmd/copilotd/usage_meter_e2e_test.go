@@ -869,9 +869,7 @@ func (s *heldServerMessageShim) Release() {
 }
 
 func withHeldServerMessageShim(held *heldServerMessageShim) func(shim.Registry) shim.Registry {
-	return func(registry shim.Registry) shim.Registry {
-		return append(shim.Registry{shimtest.WS("hold-after-usage-observation", func(context.Context) any { return held })}, registry...)
-	}
+	return withOuterShim(shimtest.WS("hold-after-usage-observation", func(context.Context) any { return held }))
 }
 
 func TestServeLifecycleRetainsOpenAIWebSocketUsageObservedBeforeDownstreamWriteFailure(t *testing.T) {
@@ -1565,11 +1563,10 @@ func TestServeLifecycleRetainsOpenAIUsageObservedBeforeOuterShimPanic(t *testing
 	t.Cleanup(upstream.Close)
 	var logs bytes.Buffer
 	base := newPhase4Logger(t, &logs)
-	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, func(registry shim.Registry) shim.Registry {
-		return append(shim.Registry{shimtest.HTTP("outer-panic-after-usage", func(context.Context) any {
-			return panicOnOpenAICompletion{}
-		}, endpoint.OpenAIResponsesHTTP())}, registry...)
-	})
+	probe := shimtest.HTTP("outer-panic-after-usage", func(context.Context) any {
+		return panicOnOpenAICompletion{}
+	}, endpoint.OpenAIResponsesHTTP())
+	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, withOuterShim(probe))
 
 	req, err := http.NewRequest(http.MethodPost, harness.baseURL+"/openai/v1/responses", strings.NewReader(`{"stream":true}`))
 	if err != nil {
@@ -1836,9 +1833,10 @@ func TestServeLifecycleRetainsAnthropicSSEUsageObservedBeforeOuterShimPanic(t *t
 	t.Cleanup(upstream.Close)
 	var logs bytes.Buffer
 	base := newPhase4Logger(t, &logs)
-	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, func(registry shim.Registry) shim.Registry {
-		return append(shim.Registry{shimtest.HTTP("outer-panic-after-anthropic-usage", func(context.Context) any { return panicOnAnthropicStop{} }, endpoint.AnthropicMessages())}, registry...)
-	})
+	probe := shimtest.HTTP("outer-panic-after-anthropic-usage", func(context.Context) any {
+		return panicOnAnthropicStop{}
+	}, endpoint.AnthropicMessages())
+	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, withOuterShim(probe))
 	req, err := http.NewRequest(http.MethodPost, harness.baseURL+"/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
 	if err != nil {
 		t.Fatal(err)

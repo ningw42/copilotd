@@ -7,7 +7,6 @@ import (
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/shim/internal/binding"
-	"github.com/ningw42/copilotd/internal/shim/internal/wire"
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
@@ -38,9 +37,8 @@ func newTurnRecorder(ctx context.Context, sink usage.Sink) turnRecorder {
 	return turnRecorder{sink: sink, requestID: requestID}
 }
 
-// The legacy observer receives the final body, but retains only the model.
-func (r *turnRecorder) observeRequest(body []byte) {
-	r.requestedModel = wire.RequestedModel(body)
+func (r *turnRecorder) observeRequestedModel(model *string) {
+	r.requestedModel = model
 }
 
 func (r *turnRecorder) record(turn usage.Turn) {

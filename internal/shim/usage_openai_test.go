@@ -634,7 +634,7 @@ func TestOpenAIUsageMeterServiceTierEvidenceMatrixAcrossTransports(t *testing.T)
 			response := syntheticOpenAIResponse(tc.members)
 			for _, transport := range syntheticOpenAITransportCases() {
 				t.Run(transport.name, func(t *testing.T) {
-					turn := observeSyntheticOpenAICompletions(t, transport, response)[0]
+					turn := observeSyntheticOpenAICompletions(t, transport, 1, response)[0]
 					if !reflect.DeepEqual(turn.OpenAIServiceTier, tc.want) {
 						t.Errorf("OpenAIServiceTier = %v, want %v", turn.OpenAIServiceTier, tc.want)
 					}
@@ -706,7 +706,7 @@ func TestOpenAIUsageMeterOwnsTierEvidenceAcrossInputReuseAndLaterCompletions(t *
 	second := syntheticOpenAIResponse(nil)
 	for _, transport := range syntheticOpenAITransportCases() {
 		t.Run(transport.name, func(t *testing.T) {
-			turns := observeSyntheticOpenAICompletions(t, transport, first, second)
+			turns := observeSyntheticOpenAICompletions(t, transport, 2, first, second)
 			if len(turns) != 2 || turns[0].OpenAIServiceTier == nil || *turns[0].OpenAIServiceTier != "priority" ||
 				turns[1].OpenAIServiceTier != nil || turns[0].TurnIndex != 0 || turns[1].TurnIndex != 1 {
 				t.Fatalf("immutable completion evidence = %+v", turns)
@@ -725,7 +725,7 @@ func syntheticOpenAICompletedEvent(response []byte) []byte {
 	return append(payload, '}')
 }
 
-func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITransportCase, responses ...[]byte) []usage.Turn {
+func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITransportCase, wantTurns int, responses ...[]byte) []usage.Turn {
 	t.Helper()
 	sink := &memoryUsageSink{}
 	ctx := context.Background()
@@ -749,7 +749,7 @@ func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITr
 			payload := syntheticOpenAICompletedEvent(response)
 			frame := sse.Frame{Type: "response.completed", Raw: append(append([]byte("event: response.completed\ndata: "), payload...), '\n', '\n')}
 			want := sse.Frame{Type: frame.Type, Raw: bytes.Clone(frame.Raw)}
-			if got := stream.Transform(ctx, frame); !reflect.DeepEqual(got, []sse.Frame{want}) {
+			if got := stream.Transform(ctx, frame); !reflect.DeepEqual(got, []sse.Frame{want}) || &got[0].Raw[0] != &frame.Raw[0] {
 				t.Fatalf("SSE completion changed: got=%#v want=%#v", got, want)
 			}
 			clear(frame.Raw)
@@ -775,8 +775,8 @@ func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITr
 	}
 
 	turns := sink.snapshot()
-	if len(turns) != len(responses) {
-		t.Fatalf("Turns = %+v, want %d", turns, len(responses))
+	if len(turns) != wantTurns {
+		t.Fatalf("Turns = %+v, want %d", turns, wantTurns)
 	}
 	for index, turn := range turns {
 		if turn.Transport != transport.transport || turn.TurnIndex != index {

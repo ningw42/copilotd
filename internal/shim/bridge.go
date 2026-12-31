@@ -7,8 +7,8 @@ func bridgeHTTP(instance any) hooks {
 	if t, ok := instance.(RequestTransformer); ok {
 		h.request = t.TransformRequest
 	}
-	if t, ok := instance.(interface{ observeRequest([]byte) }); ok {
-		h.observeRequest = t.observeRequest
+	if t, ok := instance.(interface{ observeRequestedModel(*string) }); ok {
+		h.observeRequest = requestedModelObserver(t.observeRequestedModel)
 	}
 	if t, ok := instance.(PreludeTransformer); ok {
 		h.prelude = t.TransformPrelude

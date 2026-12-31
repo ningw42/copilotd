@@ -10,12 +10,11 @@ import (
 	"testing"
 )
 
-// Transport probes have to be shared by tests in several packages until
-// contraction. Unlike the bridge itself, a shared test package cannot be
-// hidden behind Go's internal visibility. Forbid production imports even in
-// files for platforms other than the test host.
-func TestLegacyProbesAreOnlyImportedByTests(t *testing.T) {
-	const probes = "github.com/ningw42/copilotd/internal/shim/shimtest"
+const internalPath = "github.com/ningw42/copilotd/internal/"
+
+// Check all production sources, including files for other platforms. The
+// shared shimtest probes cannot be hidden behind Go's internal visibility.
+func TestShimProductionImports(t *testing.T) {
 	files := token.NewFileSet()
 	for _, root := range []string{"../../cmd", "..", "../../scripts"} {
 		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
@@ -30,8 +29,12 @@ func TestLegacyProbesAreOnlyImportedByTests(t *testing.T) {
 				return err
 			}
 			for _, spec := range file.Imports {
-				if name, err := strconv.Unquote(spec.Path.Value); err != nil || name == probes {
-					t.Errorf("%s: forbidden production import %s", path, spec.Path.Value)
+				name, err := strconv.Unquote(spec.Path.Value)
+				if err != nil {
+					return err
+				}
+				if forbiddenShimImport(filepath.ToSlash(path), name) {
+					t.Errorf("%s: forbidden production import %s", path, name)
 				}
 			}
 			return nil
@@ -40,4 +43,23 @@ func TestLegacyProbesAreOnlyImportedByTests(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func forbiddenShimImport(path, name string) bool {
+	if name == internalPath+"shim/shimtest" {
+		return true
+	}
+	if path == "../shim/usage_turn_recorder.go" {
+		return name == internalPath+"shim/internal/wire"
+	}
+	if strings.HasPrefix(path, "../protocol/") {
+		// Protocol contracts consume semantic values, never features, wire
+		// helpers, or the Forwarders. The wire package is under shim/.
+		dep, _, _ := strings.Cut(strings.TrimPrefix(name, internalPath), "/")
+		switch dep {
+		case "shim", "forward", "wsforward":
+			return true
+		}
+	}
+	return false
 }

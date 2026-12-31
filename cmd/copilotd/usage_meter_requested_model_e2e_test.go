@@ -103,14 +103,16 @@ func TestServeLifecycleRequestedModelFourHTTPPathsAndRequestIsolation(t *testing
 				_, _ = io.WriteString(w, fixture.responseFor(id))
 			}))
 			t.Cleanup(upstream.Close)
-			harness := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), nil, func(registry shim.Registry) shim.Registry {
-				return append(shim.Registry{{Name: "test-request-rewrite", Enabled: true, Messages: func(context.Context) messages.Hooks {
+			probe := shim.Registration{
+				Name: "test-request-rewrite", Enabled: true,
+				Messages: func(context.Context) messages.Hooks {
 					return messages.Hooks{RewriteRequestModel: requestedModelRewrite}
 				},
-					ResponsesHTTP: func(context.Context) responses.HTTPHooks {
-						return responses.HTTPHooks{RewriteRequestModel: requestedModelRewrite}
-					}}}, registry...)
-			})
+				ResponsesHTTP: func(context.Context) responses.HTTPHooks {
+					return responses.HTTPHooks{RewriteRequestModel: requestedModelRewrite}
+				},
+			}
+			harness := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), nil, withOuterShim(probe))
 			// Concurrent keep-alive dials can leave unused new connections in
 			// net/http's pool past the harness's short shutdown deadline. Give
 			// each fixture request its own connection; keep drain bounds intact.

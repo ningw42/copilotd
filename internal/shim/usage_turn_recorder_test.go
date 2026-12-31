@@ -12,7 +12,7 @@ import (
 func TestTurnRecorderOverwritesOwnedMetadataAndPreservesCompletionEvidence(t *testing.T) {
 	sink := &memoryUsageSink{}
 	recorder := newTurnRecorder(logging.WithRequestID(context.Background(), "captured-request"), sink)
-	recorder.observeRequest([]byte(`{"model":"requested"}`))
+	recorder.observeRequestedModel(stringPointer("requested"))
 	serviceTier := "priority"
 	wrongRequestedModel := "wrong"
 	before := time.Now()
@@ -52,7 +52,7 @@ func TestTurnRecorderOverwritesOwnedMetadataAndPreservesCompletionEvidence(t *te
 func TestTurnRecorderForcesWebSocketRequestedModelUnavailable(t *testing.T) {
 	sink := &memoryUsageSink{}
 	recorder := newTurnRecorder(context.Background(), sink)
-	recorder.observeRequest([]byte(`{"model":"not-websocket-attribution"}`))
+	recorder.observeRequestedModel(stringPointer("not-websocket-attribution"))
 	recorder.record(usage.Turn{
 		ResponseID: "response",
 		Model:      "reported",

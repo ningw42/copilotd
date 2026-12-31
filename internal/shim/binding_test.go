@@ -18,7 +18,7 @@ import (
 
 // These assignments check the actual slots without constructing hooks.
 // Go rejects overlapping terms in the union, including aliases between
-// otherwise identical bindings. The exact WS shape excludes HTTP attribution.
+// otherwise identical bindings. Exact shapes pin the closed D1 capabilities.
 type distinctHookTypes interface {
 	messages.Hooks | counttokens.Hooks | responses.HTTPHooks | responses.WSHooks | chatcompletions.Hooks | interactions.Hooks
 }
@@ -30,6 +30,20 @@ var (
 	_ func(context.Context) responses.WSHooks     = shim.Registration{}.ResponsesWS
 	_ func(context.Context) chatcompletions.Hooks = shim.Registration{}.ChatCompletions
 	_ func(context.Context) interactions.Hooks    = shim.Registration{}.Interactions
+
+	_ struct {
+		RewriteRequestModel   func(string) (string, bool)
+		ObserveRequestedModel func(*string)
+		ObserveCompletion     func(messages.Completion)
+	} = messages.Hooks{}
+	_ struct{ RewriteRequestModel func(string) (string, bool) } = counttokens.Hooks{}
+	_ struct{ RewriteRequestModel func(string) (string, bool) } = chatcompletions.Hooks{}
+	_ struct{ RewriteRequestModel func(string) (string, bool) } = interactions.Hooks{}
+	_ struct {
+		RewriteRequestModel   func(string) (string, bool)
+		ObserveRequestedModel func(*string)
+		ObserveCompletion     func(responses.Completion)
+	} = responses.HTTPHooks{}
 	_ struct {
 		RewriteCreationModel func(string) (string, bool)
 		ObserveCompletion    func(responses.Completion)
@@ -152,9 +166,99 @@ func TestMixedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
 	}
 }
 
+func TestMixedCreationRewritesReadCurrentMessageOnce(t *testing.T) {
+	const creation = `{"type":"response.create","model":"A"}`
+	for _, tc := range []struct {
+		name       string
+		outer      bool
+		seen, want string
+	}{
+		{"typed first", true, "A", "after-both"},
+		{"bridged first", false, "B", "typed-B"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A second application of the bridged rule would also be visible.
+			registry := shim.CanonicalRegistry(nil, map[string]string{
+				"A": "B", "B": "twice", "typed-A": "after-both", "after-both": "twice", "typed-B": "twice",
+			})
+			for i := range registry {
+				registry[i].Enabled = registry[i].Name == "model-override"
+			}
+			var seen []string
+			probe := shim.Registration{Name: "probe", Enabled: true, ResponsesWS: func(context.Context) responses.WSHooks {
+				return responses.WSHooks{RewriteCreationModel: func(model string) (string, bool) {
+					seen = append(seen, model)
+					return "typed-" + model, true
+				}}
+			}}
+			if tc.outer {
+				registry = append(shim.Registry{probe}, registry...)
+			} else {
+				registry = append(registry, probe)
+			}
+			ctx := t.Context()
+			client := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSClientAdapter(ctx, nil)
+			msg := &shim.Message{Kind: shim.MessageText, Data: []byte(creation)}
+			want := `{"type":"response.create","model":"` + tc.want + `"}`
+			if !client(ctx, msg) || msg.Kind != shim.MessageText || string(msg.Data) != want || !slices.Equal(seen, []string{tc.seen}) {
+				t.Errorf("got %v %q, saw %v, want Text %q and one lookup of %q", msg.Kind, msg.Data, seen, want, tc.seen)
+			}
+		})
+	}
+}
+
 type recordFunc func(usage.Turn)
 
 func (f recordFunc) Record(turn usage.Turn) { f(turn) }
+
+func mixedMeterRegistry(record recordFunc, probe shim.Registration, outer bool) (shim.Registry, []string) {
+	registry := shim.CanonicalRegistry(record, nil)
+	for i := range registry {
+		registry[i].Enabled = registry[i].Name == "usage-meter"
+	}
+	if outer {
+		return append(shim.Registry{probe}, registry...), []string{"meter", "probe"}
+	}
+	return append(registry, probe), []string{"probe", "meter"}
+}
+
+func TestMixedMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
+	const message = `{"id":"m","type":"message","model":"reported","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":3}}`
+	for _, transport := range []usage.Transport{usage.TransportBuffered, usage.TransportSSE} {
+		for _, outer := range []bool{true, false} {
+			var order []string
+			var recorded usage.Turn
+			probe := shim.Registration{Name: "probe", Enabled: true, Messages: func(context.Context) messages.Hooks {
+				return messages.Hooks{ObserveCompletion: func(c messages.Completion) {
+					order = append(order, "probe")
+					if c.ResponseID != "m" || c.Transport != transport || c.Usage.CacheReadInputTokens == nil || *c.Usage.CacheReadInputTokens != 3 {
+						t.Fatalf("completion = %+v", c)
+					}
+					*c.Usage.CacheReadInputTokens = 42
+				}}
+			}}
+			registry, want := mixedMeterRegistry(func(turn usage.Turn) {
+				order = append(order, "meter")
+				recorded = turn
+			}, probe, outer)
+			ctx := t.Context()
+			chain := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
+			if transport == usage.TransportBuffered {
+				if got, err := chain.RunBuffered(ctx, []byte(message)); err != nil || string(got) != message {
+					t.Fatalf("buffered = %q, %v", got, err)
+				}
+			} else {
+				stream := chain.StreamAdapter(ctx, nil)
+				sendMessageFrame(t, stream, "message_start", `{"type":"message_start","message":`+message+`}`)
+				sendMessageFrame(t, stream, "message_stop", `{"type":"message_stop"}`)
+			}
+			native, ok := recorded.Usage.(usage.AnthropicUsage)
+			if !slices.Equal(order, want) || recorded.Transport != transport || recorded.ResponseID != "m" || !ok || native.CacheReadInputTokens == nil || *native.CacheReadInputTokens != 3 {
+				t.Errorf("%s: order %v, want %v with independent evidence; Turn=%+v", transport, order, want, recorded)
+			}
+		}
+	}
+}
 
 func TestMixedResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 	const response = `{"id":"r","model":"reported","status":"completed","service_tier":"default","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`
@@ -163,8 +267,6 @@ func TestMixedResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) 
 		for _, outer := range []bool{true, false} {
 			var order []string
 			var recorded usage.Turn
-			registry := shim.CanonicalRegistry(recordFunc(func(turn usage.Turn) { order = append(order, "meter"); recorded = turn }), nil)
-			registry[len(registry)-1].Enabled = true
 			observe := func(c responses.Completion) {
 				order = append(order, "probe")
 				if c.ResponseID != "r" || c.Transport != transport || c.ServiceTier == nil || *c.ServiceTier != "default" ||
@@ -178,13 +280,10 @@ func TestMixedResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) 
 				ResponsesHTTP: func(context.Context) responses.HTTPHooks { return responses.HTTPHooks{ObserveCompletion: observe} },
 				ResponsesWS:   func(context.Context) responses.WSHooks { return responses.WSHooks{ObserveCompletion: observe} },
 			}
-			want := []string{"probe", "meter"}
-			if outer {
-				registry = append(shim.Registry{probe}, registry...)
-				want = []string{"meter", "probe"}
-			} else {
-				registry = append(registry, probe)
-			}
+			registry, want := mixedMeterRegistry(func(turn usage.Turn) {
+				order = append(order, "meter")
+				recorded = turn
+			}, probe, outer)
 			ctx := t.Context()
 			switch transport {
 			case usage.TransportBuffered:
@@ -211,6 +310,14 @@ func TestMixedResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) 
 				t.Errorf("%s: order %v, want %v with independent evidence; Turn=%+v", transport, order, want, recorded)
 			}
 		}
+	}
+}
+
+func sendMessageFrame(t *testing.T, stream sse.FrameTransformer, kind, data string) {
+	t.Helper()
+	raw := "event: " + kind + "\ndata: " + data + "\n\n"
+	if frames := stream.Transform(t.Context(), sse.Frame{Type: kind, Raw: []byte(raw)}); len(frames) != 1 || string(frames[0].Raw) != raw {
+		t.Fatalf("frames = %q", frames)
 	}
 }
 
@@ -245,16 +352,10 @@ func TestMessagesObserversKeepRequestAndStreamStatePerInstance(t *testing.T) {
 		t.Fatalf("body = %q, %v", body, err)
 	}
 	a, b := start("two").StreamAdapter(ctx, nil), start("three").StreamAdapter(ctx, nil)
-	send := func(stream sse.FrameTransformer, kind, data string) {
-		raw := "event: " + kind + "\ndata: " + data + "\n\n"
-		if frames := stream.Transform(ctx, sse.Frame{Type: kind, Raw: []byte(raw)}); len(frames) != 1 || string(frames[0].Raw) != raw {
-			t.Fatalf("frames = %q", frames)
-		}
-	}
-	send(a, "message_start", `{"type":"message_start","message":{"id":"a","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`)
-	send(b, "message_start", `{"type":"message_start","message":{"id":"b","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`)
-	send(b, "message_stop", `{"type":"message_stop"}`)
-	send(a, "message_stop", `{"type":"message_stop"}`)
+	sendMessageFrame(t, a, "message_start", `{"type":"message_start","message":{"id":"a","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`)
+	sendMessageFrame(t, b, "message_start", `{"type":"message_start","message":{"id":"b","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`)
+	sendMessageFrame(t, b, "message_stop", `{"type":"message_stop"}`)
+	sendMessageFrame(t, a, "message_stop", `{"type":"message_stop"}`)
 	if want := []string{"one:buffered:m", "three:sse:b", "two:sse:a"}; !slices.Equal(got, want) {
 		t.Fatalf("observations = %v, want %v", got, want)
 	}

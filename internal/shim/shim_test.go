@@ -636,6 +636,50 @@ func TestWebSocketAdaptersConfiguredZeroDisableMonitoring(t *testing.T) {
 	assertHookOverrunsAttr(t, publication, 0)
 }
 
+func TestDecliningAdaptersArmWatchdogPerRegistration(t *testing.T) {
+	// The fake timer records every arm. No semantic callback runs, so only
+	// timing the adapter itself can produce an arm for these malformed inputs.
+	clock := newFakeMonitorClock()
+	monitor := NewMonitor(slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second, WithClock(clock))
+	unexpected := func(responses.Completion) { t.Fatal("observed malformed completion") }
+	probe := func(name string) Registration {
+		return Registration{Name: name, Enabled: true,
+			ResponsesHTTP: func(context.Context) responses.HTTPHooks { return responses.HTTPHooks{ObserveCompletion: unexpected} },
+			ResponsesWS: func(context.Context) responses.WSHooks {
+				return responses.WSHooks{
+					RewriteCreationModel: func(string) (string, bool) { t.Fatal("rewrote malformed creation"); return "", false },
+					ObserveCompletion:    unexpected,
+				}
+			},
+		}
+	}
+	registry := Registry{probe("outer"), probe("inner")}
+	ctx := t.Context()
+	stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, monitor)
+	session := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
+	client, server := session.WSClientAdapter(ctx, monitor), session.WSServerAdapter(ctx, monitor)
+	checkArms := func(before int) {
+		t.Helper()
+		if got := clock.armed - before; got != 2 {
+			t.Errorf("armed %d times, want once per registration", got)
+		}
+	}
+	const raw = "event: response.completed\ndata: {\n\n"
+	before := clock.armed
+	if got := stream.Transform(ctx, sse.Frame{Type: "response.completed", Raw: []byte(raw)}); len(got) != 1 || string(got[0].Raw) != raw {
+		t.Fatalf("SSE changed: %q", got)
+	}
+	checkArms(before)
+	for _, transform := range []MessageTransform{client, server} {
+		before := clock.armed
+		msg := &Message{Kind: MessageText, Data: []byte("{")}
+		if !transform(ctx, msg) || msg.Kind != MessageText || string(msg.Data) != "{" {
+			t.Fatalf("Message changed: %+v", msg)
+		}
+		checkArms(before)
+	}
+}
+
 func TestMixedPostCommitStepsAttributeEachOverrunToItsRegistration(t *testing.T) {
 	clock := newFakeMonitorClock()
 	logs := &hookLogRecorder{}

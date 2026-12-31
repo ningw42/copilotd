@@ -534,9 +534,8 @@ func (s *heldComposedBufferedShim) Release() {
 }
 
 func composedOuterBufferedRegistration(name string, transformer shim.BufferedTransformer) func(shim.Registry) shim.Registry {
-	return func(registry shim.Registry) shim.Registry {
-		return append(shim.Registry{shimtest.HTTP(name, func(context.Context) any { return transformer }, endpoint.AnthropicMessages(), endpoint.OpenAIResponsesHTTP())}, registry...)
-	}
+	return withOuterShim(shimtest.HTTP(name, func(context.Context) any { return transformer },
+		endpoint.AnthropicMessages(), endpoint.OpenAIResponsesHTTP()))
 }
 
 func TestServeLifecycleRetainsBufferedUsageAfterDownstreamOrOuterFailure(t *testing.T) {

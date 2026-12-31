@@ -13,30 +13,37 @@ import (
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
-func requestHooks(scan wire.ModelScan, rewrite func(string) (string, bool), observe func(*string)) hooks {
+// Decode separately for each typed or bridged observer of the final body.
+func requestedModelObserver(observe func(*string)) func([]byte) {
+	return func(body []byte) { observe(wire.RequestedModel(body)) }
+}
+
+type modelRewrite func([]byte, func(string) (string, bool)) []byte
+
+func requestHooks(rewrite modelRewrite, lookup func(string) (string, bool), observe func(*string)) hooks {
 	var step hooks
-	if rewrite != nil {
+	if lookup != nil {
 		step.request = func(_ context.Context, r *Request) error {
-			r.Body = wire.Rewrite(r.Body, scan, rewrite)
+			r.Body = rewrite(r.Body, lookup)
 			return nil
 		}
 	}
 	if observe != nil {
-		step.observeRequest = func(body []byte) { observe(wire.RequestedModel(body)) }
+		step.observeRequest = requestedModelObserver(observe)
 	}
 	return step
 }
 
 func countTokensHooks(h counttokens.Hooks) hooks {
-	return requestHooks(wire.ScanRequestModel, h.RewriteRequestModel, nil)
+	return requestHooks(wire.RewriteRequestModel, h.RewriteRequestModel, nil)
 }
 
 func chatCompletionsHooks(h chatcompletions.Hooks) hooks {
-	return requestHooks(wire.ScanRequestModel, h.RewriteRequestModel, nil)
+	return requestHooks(wire.RewriteRequestModel, h.RewriteRequestModel, nil)
 }
 
 func interactionsHooks(h interactions.Hooks) hooks {
-	return requestHooks(wire.ScanInteractionModel, h.RewriteRequestModel, nil)
+	return requestHooks(wire.RewriteInteractionModel, h.RewriteRequestModel, nil)
 }
 
 func responsesWSHooks(h responses.WSHooks) hooks {
@@ -44,7 +51,7 @@ func responsesWSHooks(h responses.WSHooks) hooks {
 	if h.RewriteCreationModel != nil {
 		step.client = func(_ context.Context, m *Message) bool {
 			if m.Kind == MessageText {
-				m.Data = wire.Rewrite(m.Data, wire.ScanCreationModel, h.RewriteCreationModel)
+				m.Data = wire.RewriteCreationModel(m.Data, h.RewriteCreationModel)
 			}
 			return true
 		}
@@ -70,7 +77,7 @@ func bufferedObserver[C any](decode func([]byte) (C, bool), observe func(C)) fun
 }
 
 func responsesHTTPHooks(h responses.HTTPHooks) hooks {
-	step := requestHooks(wire.ScanRequestModel, h.RewriteRequestModel, h.ObserveRequestedModel)
+	step := requestHooks(wire.RewriteRequestModel, h.RewriteRequestModel, h.ObserveRequestedModel)
 	if h.ObserveCompletion != nil {
 		step.buffered = bufferedObserver(wire.BufferedResponse, h.ObserveCompletion)
 		step.event = func(_ context.Context, f sse.Frame) []sse.Frame {
@@ -84,7 +91,7 @@ func responsesHTTPHooks(h responses.HTTPHooks) hooks {
 }
 
 func messagesHooks(h messages.Hooks) hooks {
-	step := requestHooks(wire.ScanRequestModel, h.RewriteRequestModel, h.ObserveRequestedModel)
+	step := requestHooks(wire.RewriteRequestModel, h.RewriteRequestModel, h.ObserveRequestedModel)
 	if h.ObserveCompletion != nil {
 		step.buffered = bufferedObserver(wire.BufferedMessage, h.ObserveCompletion)
 		var stream wire.MessageStream

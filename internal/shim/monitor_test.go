@@ -21,6 +21,7 @@ type fakeMonitorClock struct {
 	now     time.Time
 	timers  []*fakeMonitorTimer
 	created int
+	armed   int // watchdog deadline resets, including invocations too short to warn
 }
 
 type fakeMonitorTimer struct {
@@ -82,6 +83,7 @@ func (t *fakeMonitorTimer) Reset(d time.Duration) bool {
 	defer t.clock.mu.Unlock()
 	wasActive := t.active
 	t.deadline = t.clock.now.Add(d)
+	t.clock.armed++
 	t.active = true
 	return wasActive
 }
