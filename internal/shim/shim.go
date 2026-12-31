@@ -1,7 +1,7 @@
 // Package shim projects protocol-specific registrations onto mounted Endpoints
 // and executes the selected hooks in onion order. Hooks run synchronously and
 // must be prompt and non-blocking. See ADR-0021. The raw transport interfaces
-// below survive only for unmigrated Shims and transport tests (#323).
+// below survive only for transport tests (#323).
 package shim
 
 import (

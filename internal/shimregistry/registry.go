@@ -33,7 +33,8 @@ func usageMeterRegistration(sink usage.Sink) shim.Registration {
 		return row
 	}
 	meter := usagemeter.Meter{Sink: sink}
+	row.Messages = meter.Messages
 	row.ResponsesHTTP = meter.ResponsesHTTP
 	row.ResponsesWS = meter.ResponsesWS
-	return shim.WithLegacyMessagesMeter(row, meter.Messages)
+	return row
 }

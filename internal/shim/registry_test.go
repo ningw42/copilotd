@@ -74,6 +74,25 @@ func enabledUsageMeterRegistry(sink usage.Sink) shim.Registry {
 	return registry
 }
 
+func TestUsageMeterBindsMessagesOnlyThroughObserverSlot(t *testing.T) {
+	registry := enabledUsageMeterRegistry(&memoryUsageSink{})
+	registration := &registry[len(registry)-1]
+	ctx := t.Context()
+	if registration.Messages == nil {
+		t.Fatal("Usage meter has no typed Messages factory")
+	}
+	hooks := registration.Messages(ctx)
+	if hooks.RewriteRequestModel != nil || hooks.ObserveRequestedModel == nil || hooks.ObserveCompletion == nil {
+		t.Error("Messages meter must observe only Requested model and completed usage")
+	}
+
+	registration.Messages = nil
+	chain := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
+	if chain.HasBufferedTransformer() || chain.StreamAdapter(ctx, nil) != nil {
+		t.Error("Messages observations still active without typed factory")
+	}
+}
+
 func TestUsageMeterBindsResponsesOnlyThroughObserverSlots(t *testing.T) {
 	registry := enabledUsageMeterRegistry(&memoryUsageSink{})
 	registration := &registry[len(registry)-1]

@@ -2174,6 +2174,65 @@ func TestServeLifecycleMetersAnthropicSSECompletionWithoutChangingFrames(t *test
 	}
 }
 
+func TestServeLifecycleAnthropicSSEKeepsOnlyTurnsBeforeInvalidation(t *testing.T) {
+	// Synthetic lifecycle: late counts, a malformed update on the next
+	// candidate, then a complete candidate that must stay disqualified.
+	const transcript = `event: message_start
+data: {"type":"message_start","message":{"id":"accepted","model":"reported"}}
+
+event: content_block_delta
+data: not JSON
+
+event: message_delta
+data: {"type":"message_delta","usage":{"input_tokens":8,"output_tokens":9,"cache_read_input_tokens":4}}
+
+event: message_delta
+data: {"type":"message_delta","usage":{"input_tokens":null,"output_tokens":3,"cache_read_input_tokens":0}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+event: message_start
+data: {"type":"message_start","message":{"id":"invalid","model":"other","usage":{"input_tokens":1,"output_tokens":2}}}
+
+event: message_delta
+data: {"type":"message_delta","usage":{"output_tokens":-1}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+event: message_start
+data: {"type":"message_start","message":{"id":"suppressed","model":"other","usage":{"input_tokens":5,"output_tokens":6}}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, transcript)
+	}))
+	t.Cleanup(upstream.Close)
+	harness := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), nil, nil)
+	resp, body := doUsagePOST(t, t.Context(), harness.baseURL, "/anthropic/v1/messages", "invalidation", `{"model":"requested","stream":true}`)
+	if resp.StatusCode != http.StatusOK || string(body) != transcript {
+		t.Fatalf("Messages SSE = %d %q, want unchanged transcript", resp.StatusCode, body)
+	}
+
+	db, report := externalUsageDB(t, harness)
+	assertCleanUsageReport(t, report)
+	if got := queryUsageCount(t, db, "anthropic_turn", ""); got != 1 {
+		t.Fatalf("persisted %d Turns, want only the completion before invalidation", got)
+	}
+	if queryUsageCount(t, db, "anthropic_turn", `request_id = 'invalidation' AND message_id = 'accepted' AND turn_index = 0
+		AND transport = 'sse' AND requested_model = 'requested' AND model = 'reported'
+		AND input_tokens = 8 AND output_tokens = 3 AND cache_read_input_tokens = 0
+		AND cache_creation_input_tokens IS NULL AND ephemeral_5m_input_tokens IS NULL
+		AND ephemeral_1h_input_tokens IS NULL AND thinking_tokens IS NULL`) != 1 {
+		t.Error("persisted Turn did not retain the accepted candidate's last numeric reports")
+	}
+}
+
 func TestServeLifecycleMetersBufferedAnthropicMessageWithoutChangingPayload(t *testing.T) {
 	fixture, err := os.ReadFile(filepath.Join("..", "..", "internal", "shim", "testdata", "usage", "anthropic-messages-buffered.synthetic.json"))
 	if err != nil {
@@ -2183,6 +2242,7 @@ func TestServeLifecycleMetersBufferedAnthropicMessageWithoutChangingPayload(t *t
 		fixture,
 		[]byte(`{"id":"msg_redacted_synthetic_buffered","type":"message","model":"claude-null","stop_reason":"max_tokens","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":null,"cache_creation":null,"output_tokens_details":{"thinking_tokens":null}}}`),
 		[]byte(`{"id":"msg_redacted_synthetic_buffered","type":"message","model":"claude-zero","stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens_details":{"thinking_tokens":0}}}`),
+		[]byte(`{"id":"msg-incomplete","type":"message","model":"reported","stop_reason":"","usage":{"input_tokens":1,"output_tokens":2}}`),
 	}
 	var responseIndex atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
