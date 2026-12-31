@@ -1,6 +1,7 @@
 package shim_test
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -25,9 +26,23 @@ func TestShimProductionImports(t *testing.T) {
 			if entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return nil
 			}
-			file, err := parser.ParseFile(files, path, nil, parser.ImportsOnly)
+			file, err := parser.ParseFile(files, path, nil, parser.SkipObjectResolution)
 			if err != nil {
 				return err
+			}
+			// Until #325, the bridge is for registry assembly only, not a
+			// second authoring interface. Check references, including aliases.
+			if filepath.ToSlash(path) != "../shimregistry/registry.go" {
+				ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
+					id, ok := node.(*ast.Ident)
+					if !ok || id.Name != "WithLegacyMessagesMeter" {
+						return true
+					}
+					if fn, ok := stack[len(stack)-1].(*ast.FuncDecl); !ok || fn.Name != id {
+						t.Errorf("%s: only the canonical registry may use %s", files.Position(id.Pos()), id.Name)
+					}
+					return true
+				})
 			}
 			for _, spec := range file.Imports {
 				name, err := strconv.Unquote(spec.Path.Value)
@@ -50,10 +65,10 @@ func forbiddenShimImport(file, name string) bool {
 	if name == internalPath+"shim/shimtest" {
 		return true
 	}
-	// Keep the concrete feature and its assembly out of both Forwarders,
+	// Keep concrete features and registry assembly out of both Forwarders,
 	// the framework and protocol adapters, even through a helper package.
 	switch name {
-	case internalPath + "modeloverride":
+	case internalPath + "modeloverride", internalPath + "usagemeter":
 		return path.Dir(file) != "../shimregistry"
 	case internalPath + "shimregistry":
 		return path.Dir(file) != "../../cmd/copilotd"
@@ -61,8 +76,14 @@ func forbiddenShimImport(file, name string) bool {
 	if strings.HasPrefix(file, "../modeloverride/") {
 		return name != "context" && !strings.HasPrefix(name, internalPath+"protocol/")
 	}
-	if file == "../shim/usage_turn_recorder.go" {
-		return name == internalPath+"shim/internal/wire"
+	if strings.HasPrefix(file, "../usagemeter/") {
+		// Only the protocol contracts and the meter's policy dependencies.
+		switch name {
+		case "context", "time", internalPath + "logging", internalPath + "usage",
+			internalPath + "protocol/messages", internalPath + "protocol/responses":
+			return false
+		}
+		return true
 	}
 	if strings.HasPrefix(file, "../protocol/") {
 		// Protocol contracts consume semantic values, never features, wire

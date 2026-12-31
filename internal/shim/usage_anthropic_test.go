@@ -1,4 +1,4 @@
-package shim
+package shim_test
 
 import (
 	"context"
@@ -13,11 +13,12 @@ import (
 
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/logging"
+	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
-func enabledAnthropicUsageChain(ctx context.Context, sink usage.Sink) *Chain {
+func enabledAnthropicUsageChain(ctx context.Context, sink usage.Sink) *shim.Chain {
 	registry := enabledUsageMeterRegistry(sink)
 	return registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
 }

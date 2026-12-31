@@ -66,6 +66,43 @@ func TestCanonicalRegistryKeepsUsageMeterExactLastWithOpenAIStreamingHooksActive
 	}
 }
 
+func enabledUsageMeterRegistry(sink usage.Sink) shim.Registry {
+	registry := shimregistry.Canonical(sink, nil)
+	for i := range registry {
+		registry[i].Enabled = registry[i].Name == "usage-meter"
+	}
+	return registry
+}
+
+func TestUsageMeterBindsResponsesOnlyThroughObserverSlots(t *testing.T) {
+	registry := enabledUsageMeterRegistry(&memoryUsageSink{})
+	registration := &registry[len(registry)-1]
+	ctx := t.Context()
+	if registration.ResponsesHTTP == nil {
+		t.Fatal("Usage meter has no typed Responses HTTP factory")
+	}
+	http := registration.ResponsesHTTP(ctx)
+	if http.RewriteRequestModel != nil || http.ObserveRequestedModel == nil || http.ObserveCompletion == nil {
+		t.Error("Responses HTTP meter must observe only Requested model and completed usage")
+	}
+	if registration.ResponsesWS == nil {
+		t.Fatal("Usage meter has no typed Responses WebSocket factory")
+	}
+	ws := registration.ResponsesWS(ctx)
+	if ws.RewriteCreationModel != nil || ws.ObserveCompletion == nil {
+		t.Error("Responses WebSocket meter must observe only completed usage")
+	}
+
+	// Removing the two slots must not uncover a second, legacy meter.
+	registration.ResponsesHTTP = nil
+	registration.ResponsesWS = nil
+	request := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
+	session := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
+	if request.HasBufferedTransformer() || request.StreamAdapter(ctx, nil) != nil || session.WSServerAdapter(ctx, nil) != nil {
+		t.Error("Responses observations still active without typed factories")
+	}
+}
+
 func TestCanonicalShimsPreserveResponsesItemIDsAndMeterNativeUsage(t *testing.T) {
 	// One output index, deliberately different IDs at each point in its lifecycle.
 	events := []struct {

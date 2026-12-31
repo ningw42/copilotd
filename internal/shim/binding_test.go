@@ -126,7 +126,7 @@ func TestEachHTTPBindingRunsOnlyItsOwnRewrite(t *testing.T) {
 	}
 }
 
-func TestMixedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
+func TestOrderedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
 	for _, outer := range []bool{true, false} {
 		var turns []usage.Turn
 		sink := recordFunc(func(turn usage.Turn) { turns = append(turns, turn) })
@@ -147,7 +147,7 @@ func TestMixedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
 		index := 0
 		want := []string{"A", "BB"}
 		if !outer {
-			// A later rewriter must also precede the bridged meter's attribution.
+			// A later rewriter must also precede the meter's attribution.
 			index = len(registry)
 			want = []string{"B", "BB"}
 		}
@@ -213,15 +213,56 @@ type recordFunc func(usage.Turn)
 
 func (f recordFunc) Record(turn usage.Turn) { f(turn) }
 
-func mixedMeterRegistry(record recordFunc, probe shim.Registration, outer bool) (shim.Registry, []string) {
-	registry := shimregistry.Canonical(record, nil)
-	for i := range registry {
-		registry[i].Enabled = registry[i].Name == "usage-meter"
-	}
+func meterRegistryWithProbe(record recordFunc, probe shim.Registration, outer bool) (shim.Registry, []string) {
+	registry := enabledUsageMeterRegistry(record)
 	if outer {
 		return append(shim.Registry{probe}, registry...), []string{"meter", "probe"}
 	}
 	return append(registry, probe), []string{"probe", "meter"}
+}
+
+func TestLegacyMessagesMeterOnlyInstallsPresentObservers(t *testing.T) {
+	const request = `{"model":"requested"}`
+	const message = `{"id":"m","type":"message","model":"reported","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}`
+	var observed string
+	var completions []usage.Transport
+	requestOnly := messages.Hooks{ObserveRequestedModel: func(model *string) { observed = *model }}
+	completionOnly := messages.Hooks{ObserveCompletion: func(c messages.Completion) { completions = append(completions, c.Transport) }}
+	for _, tc := range []struct {
+		name           string
+		factory        func(context.Context) messages.Hooks
+		wantModel      string
+		wantCompletion bool
+	}{
+		{name: "nil factory"},
+		{name: "empty hooks", factory: func(context.Context) messages.Hooks { return messages.Hooks{} }},
+		{name: "request only", factory: func(context.Context) messages.Hooks { return requestOnly }, wantModel: "requested"},
+		{name: "completion only", factory: func(context.Context) messages.Hooks { return completionOnly }, wantCompletion: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observed, completions = "", nil
+			ctx := t.Context()
+			row := shim.WithLegacyMessagesMeter(shim.Registration{Name: "meter", Enabled: true}, tc.factory)
+			chain := shim.Registry{row}.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
+			if _, got, err := chain.RunRequest(ctx, "", nil, []byte(request)); err != nil || string(got) != request || observed != tc.wantModel {
+				t.Fatalf("request = %q, %v; observed %q", got, err, observed)
+			}
+			stream := chain.StreamAdapter(ctx, nil)
+			if chain.HasBufferedTransformer() != tc.wantCompletion || (stream != nil) != tc.wantCompletion {
+				t.Fatalf("buffered and SSE participation must match completion observer = %v", tc.wantCompletion)
+			}
+			if got, err := chain.RunBuffered(ctx, []byte(message)); err != nil || string(got) != message {
+				t.Fatalf("buffered = %q, %v", got, err)
+			}
+			if stream != nil {
+				sendMessageFrame(t, stream, "message_start", `{"type":"message_start","message":`+message+`}`)
+				sendMessageFrame(t, stream, "message_stop", `{"type":"message_stop"}`)
+				if !slices.Equal(completions, []usage.Transport{usage.TransportBuffered, usage.TransportSSE}) {
+					t.Fatalf("completions = %v", completions)
+				}
+			}
+		})
+	}
 }
 
 func TestMixedMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
@@ -239,7 +280,7 @@ func TestMixedMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 					*c.Usage.CacheReadInputTokens = 42
 				}}
 			}}
-			registry, want := mixedMeterRegistry(func(turn usage.Turn) {
+			registry, want := meterRegistryWithProbe(func(turn usage.Turn) {
 				order = append(order, "meter")
 				recorded = turn
 			}, probe, outer)
@@ -262,7 +303,7 @@ func TestMixedMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 	}
 }
 
-func TestMixedResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
+func TestResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 	const response = `{"id":"r","model":"reported","status":"completed","service_tier":"default","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`
 	const event = `{"type":"response.completed","response":` + response + `}`
 	for _, transport := range []usage.Transport{usage.TransportBuffered, usage.TransportSSE, usage.TransportWebSocket} {
@@ -282,7 +323,7 @@ func TestMixedResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) 
 				ResponsesHTTP: func(context.Context) responses.HTTPHooks { return responses.HTTPHooks{ObserveCompletion: observe} },
 				ResponsesWS:   func(context.Context) responses.WSHooks { return responses.WSHooks{ObserveCompletion: observe} },
 			}
-			registry, want := mixedMeterRegistry(func(turn usage.Turn) {
+			registry, want := meterRegistryWithProbe(func(turn usage.Turn) {
 				order = append(order, "meter")
 				recorded = turn
 			}, probe, outer)
