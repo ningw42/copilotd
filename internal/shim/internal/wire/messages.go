@@ -20,17 +20,20 @@ type MessageStream struct {
 }
 
 func (m *MessageStream) Observe(frame sse.Frame, observe func(messages.Completion)) {
-	switch frame.Type {
-	case "message_start", "message_delta", "message_stop", "error":
-		payload, present := frame.Data()
-		m.observeEvent(frame.Type, payload, present, observe)
-	}
-}
-
-func (m *MessageStream) observeEvent(advisoryType string, payload []byte, present bool, observe func(messages.Completion)) {
 	if m.poisoned {
 		return
 	}
+	switch frame.Type {
+	case "error":
+		m.poisoned = true
+		return
+	case "message_start", "message_delta", "message_stop":
+		// Only lifecycle frames require matching payload evidence.
+	default:
+		return
+	}
+
+	payload, present := frame.Data()
 	if !present {
 		m.poisoned = true
 		return
@@ -41,20 +44,18 @@ func (m *MessageStream) observeEvent(advisoryType string, payload []byte, presen
 		return
 	}
 	decodedType, ok := requiredNonemptyString(object, "type")
-	if !ok || decodedType != advisoryType {
+	if !ok || decodedType != frame.Type {
 		m.poisoned = true
 		return
 	}
 
-	switch advisoryType {
+	switch decodedType {
 	case "message_start":
 		m.observeStart(object)
 	case "message_delta":
 		m.observeDelta(object)
 	case "message_stop":
 		m.observeStop(observe)
-	case "error":
-		m.poisoned = true
 	}
 }
 
@@ -78,7 +79,7 @@ func (m *MessageStream) observeStart(event map[string]json.RawMessage) {
 		m.poisoned = true
 		return
 	}
-	counts, ok := decodeOptionalAnthropicCounts(message, "usage")
+	counts, ok := decodeOptionalAnthropicCounts(message)
 	if !ok {
 		m.poisoned = true
 		return
@@ -91,7 +92,7 @@ func (m *MessageStream) observeStart(event map[string]json.RawMessage) {
 }
 
 func (m *MessageStream) observeDelta(event map[string]json.RawMessage) {
-	counts, ok := decodeOptionalAnthropicCounts(event, "usage")
+	counts, ok := decodeOptionalAnthropicCounts(event)
 	if !ok {
 		m.poisoned = true
 		return
@@ -112,11 +113,7 @@ func (m *MessageStream) observeStop(observe func(messages.Completion)) {
 			})
 		}
 	}
-	m.clearCandidate()
-}
-
-func (m *MessageStream) clearCandidate() {
-	*m = MessageStream{poisoned: m.poisoned}
+	*m = MessageStream{}
 }
 
 // apply replaces each accumulated count with a later reported value, even a
@@ -162,8 +159,8 @@ func BufferedMessage(raw []byte) (messages.Completion, bool) {
 
 // decodeOptionalAnthropicCounts treats a missing or null usage object as an
 // update that reports nothing; a present non-object usage is invalid.
-func decodeOptionalAnthropicCounts(object map[string]json.RawMessage, key string) ([]*int64, bool) {
-	usageObject, present, valid := optionalJSONObject(object, key)
+func decodeOptionalAnthropicCounts(object map[string]json.RawMessage) ([]*int64, bool) {
+	usageObject, present, valid := optionalJSONObject(object, "usage")
 	if !valid {
 		return nil, false
 	}

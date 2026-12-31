@@ -12,11 +12,6 @@ import (
 	"github.com/ningw42/copilotd/internal/sse"
 )
 
-// Decode separately for each typed or bridged observer of the final body.
-func requestedModelObserver(observe func(*string)) func([]byte) {
-	return func(body []byte) { observe(wire.RequestedModel(body)) }
-}
-
 type modelRewrite func([]byte, func(string) (string, bool)) []byte
 
 func requestHooks(rewrite modelRewrite, lookup func(string) (string, bool), observe func(*string)) hooks {
@@ -28,7 +23,7 @@ func requestHooks(rewrite modelRewrite, lookup func(string) (string, bool), obse
 		}
 	}
 	if observe != nil {
-		step.observeRequest = requestedModelObserver(observe)
+		step.observeRequest = func(body []byte) { observe(wire.RequestedModel(body)) }
 	}
 	return step
 }

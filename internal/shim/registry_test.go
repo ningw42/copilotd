@@ -74,10 +74,17 @@ func enabledUsageMeterRegistry(sink usage.Sink) shim.Registry {
 	return registry
 }
 
-func TestUsageMeterBindsResponsesOnlyThroughObserverSlots(t *testing.T) {
+func TestUsageMeterBindsOnlyThroughObserverSlots(t *testing.T) {
 	registry := enabledUsageMeterRegistry(&memoryUsageSink{})
 	registration := &registry[len(registry)-1]
 	ctx := t.Context()
+	if registration.Messages == nil {
+		t.Fatal("Usage meter has no typed Messages factory")
+	}
+	msg := registration.Messages(ctx)
+	if msg.RewriteRequestModel != nil || msg.ObserveRequestedModel == nil || msg.ObserveCompletion == nil {
+		t.Error("Messages meter must observe only Requested model and completed usage")
+	}
 	if registration.ResponsesHTTP == nil {
 		t.Fatal("Usage meter has no typed Responses HTTP factory")
 	}
@@ -93,13 +100,19 @@ func TestUsageMeterBindsResponsesOnlyThroughObserverSlots(t *testing.T) {
 		t.Error("Responses WebSocket meter must observe only completed usage")
 	}
 
-	// Removing the two slots must not uncover a second, legacy meter.
+	// Removing the typed slots must not uncover a second, legacy meter.
+	registration.Messages = nil
 	registration.ResponsesHTTP = nil
 	registration.ResponsesWS = nil
-	request := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
+	for _, ep := range []endpoint.HTTPForward{endpoint.AnthropicMessages(), endpoint.OpenAIResponsesHTTP()} {
+		request := registry.BindHTTP(ep).NewChain(ctx)
+		if request.HasBufferedTransformer() || request.StreamAdapter(ctx, nil) != nil {
+			t.Errorf("%s: observations still active without typed factory", ep.Upstream())
+		}
+	}
 	session := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
-	if request.HasBufferedTransformer() || request.StreamAdapter(ctx, nil) != nil || session.WSServerAdapter(ctx, nil) != nil {
-		t.Error("Responses observations still active without typed factories")
+	if session.WSClientAdapter(ctx, nil) != nil || session.WSServerAdapter(ctx, nil) != nil {
+		t.Error("Responses WebSocket hooks still active without typed factory")
 	}
 }
 

@@ -221,7 +221,7 @@ func meterRegistryWithProbe(record recordFunc, probe shim.Registration, outer bo
 	return append(registry, probe), []string{"probe", "meter"}
 }
 
-func TestLegacyMessagesMeterOnlyInstallsPresentObservers(t *testing.T) {
+func TestMessagesBindingOnlyInstallsPresentObservers(t *testing.T) {
 	const request = `{"model":"requested"}`
 	const message = `{"id":"m","type":"message","model":"reported","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}`
 	var observed string
@@ -242,7 +242,7 @@ func TestLegacyMessagesMeterOnlyInstallsPresentObservers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			observed, completions = "", nil
 			ctx := t.Context()
-			row := shim.WithLegacyMessagesMeter(shim.Registration{Name: "meter", Enabled: true}, tc.factory)
+			row := shim.Registration{Name: "probe", Enabled: true, Messages: tc.factory}
 			chain := shim.Registry{row}.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
 			if _, got, err := chain.RunRequest(ctx, "", nil, []byte(request)); err != nil || string(got) != request || observed != tc.wantModel {
 				t.Fatalf("request = %q, %v; observed %q", got, err, observed)
@@ -265,7 +265,7 @@ func TestLegacyMessagesMeterOnlyInstallsPresentObservers(t *testing.T) {
 	}
 }
 
-func TestMixedMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
+func TestMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 	const message = `{"id":"m","type":"message","model":"reported","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":3}}`
 	for _, transport := range []usage.Transport{usage.TransportBuffered, usage.TransportSSE} {
 		for _, outer := range []bool{true, false} {
