@@ -544,7 +544,9 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 	}{
 		{kind: websocket.MessageText, data: []byte(`{"type":"response.failed","response":{"id":"failed","model":"not-recorded","status":"failed","usage":{"input_tokens":99,"output_tokens":99}}}`)},
 		{kind: websocket.MessageBinary, data: []byte(`{"type":"response.completed","response":{"id":"incomplete","model":"not-recorded","status":"incomplete","usage":{"input_tokens":98,"output_tokens":98}}}`)},
-		{kind: websocket.MessageText, data: []byte(`{"type":"response.completed","response":{"id":"resp-ws-a","model":"gpt-5.6-sol","status":"completed","service_tier":"priority","usage":{"input_tokens":3,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":8}}}`)},
+		{kind: websocket.MessageText, data: []byte(`{"type":"response.output_item.added","output_index":0,"item":{"id":"item-first"}}`)},
+		{kind: websocket.MessageBinary, data: []byte(`{"type":"response.output_text.delta","output_index":0,"item_id":"item-delta","delta":"hello"}`)},
+		{kind: websocket.MessageText, data: []byte(`{"type":"response.completed","response":{"id":"resp-ws-a","model":"gpt-5.6-sol","status":"completed","service_tier":"priority","output":[{"id":"item-final"}],"usage":{"input_tokens":3,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":8}}}`)},
 		{kind: websocket.MessageBinary, data: []byte(`{"type":"response.completed","response":`)},
 		{kind: websocket.MessageText, data: []byte(`{"type":"error","error":{"message":"session continues"}}`)},
 		{kind: websocket.MessageText, data: bytes.TrimSuffix(recorded, []byte("\n"))},

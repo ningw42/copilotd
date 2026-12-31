@@ -48,29 +48,26 @@ func TestConfiguredShimRegistryFoldsTogglesAndLogsEnabledOrder(t *testing.T) {
 		nopEnabled      bool
 		overrideEnabled bool
 		meterEnabled    bool
+		sink            usage.Sink
 		wantLog         string
 	}{
 		{name: "empty enabled chain", wantLog: "enabled_shims=[]"},
 		{name: "enabled nop chain", nopEnabled: true, wantLog: "enabled_shims=[nop]"},
 		{name: "enabled model override chain", overrideEnabled: true, wantLog: "enabled_shims=[model-override]"},
 		{name: "requested meter without sink remains disabled", meterEnabled: true, wantLog: "enabled_shims=[]"},
-		{name: "canonical enabled order", nopEnabled: true, overrideEnabled: true, meterEnabled: true, wantLog: "enabled_shims=\"[nop model-override usage-meter]\""},
+		{name: "canonical enabled order", nopEnabled: true, overrideEnabled: true, meterEnabled: true, sink: &discardUsageSink{}, wantLog: "enabled_shims=\"[nop model-override usage-meter]\""},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var sink usage.Sink
-			if tc.meterEnabled && tc.nopEnabled {
-				sink = &discardUsageSink{}
-			}
 			registry := configuredShimRegistry(config.ServeConfig{
 				ShimNopEnabled:           tc.nopEnabled,
 				ShimModelOverrideEnabled: tc.overrideEnabled,
 				ShimUsageMeterEnabled:    tc.meterEnabled,
-			}, sink)
+			}, tc.sink)
 			if len(registry) != 3 || registry[0].Name != "nop" || registry[0].Enabled != tc.nopEnabled ||
 				registry[1].Name != "model-override" || registry[1].Enabled != tc.overrideEnabled ||
-				registry[2].Name != "usage-meter" || registry[2].Enabled != (tc.meterEnabled && sink != nil) {
+				registry[2].Name != "usage-meter" || registry[2].Enabled != (tc.meterEnabled && tc.sink != nil) {
 				t.Fatalf("configured registry = %+v", registry)
 			}
 

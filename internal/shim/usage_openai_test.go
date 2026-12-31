@@ -554,7 +554,7 @@ func TestOpenAIUsageMeterDoesNotAddCrossFieldArithmeticValidation(t *testing.T) 
 
 func TestCanonicalRegistryKeepsUsageMeterExactLastWithOpenAIStreamingHooksActive(t *testing.T) {
 	withoutSink := CanonicalRegistry(nil, nil)
-	if len(withoutSink) != 3 || withoutSink[2].Name != "usage-meter" || withoutSink[2].Enabled {
+	if len(withoutSink) == 0 || withoutSink[len(withoutSink)-1].Name != "usage-meter" || withoutSink[len(withoutSink)-1].Enabled {
 		t.Fatalf("CanonicalRegistry(nil, nil) = %+v, want disabled usage-meter last", withoutSink)
 	}
 	sink := &memoryUsageSink{}

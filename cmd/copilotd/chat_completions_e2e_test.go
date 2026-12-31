@@ -129,7 +129,7 @@ func TestChatCompletionsShimScope(t *testing.T) {
 	const request = `{ "model":"alias", "messages":[], "unknown":{"model":"alias","n":1.00} }`
 	const upstream = `{ "model":"gemini-fixture", "messages":[], "unknown":{"model":"alias","n":1.00} }`
 	const completion = `{"id":"chat-1","model":"gemini-fixture","choices":[],"status":"completed","usage":{"prompt_tokens":8,"completion_tokens":2,"input_tokens":8,"output_tokens":2}}`
-	const stream = "data: " + `{"choices":[],"output_index":0,"item_id":"first"}` + "\n\ndata: " + `{"choices":[],"output_index":0,"item_id":"second","usage":{"total_tokens":10}}` + "\n\ndata: [DONE]\n\n"
+	const stream = "data: " + `{"choices":[]}` + "\n\ndata: " + `{"choices":[],"usage":{"total_tokens":10}}` + "\n\ndata: [DONE]\n\n"
 	const control = `{"id":"resp-1","model":"meter-control","status":"completed","usage":{"input_tokens":8,"output_tokens":2}}`
 	cfg := meteredLifecycleConfig(t, "fixture-oauth")
 	cfg.ShimModelOverrideEnabled = true
