@@ -9,6 +9,9 @@ import (
 	"github.com/ningw42/copilotd/internal/usagemeter"
 )
 
+// Registration stays beside CanonicalRegistry temporarily: cmd/copilotd cannot
+// import shim/internal/binding for the Messages bridge. Once #325 removes that
+// dependency, #331 can move assembly to the composition root.
 func usageMeterRegistration(sink usage.Sink) Registration {
 	row := Registration{Name: "usage-meter"}
 	if sink == nil {

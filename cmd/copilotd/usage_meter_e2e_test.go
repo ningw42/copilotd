@@ -538,6 +538,17 @@ type usageServerMessage struct {
 	data []byte
 }
 
+func serveUsageMessages(t *testing.T, w http.ResponseWriter, r *http.Request, messages []usageServerMessage) {
+	t.Helper()
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		t.Errorf("accept WebSocket: %v", err)
+		return
+	}
+	defer conn.CloseNow()
+	writeUsageMessages(t, t.Context(), conn, messages)
+}
+
 func writeUsageMessages(t *testing.T, ctx context.Context, conn *websocket.Conn, messages []usageServerMessage) {
 	t.Helper()
 	for i, msg := range messages {
@@ -586,10 +597,6 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 	}
 	bufferedPayload := []byte(`{"id":"resp-shared-http","model":"gpt-5.6-sol","status":"completed","service_tier":"default","usage":{"input_tokens":2,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":3,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":5}}`)
 	clientMessage := []byte(`{"type":"response.create","model":"requested-model"}`)
-	upstreamReceived := make(chan struct {
-		kind websocket.MessageType
-		data []byte
-	}, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			w.Header().Set("Content-Type", "application/json")
@@ -607,10 +614,9 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 			t.Errorf("read upstream client Message: %v", readErr)
 			return
 		}
-		upstreamReceived <- struct {
-			kind websocket.MessageType
-			data []byte
-		}{kind: kind, data: data}
+		if kind != websocket.MessageText || !bytes.Equal(data, clientMessage) {
+			t.Errorf("upstream client Message = (%v, %q), want exact text %q", kind, data, clientMessage)
+		}
 		writeUsageMessages(t, context.Background(), conn, messages)
 	}))
 	t.Cleanup(upstream.Close)
@@ -636,33 +642,14 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 		t.Fatalf("shared-sink HTTP body = %q, want exact %q", httpBody, bufferedPayload)
 	}
 
-	conn, response, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(baseURL, "http")+"/openai/v1/responses", &websocket.DialOptions{
-		HTTPHeader: http.Header{
-			"Authorization": {"Bearer " + testAPIKey},
-			"X-Request-Id":  {"meter-websocket-tracer-request"},
-		},
-	})
-	if err != nil {
-		if response != nil && response.Body != nil {
-			_ = response.Body.Close()
-		}
-		t.Fatalf("dial WebSocket transport: %v", err)
-	}
+	conn := dialUsageMeterWebSocket(t, baseURL, "meter-websocket-tracer-request")
+	defer conn.CloseNow()
 	wsCtx, wsCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer wsCancel()
 	if err := conn.Write(wsCtx, websocket.MessageText, clientMessage); err != nil {
 		t.Fatalf("write client Message: %v", err)
 	}
-	select {
-	case got := <-upstreamReceived:
-		if got.kind != websocket.MessageText || !bytes.Equal(got.data, clientMessage) {
-			t.Errorf("upstream client Message = (%v, %q), want exact text %q", got.kind, got.data, clientMessage)
-		}
-	case <-wsCtx.Done():
-		t.Fatal("client Message did not reach fake Copilot WebSocket")
-	}
 	checkUsageMessages(t, wsCtx, conn, messages)
-	_ = conn.CloseNow()
 	assertOpenAICostEventually(t, harness.baseURL, 7, "0.001332")
 
 	db, report := externalUsageDB(t, harness)
@@ -743,6 +730,64 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 	}
 }
 
+func TestServeLifecycleResponsesTierEvidenceAcrossTransports(t *testing.T) {
+	for _, tc := range []struct {
+		name, members string
+		want          sql.NullString
+	}{
+		{"empty", `"service_tier":""`, sql.NullString{Valid: true}},
+		{"duplicate", `"service_tier":"priority","service_tier":"default"`, sql.NullString{}},
+		{"invalid", `"service_tier":42`, sql.NullString{}},
+		{"unrelated", `"service_tier":"priority","other":"\uD800"`, sql.NullString{String: "priority", Valid: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := `{"id":"r","model":"reported","status":"completed",` + tc.members + `,"usage":{"input_tokens":7,"output_tokens":3}}`
+			event := `{"type":"response.completed","response":` + response + `}`
+			stream := "event: response.completed\ndata: " + event + "\n\n"
+			messages := []usageServerMessage{{websocket.MessageText, []byte(event)}}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.EqualFold(r.Header.Get("Upgrade"), "websocket"):
+					serveUsageMessages(t, w, r, messages)
+				case r.URL.Query().Get("mode") == "sse":
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, stream)
+				default:
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, response)
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			h := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), nil, nil)
+			for transport, want := range map[string]string{"buffered": response, "sse": stream} {
+				resp, body := doUsagePOST(t, t.Context(), h.baseURL, "/openai/v1/responses?mode="+transport, transport, `{"model":"requested","service_tier":"flex"}`)
+				if resp.StatusCode != http.StatusOK || string(body) != want {
+					t.Fatalf("%s response = %d %q, want 200 %q", transport, resp.StatusCode, body, want)
+				}
+			}
+			conn := dialUsageMeterWebSocket(t, h.baseURL, "websocket")
+			defer conn.CloseNow()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			checkUsageMessages(t, ctx, conn, messages)
+
+			db, report := externalUsageDB(t, h)
+			assertCleanUsageReport(t, report)
+			if n := queryUsageCount(t, db, "openai_turn", ""); n != 3 {
+				t.Fatalf("got %d Turns, want one per transport", n)
+			}
+			for _, transport := range []string{"buffered", "sse", "websocket"} {
+				var tier sql.NullString
+				err := db.QueryRow(`SELECT service_tier FROM openai_turn
+					WHERE transport=? AND response_id='r' AND model='reported' AND input_tokens=7 AND output_tokens=3`, transport).Scan(&tier)
+				if err != nil || tier != tc.want {
+					t.Errorf("%s Turn: service_tier=%+v, err=%v, want %+v", transport, tier, err, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestServeLifecycleResponsesUsageIsLocalToEachWebSocketSession(t *testing.T) {
 	// B starts first. Neither its provisional evidence nor the malformed
 	// completion can supply fields to a later event. A repeats verbatim.
@@ -759,13 +804,7 @@ func TestServeLifecycleResponsesUsageIsLocalToEachWebSocketSession(t *testing.T)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			t.Errorf("accept WebSocket: %v", err)
-			return
-		}
-		defer conn.CloseNow()
-		writeUsageMessages(t, ctx, conn, messages)
+		serveUsageMessages(t, w, r, messages)
 	}))
 	t.Cleanup(upstream.Close)
 	h := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), nil, nil)

@@ -499,6 +499,7 @@ func TestGoogleInteractionsUnmetered(t *testing.T) {
 	for _, tc := range []struct{ path, body, reply string }{
 		{googleV1, `{"model":"gemini-source","input":"hello"}`, google},
 		{googleBeta + "?alt=sse", `{"model":"gemini-source","stream":true}`, googleStream},
+		{googleQuota, `{"model":"gemini-source","input":"hello"}`, google},
 		{"/openai/v1/responses", `{"model":"meter-control"}`, control},
 	} {
 		resp, body := doUsagePOST(t, t.Context(), base, tc.path, "", tc.body)

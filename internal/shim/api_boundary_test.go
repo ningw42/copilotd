@@ -58,10 +58,10 @@ func forbiddenShimImport(path, name string) bool {
 		}
 		return true
 	}
-	// Only registration may depend on the concrete feature, never the
-	// framework, protocol adapters, or Forwarders.
 	if name == internalPath+"usagemeter" {
-		return path != "../shim/usage_meter.go"
+		// Temporary exception for the private Messages bridge (#325). Remove
+		// it when registry assembly moves to the composition root (#331).
+		return !strings.HasPrefix(path, "../../cmd/copilotd/") && path != "../shim/usage_meter.go"
 	}
 	if strings.HasPrefix(path, "../protocol/") {
 		// Protocol contracts consume semantic values, never features, wire

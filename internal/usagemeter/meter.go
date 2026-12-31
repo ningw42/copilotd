@@ -66,16 +66,9 @@ func (r *turnRecorder) observeResponse(c responses.Completion) {
 }
 
 func (r *turnRecorder) record(turn usage.Turn) {
-	requestedModel := r.requestedModel
-	// WebSocket forwarding does not invoke the HTTP request hook. Keep this
-	// boundary defensive: even if an internal caller populated request metadata,
-	// self-contained WebSocket Turns remain unattributed.
-	if turn.Transport == usage.TransportWebSocket {
-		requestedModel = nil
-	}
 	turn.At = time.Now()
 	turn.RequestID = r.requestID
-	turn.RequestedModel = requestedModel
+	turn.RequestedModel = r.requestedModel
 	turn.TurnIndex = r.turnIndex
 	r.turnIndex++
 	r.sink.Record(turn)
