@@ -533,6 +533,35 @@ func TestServeLifecycleMetersResponsesSSEWithChangingItemIDs(t *testing.T) {
 	}
 }
 
+type usageServerMessage struct {
+	kind websocket.MessageType
+	data []byte
+}
+
+func writeUsageMessages(t *testing.T, ctx context.Context, conn *websocket.Conn, messages []usageServerMessage) {
+	t.Helper()
+	for i, msg := range messages {
+		if err := conn.Write(ctx, msg.kind, msg.data); err != nil {
+			t.Errorf("write upstream Message %d: %v", i, err)
+			return
+		}
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "completed")
+}
+
+func checkUsageMessages(t *testing.T, ctx context.Context, conn *websocket.Conn, messages []usageServerMessage) {
+	t.Helper()
+	for i, want := range messages {
+		kind, data, err := conn.Read(ctx)
+		if err != nil || kind != want.kind || !bytes.Equal(data, want.data) {
+			t.Fatalf("Message %d = (%v, %q, %v), want (%v, %q)", i, kind, data, err, want.kind, want.data)
+		}
+	}
+	if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+		t.Errorf("WebSocket close = %v, want normal completion", err)
+	}
+}
+
 func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t *testing.T) {
 	recorded, err := os.ReadFile(filepath.Join("..", "..", "internal", "shim", "testdata", "usage", "openai-responses-websocket.recorded.jsonl"))
 	if err != nil {
@@ -540,10 +569,7 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 	}
 	// The recorded WebSocket capture remains byte-unchanged; every other Message
 	// and the buffered payload in this mixed sequence is explicitly synthetic.
-	messages := []struct {
-		kind websocket.MessageType
-		data []byte
-	}{
+	messages := []usageServerMessage{
 		{kind: websocket.MessageText, data: []byte(`{"type":"response.failed","response":{"id":"failed","model":"not-recorded","status":"failed","usage":{"input_tokens":99,"output_tokens":99}}}`)},
 		{kind: websocket.MessageBinary, data: []byte(`{"type":"response.completed","response":{"id":"incomplete","model":"not-recorded","status":"incomplete","usage":{"input_tokens":98,"output_tokens":98}}}`)},
 		{kind: websocket.MessageText, data: []byte(`{"type":"response.output_item.added","output_index":0,"item":{"id":"item-first"}}`)},
@@ -585,13 +611,7 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 			kind websocket.MessageType
 			data []byte
 		}{kind: kind, data: data}
-		for _, message := range messages {
-			if writeErr := conn.Write(context.Background(), message.kind, message.data); writeErr != nil {
-				t.Errorf("write upstream server Message: %v", writeErr)
-				return
-			}
-		}
-		_ = conn.Close(websocket.StatusNormalClosure, "completed")
+		writeUsageMessages(t, context.Background(), conn, messages)
 	}))
 	t.Cleanup(upstream.Close)
 	harness := startUsageMeterServeHarnessWithSyntheticPricing(t, upstream.URL)
@@ -641,18 +661,7 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 	case <-wsCtx.Done():
 		t.Fatal("client Message did not reach fake Copilot WebSocket")
 	}
-	for i, want := range messages {
-		kind, data, readErr := conn.Read(wsCtx)
-		if readErr != nil {
-			t.Fatalf("read server Message %d: %v", i, readErr)
-		}
-		if kind != want.kind || !bytes.Equal(data, want.data) {
-			t.Errorf("server Message %d = (%v, %q), want exact (%v, %q)", i, kind, data, want.kind, want.data)
-		}
-	}
-	if _, _, readErr := conn.Read(wsCtx); websocket.CloseStatus(readErr) != websocket.StatusNormalClosure {
-		t.Errorf("WebSocket close = %v, want normal completion", readErr)
-	}
+	checkUsageMessages(t, wsCtx, conn, messages)
 	_ = conn.CloseNow()
 	assertOpenAICostEventually(t, harness.baseURL, 7, "0.001332")
 
@@ -731,6 +740,68 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("iterate OpenAI WebSocket rows: %v", err)
+	}
+}
+
+func TestServeLifecycleResponsesUsageIsLocalToEachWebSocketSession(t *testing.T) {
+	// B starts first. Neither its provisional evidence nor the malformed
+	// completion can supply fields to a later event. A repeats verbatim.
+	const duplicateTier = `{"type":"response.completed","response":{"id":"a","model":"reported-a","status":"completed","service_tier":"priority","service_tier":"default","usage":{"input_tokens":1,"output_tokens":2}}}`
+	const emptyTier = `{"type":"response.completed","response":{"id":"b","model":"reported-b","status":"completed","service_tier":"","unrelated":"\uD800","usage":{"input_tokens":3,"output_tokens":4}}}`
+	messages := []usageServerMessage{
+		{websocket.MessageText, []byte(`{"type":"response.created","response":{"id":"b","model":"early","service_tier":"priority"}}`)},
+		{websocket.MessageBinary, []byte(duplicateTier)},
+		{websocket.MessageText, []byte(`{"type":"response.completed","response":`)},
+		{websocket.MessageBinary, []byte(`{"type":"response.completed","response":{"id":"b","status":"completed","usage":{"input_tokens":5,"output_tokens":6}}}`)},
+		{websocket.MessageText, []byte(emptyTier)},
+		{websocket.MessageText, []byte(duplicateTier)},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Errorf("accept WebSocket: %v", err)
+			return
+		}
+		defer conn.CloseNow()
+		writeUsageMessages(t, ctx, conn, messages)
+	}))
+	t.Cleanup(upstream.Close)
+	h := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), nil, nil)
+	sessions := []string{"first-handshake", "second-handshake"}
+	for _, id := range sessions {
+		conn := dialUsageMeterWebSocket(t, h.baseURL, id)
+		defer conn.CloseNow()
+		checkUsageMessages(t, ctx, conn, messages)
+	}
+
+	db, report := externalUsageDB(t, h)
+	assertCleanUsageReport(t, report)
+	want := []struct {
+		responseID, model string
+		tier              sql.NullString
+		input, output     int
+	}{
+		{"a", "reported-a", sql.NullString{}, 1, 2},
+		{"b", "reported-b", sql.NullString{Valid: true}, 3, 4},
+		{"a", "reported-a", sql.NullString{}, 1, 2},
+	}
+	if n := queryUsageCount(t, db, "openai_turn", ""); n != len(sessions)*len(want) {
+		t.Fatalf("got %d Turns, want three per session", n)
+	}
+	for _, id := range sessions {
+		for index, turn := range want {
+			var model string
+			var tier, requested sql.NullString
+			var input, output int
+			err := db.QueryRow(`SELECT model, service_tier, requested_model, input_tokens, output_tokens
+				FROM openai_turn WHERE transport='websocket' AND request_id=? AND turn_index=? AND response_id=?`,
+				id, index, turn.responseID).Scan(&model, &tier, &requested, &input, &output)
+			if err != nil || model != turn.model || requested.Valid || tier != turn.tier || input != turn.input || output != turn.output {
+				t.Errorf("%s Turn %d: model=%q tier=%+v requested=%+v counts=%d/%d err=%v, want %+v and no Requested model", id, index, model, tier, requested, input, output, err, turn)
+			}
+		}
 	}
 }
 

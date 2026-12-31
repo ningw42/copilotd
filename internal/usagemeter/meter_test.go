@@ -1,7 +1,6 @@
-package shim
+package usagemeter
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -9,10 +8,15 @@ import (
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
+type recordingSink []usage.Turn
+
+func (s *recordingSink) Record(turn usage.Turn) { *s = append(*s, turn) }
+
 func TestTurnRecorderOverwritesOwnedMetadataAndPreservesCompletionEvidence(t *testing.T) {
-	sink := &memoryUsageSink{}
-	recorder := newTurnRecorder(logging.WithRequestID(context.Background(), "captured-request"), sink)
-	recorder.observeRequestedModel(stringPointer("requested"))
+	var turns recordingSink
+	recorder := newTurnRecorder(logging.WithRequestID(t.Context(), "captured-request"), &turns)
+	requested := "requested"
+	recorder.observeRequestedModel(&requested)
 	serviceTier := "priority"
 	wrongRequestedModel := "wrong"
 	before := time.Now()
@@ -32,7 +36,6 @@ func TestTurnRecorderOverwritesOwnedMetadataAndPreservesCompletionEvidence(t *te
 	})
 	after := time.Now()
 
-	turns := sink.snapshot()
 	if len(turns) != 1 {
 		t.Fatalf("Turns = %+v, want one", turns)
 	}
@@ -50,16 +53,16 @@ func TestTurnRecorderOverwritesOwnedMetadataAndPreservesCompletionEvidence(t *te
 }
 
 func TestTurnRecorderForcesWebSocketRequestedModelUnavailable(t *testing.T) {
-	sink := &memoryUsageSink{}
-	recorder := newTurnRecorder(context.Background(), sink)
-	recorder.observeRequestedModel(stringPointer("not-websocket-attribution"))
+	var turns recordingSink
+	recorder := newTurnRecorder(t.Context(), &turns)
+	requested := "not-websocket-attribution"
+	recorder.observeRequestedModel(&requested)
 	recorder.record(usage.Turn{
 		ResponseID: "response",
 		Model:      "reported",
 		Transport:  usage.TransportWebSocket,
 		Usage:      usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2},
 	})
-	turns := sink.snapshot()
 	if len(turns) != 1 || turns[0].RequestedModel != nil || turns[0].TurnIndex != 0 {
 		t.Fatalf("WebSocket Turns = %+v, want unavailable request attribution", turns)
 	}

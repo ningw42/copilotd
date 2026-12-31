@@ -145,7 +145,7 @@ func TestMixedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
 		index := 0
 		want := []string{"A", "BB"}
 		if !outer {
-			// A later rewriter must also precede the bridged meter's attribution.
+			// A later rewriter must also precede the meter's attribution.
 			index = len(registry)
 			want = []string{"B", "BB"}
 		}
@@ -211,7 +211,7 @@ type recordFunc func(usage.Turn)
 
 func (f recordFunc) Record(turn usage.Turn) { f(turn) }
 
-func mixedMeterRegistry(record recordFunc, probe shim.Registration, outer bool) (shim.Registry, []string) {
+func meterRegistryWithProbe(record recordFunc, probe shim.Registration, outer bool) (shim.Registry, []string) {
 	registry := shim.CanonicalRegistry(record, nil)
 	for i := range registry {
 		registry[i].Enabled = registry[i].Name == "usage-meter"
@@ -237,7 +237,7 @@ func TestMixedMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 					*c.Usage.CacheReadInputTokens = 42
 				}}
 			}}
-			registry, want := mixedMeterRegistry(func(turn usage.Turn) {
+			registry, want := meterRegistryWithProbe(func(turn usage.Turn) {
 				order = append(order, "meter")
 				recorded = turn
 			}, probe, outer)
@@ -260,7 +260,7 @@ func TestMixedMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 	}
 }
 
-func TestMixedResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
+func TestResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 	const response = `{"id":"r","model":"reported","status":"completed","service_tier":"default","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`
 	const event = `{"type":"response.completed","response":` + response + `}`
 	for _, transport := range []usage.Transport{usage.TransportBuffered, usage.TransportSSE, usage.TransportWebSocket} {
@@ -280,7 +280,7 @@ func TestMixedResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) 
 				ResponsesHTTP: func(context.Context) responses.HTTPHooks { return responses.HTTPHooks{ObserveCompletion: observe} },
 				ResponsesWS:   func(context.Context) responses.WSHooks { return responses.WSHooks{ObserveCompletion: observe} },
 			}
-			registry, want := mixedMeterRegistry(func(turn usage.Turn) {
+			registry, want := meterRegistryWithProbe(func(turn usage.Turn) {
 				order = append(order, "meter")
 				recorded = turn
 			}, probe, outer)

@@ -49,8 +49,19 @@ func forbiddenShimImport(path, name string) bool {
 	if name == internalPath+"shim/shimtest" {
 		return true
 	}
-	if path == "../shim/usage_turn_recorder.go" {
-		return name == internalPath+"shim/internal/wire"
+	if strings.HasPrefix(path, "../usagemeter/") {
+		// Only the protocol contracts and the meter's policy dependencies.
+		switch name {
+		case "context", "time", internalPath + "logging", internalPath + "usage",
+			internalPath + "protocol/messages", internalPath + "protocol/responses":
+			return false
+		}
+		return true
+	}
+	// Only registration may depend on the concrete feature, never the
+	// framework, protocol adapters, or Forwarders.
+	if name == internalPath+"usagemeter" {
+		return path != "../shim/usage_meter.go"
 	}
 	if strings.HasPrefix(path, "../protocol/") {
 		// Protocol contracts consume semantic values, never features, wire

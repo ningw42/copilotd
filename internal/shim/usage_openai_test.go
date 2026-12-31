@@ -34,16 +34,24 @@ func (s *memoryUsageSink) snapshot() []usage.Turn {
 	return append([]usage.Turn(nil), s.turns...)
 }
 
-func enabledOpenAIUsageStream(ctx context.Context, sink usage.Sink) sse.FrameTransformer {
+func enabledUsageRegistry(sink usage.Sink) Registry {
 	registry := CanonicalRegistry(sink, nil)
-	registry[len(registry)-1].Enabled = true
-	return registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, nil)
+	for i := range registry {
+		registry[i].Enabled = registry[i].Name == "usage-meter"
+	}
+	return registry
+}
+
+func enabledOpenAIUsageHTTP(ctx context.Context, sink usage.Sink) *Chain {
+	return enabledUsageRegistry(sink).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
+}
+
+func enabledOpenAIUsageStream(ctx context.Context, sink usage.Sink) sse.FrameTransformer {
+	return enabledOpenAIUsageHTTP(ctx, sink).StreamAdapter(ctx, nil)
 }
 
 func enabledOpenAIUsageWSServer(ctx context.Context, sink usage.Sink) MessageTransform {
-	registry := CanonicalRegistry(sink, nil)
-	registry[len(registry)-1].Enabled = true
-	return registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
+	return enabledUsageRegistry(sink).BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
 }
 
 func TestOpenAIUsageMeterRecordsRecordedSSECompletionWithoutChangingFrames(t *testing.T) {
@@ -440,15 +448,12 @@ func TestOpenAIUsageMeterRecordsRecordedBufferedCompletionWithoutChangingBody(t 
 	}
 	sink := &memoryUsageSink{}
 	ctx := logging.WithRequestID(context.Background(), "inbound-correlation")
-	meter := newOpenAIUsageMeter(ctx, sink)
-	body := &Body{Bytes: append([]byte(nil), fixture...)}
+	chain := enabledOpenAIUsageHTTP(ctx, sink)
 	before := time.Now()
 
-	if err := meter.TransformBuffered(context.Background(), body); err != nil {
-		t.Fatalf("TransformBuffered: %v", err)
-	}
-	if !reflect.DeepEqual(body.Bytes, fixture) {
-		t.Fatalf("buffered payload changed:\n got: %q\nwant: %q", body.Bytes, fixture)
+	got, err := chain.RunBuffered(t.Context(), bytes.Clone(fixture))
+	if err != nil || !bytes.Equal(got, fixture) {
+		t.Fatalf("buffered payload = %q, %v; want %q", got, err, fixture)
 	}
 	turns := sink.snapshot()
 	if len(turns) != 1 {
@@ -475,21 +480,13 @@ func TestOpenAIUsageMeterRecordsRecordedBufferedCompletionWithoutChangingBody(t 
 }
 
 func TestOpenAIUsageMeterPreservesMissingOptionalCountsAndReportedZero(t *testing.T) {
-	sink := &memoryUsageSink{}
-	meter := newOpenAIUsageMeter(context.Background(), sink)
 	bodies := [][]byte{
 		[]byte(`{"id":"resp-null","model":"reported","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"input_tokens_details":{"cached_tokens":null},"output_tokens_details":null,"total_tokens":null}}`),
 		[]byte(`{"id":"resp-zero","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens_details":{"reasoning_tokens":0},"total_tokens":0}}`),
 	}
-	for _, raw := range bodies {
-		body := &Body{Bytes: append([]byte(nil), raw...)}
-		if err := meter.TransformBuffered(context.Background(), body); err != nil || !reflect.DeepEqual(body.Bytes, raw) {
-			t.Fatalf("TransformBuffered = %v body %q, want nil and unchanged %q", err, body.Bytes, raw)
-		}
-	}
-	turns := sink.snapshot()
-	if len(turns) != 2 || turns[0].RequestID != "" || turns[0].TurnIndex != 0 || turns[1].TurnIndex != 1 {
-		t.Fatalf("Turn envelopes = %+v", turns)
+	turns := observeSyntheticOpenAICompletions(t, syntheticOpenAITransportCase{transport: usage.TransportBuffered}, 2, bodies...)
+	if turns[0].RequestID != "" {
+		t.Fatalf("unexpected request correlation: %q", turns[0].RequestID)
 	}
 	missing := turns[0].Usage.(usage.OpenAIUsage)
 	if missing.CachedTokens != nil || missing.CacheWriteTokens != nil || missing.ReasoningTokens != nil || missing.TotalTokens != nil {
@@ -521,33 +518,17 @@ func TestOpenAIUsageMeterDeclinesInvalidAndIncompleteCandidatesWithoutErrorOrMut
 	}
 	for name, literal := range tests {
 		t.Run(name, func(t *testing.T) {
-			sink := &memoryUsageSink{}
-			meter := newOpenAIUsageMeter(context.Background(), sink)
-			raw := []byte(literal)
-			body := &Body{Bytes: append([]byte(nil), raw...)}
-			if err := meter.TransformBuffered(context.Background(), body); err != nil {
-				t.Fatalf("TransformBuffered error = %v, want nil decline", err)
-			}
-			if !reflect.DeepEqual(body.Bytes, raw) {
-				t.Errorf("declined body = %q, want unchanged %q", body.Bytes, raw)
-			}
-			if turns := sink.snapshot(); len(turns) != 0 {
-				t.Errorf("declined candidate recorded %+v", turns)
-			}
+			observeSyntheticOpenAICompletions(t, syntheticOpenAITransportCase{transport: usage.TransportBuffered}, 0, []byte(literal))
 		})
 	}
 }
 
 func TestOpenAIUsageMeterDoesNotAddCrossFieldArithmeticValidation(t *testing.T) {
-	sink := &memoryUsageSink{}
-	meter := newOpenAIUsageMeter(context.Background(), sink)
-	body := &Body{Bytes: []byte(`{"id":"resp-native","model":"reported","status":"completed","usage":{"input_tokens":1,"input_tokens_details":{"cached_tokens":8,"cache_write_tokens":9},"output_tokens":2,"output_tokens_details":{"reasoning_tokens":7},"total_tokens":1}}`)}
-
-	if err := meter.TransformBuffered(context.Background(), body); err != nil {
-		t.Fatal(err)
-	}
-	if turns := sink.snapshot(); len(turns) != 1 {
-		t.Fatalf("native subset report recorded %d Turns, want 1 without consistency rejection", len(turns))
+	response := []byte(`{"id":"resp-native","model":"reported","status":"completed","usage":{"input_tokens":1,"input_tokens_details":{"cached_tokens":8,"cache_write_tokens":9},"output_tokens":2,"output_tokens_details":{"reasoning_tokens":7},"total_tokens":1}}`)
+	for _, transport := range syntheticOpenAITransportCases() {
+		t.Run(transport.name, func(t *testing.T) {
+			observeSyntheticOpenAICompletions(t, transport, 1, response)
+		})
 	}
 }
 
@@ -576,6 +557,35 @@ func TestCanonicalRegistryKeepsUsageMeterExactLastWithOpenAIStreamingHooksActive
 		if chain.HasBufferedTransformer() || chain.StreamAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil || (chain.WSServerAdapter(ctx, nil) != nil) != hasSink {
 			t.Errorf("WebSocket: want server hook only = %v", hasSink)
 		}
+	}
+}
+
+func TestUsageMeterBindsResponsesOnlyThroughObserverSlots(t *testing.T) {
+	registry := enabledUsageRegistry(&memoryUsageSink{})
+	registration := &registry[len(registry)-1]
+	ctx := t.Context()
+	if registration.ResponsesHTTP == nil {
+		t.Fatal("Usage meter has no typed Responses HTTP factory")
+	}
+	http := registration.ResponsesHTTP(ctx)
+	if http.RewriteRequestModel != nil || http.ObserveRequestedModel == nil || http.ObserveCompletion == nil {
+		t.Error("Responses HTTP meter must observe only Requested model and completed usage")
+	}
+	if registration.ResponsesWS == nil {
+		t.Fatal("Usage meter has no typed Responses WebSocket factory")
+	}
+	ws := registration.ResponsesWS(ctx)
+	if ws.RewriteCreationModel != nil || ws.ObserveCompletion == nil {
+		t.Error("Responses WebSocket meter must observe only completed usage")
+	}
+
+	// Removing the two slots must not uncover a second, legacy meter.
+	registration.ResponsesHTTP = nil
+	registration.ResponsesWS = nil
+	request := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
+	session := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
+	if request.HasBufferedTransformer() || request.StreamAdapter(ctx, nil) != nil || session.WSServerAdapter(ctx, nil) != nil {
+		t.Error("Responses observations still active without typed factories")
 	}
 }
 
@@ -732,9 +742,7 @@ func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITr
 	var observe func([]byte)
 	switch transport.transport {
 	case usage.TransportBuffered:
-		registry := CanonicalRegistry(sink, nil)
-		registry[len(registry)-1].Enabled = true
-		chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
+		chain := enabledOpenAIUsageHTTP(ctx, sink)
 		observe = func(response []byte) {
 			input, want := bytes.Clone(response), bytes.Clone(response)
 			got, err := chain.RunBuffered(ctx, input)
