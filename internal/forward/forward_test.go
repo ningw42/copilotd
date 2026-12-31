@@ -26,6 +26,7 @@ import (
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/shim/shimtest"
+	"github.com/ningw42/copilotd/internal/shimregistry"
 	"github.com/ningw42/copilotd/internal/sse"
 	upstreampolicy "github.com/ningw42/copilotd/internal/upstream"
 )
@@ -337,7 +338,7 @@ func TestForwardWithoutBufferedHookCommitsBeforeReadingVerbatimBody(t *testing.T
 			Request: r,
 		}, nil
 	})
-	registry := shim.CanonicalRegistry(nil, nil)
+	registry := shimregistry.Canonical(nil, nil)
 	registry[0].Enabled = true
 	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1, registry)
 	rec := &commitObservingRecorder{deadlineRecorder: newDeadlineRecorder(), body: body}
@@ -797,7 +798,7 @@ func TestForwardEnabledNopIsByteExactWithEmptyChainOnBothPaths(t *testing.T) {
 			}
 
 			empty := run(nil)
-			nopRegistry := shim.CanonicalRegistry(nil, nil)
+			nopRegistry := shimregistry.Canonical(nil, nil)
 			nopRegistry[0].Enabled = true
 			nop := run(nopRegistry)
 
@@ -838,7 +839,7 @@ func TestForwardPreservesUpstreamSSEFrames(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	f := newTestForwarder(readyStub(upstream.URL), 5*time.Second, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, shim.CanonicalRegistry(nil, nil))
+	f := newTestForwarder(readyStub(upstream.URL), 5*time.Second, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, shimregistry.Canonical(nil, nil))
 	for _, tc := range []struct {
 		name   string
 		ep     endpoint.HTTPForward

@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -45,11 +46,22 @@ func TestShimProductionImports(t *testing.T) {
 	}
 }
 
-func forbiddenShimImport(path, name string) bool {
+func forbiddenShimImport(file, name string) bool {
 	if name == internalPath+"shim/shimtest" {
 		return true
 	}
-	if strings.HasPrefix(path, "../usagemeter/") {
+	// Keep concrete features and registry assembly out of both Forwarders,
+	// the framework and protocol adapters, even through a helper package.
+	switch name {
+	case internalPath + "modeloverride", internalPath + "usagemeter":
+		return path.Dir(file) != "../shimregistry"
+	case internalPath + "shimregistry":
+		return path.Dir(file) != "../../cmd/copilotd"
+	}
+	if strings.HasPrefix(file, "../modeloverride/") {
+		return name != "context" && !strings.HasPrefix(name, internalPath+"protocol/")
+	}
+	if strings.HasPrefix(file, "../usagemeter/") {
 		// Only the protocol contracts and the meter's policy dependencies.
 		switch name {
 		case "context", "time", internalPath + "logging", internalPath + "usage",
@@ -58,12 +70,7 @@ func forbiddenShimImport(path, name string) bool {
 		}
 		return true
 	}
-	if name == internalPath+"usagemeter" {
-		// Temporary exception for the private Messages bridge (#325). Remove
-		// it when registry assembly moves to the composition root (#331).
-		return !strings.HasPrefix(path, "../../cmd/copilotd/") && path != "../shim/usage_meter.go"
-	}
-	if strings.HasPrefix(path, "../protocol/") {
+	if strings.HasPrefix(file, "../protocol/") {
 		// Protocol contracts consume semantic values, never features, wire
 		// helpers, or the Forwarders. The wire package is under shim/.
 		dep, _, _ := strings.Cut(strings.TrimPrefix(name, internalPath), "/")

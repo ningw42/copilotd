@@ -1,4 +1,4 @@
-package shim
+package shim_test
 
 import (
 	"bytes"
@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ningw42/copilotd/internal/endpoint"
+	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage"
 )
@@ -15,8 +16,7 @@ import (
 func TestUsageMeterObservesRequestedModelWithoutChangingRequestOrReportedModel(t *testing.T) {
 	ctx := context.Background()
 	sink := &memoryUsageSink{}
-	registry := CanonicalRegistry(sink, nil)
-	registry[len(registry)-1].Enabled = true
+	registry := enabledUsageMeterRegistry(sink)
 	chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	// Synthetic request and response literals isolate Requested-model intent
 	// from the response-authoritative tier without altering recorded fixtures.
@@ -64,8 +64,7 @@ func TestUsageMeterNeverInfersOpenAIServiceTierFromRequestIntent(t *testing.T) {
 func TestUsageMeterOpenAISSEUsesResponseTierWithoutRequestFallback(t *testing.T) {
 	ctx := context.Background()
 	sink := &memoryUsageSink{}
-	registry := CanonicalRegistry(sink, nil)
-	registry[len(registry)-1].Enabled = true
+	registry := enabledUsageMeterRegistry(sink)
 	chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	// Synthetic SSE literals exercise a priority/Fast request followed by one
 	// downgraded default response and one response with no tier evidence.
@@ -171,8 +170,7 @@ func TestUsageMeterRequestedModelNullableSemantics(t *testing.T) {
 func TestUsageMeterWebSocketIgnoresSyntheticRequestMetadataAndHasNoClientHook(t *testing.T) {
 	ctx := context.Background()
 	sink := &memoryUsageSink{}
-	registry := CanonicalRegistry(sink, nil)
-	registry[len(registry)-1].Enabled = true
+	registry := enabledUsageMeterRegistry(sink)
 	chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 	// A session must not install the HTTP attribution hook.
 	if _, _, err := chain.RunRequest(ctx, "", nil, []byte(`{"model":"not-websocket-attribution"}`)); err != nil {
@@ -182,9 +180,9 @@ func TestUsageMeterWebSocketIgnoresSyntheticRequestMetadataAndHasNoClientHook(t 
 		t.Fatal("meter installed a WebSocket client-message hook")
 	}
 	server := chain.WSServerAdapter(ctx, nil)
-	for i, kind := range []MessageKind{MessageText, MessageBinary} {
+	for i, kind := range []shim.MessageKind{shim.MessageText, shim.MessageBinary} {
 		data := []byte(`{"type":"response.completed","response":{"id":"reused","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`)
-		message := &Message{Kind: kind, Data: data}
+		message := &shim.Message{Kind: kind, Data: data}
 		if !server(ctx, message) || message.Kind != kind || !bytes.Equal(message.Data, data) || &message.Data[0] != &data[0] {
 			t.Fatalf("WebSocket message changed: %+v", message)
 		}
@@ -220,9 +218,8 @@ func TestUsageMeterRequestedModelNeverBackfillsCompletionRequirements(t *testing
 	}
 }
 
-func enabledBufferedUsageFixture(ctx context.Context, surface endpoint.Surface, sink *memoryUsageSink) (*Chain, []byte) {
-	registry := CanonicalRegistry(sink, nil)
-	registry[len(registry)-1].Enabled = true
+func enabledBufferedUsageFixture(ctx context.Context, surface endpoint.Surface, sink *memoryUsageSink) (*shim.Chain, []byte) {
+	registry := enabledUsageMeterRegistry(sink)
 	ep := endpoint.OpenAIResponsesHTTP()
 	response := `{"id":"r","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}`
 	if surface == endpoint.Anthropic {

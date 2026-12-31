@@ -6,7 +6,6 @@ import (
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim/internal/binding"
-	"github.com/ningw42/copilotd/internal/usage"
 )
 
 // Registration is one named feature, with a distinct factory slot per binding.
@@ -14,16 +13,6 @@ type Registration = binding.Registration
 
 // Registry is the canonical onion order, before projection onto an Endpoint.
 type Registry []Registration
-
-// CanonicalRegistry returns the single ordered list. The composition root
-// enables rows from configuration. The validated rules are read-only.
-func CanonicalRegistry(sink usage.Sink, rules map[string]string) Registry {
-	return Registry{
-		{Name: "nop"},
-		modelOverrideRegistration(rules),
-		usageMeterRegistration(sink),
-	}
-}
 
 // Plan is an immutable selection of factories for one mounted handler.
 type Plan struct{ factories []namedFactory }
