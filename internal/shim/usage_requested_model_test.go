@@ -16,8 +16,7 @@ import (
 func TestUsageMeterObservesRequestedModelWithoutChangingRequestOrReportedModel(t *testing.T) {
 	ctx := context.Background()
 	sink := &memoryUsageSink{}
-	registry := enabledUsageMeterRegistry(sink)
-	chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
+	chain := enabledOpenAIUsageHTTP(ctx, sink)
 	// Synthetic request and response literals isolate Requested-model intent
 	// from the response-authoritative tier without altering recorded fixtures.
 	request := []byte(`{"model":"gpt-5.6-sol-fast","service_tier":"priority","input":"private prompt"}`)
@@ -64,8 +63,7 @@ func TestUsageMeterNeverInfersOpenAIServiceTierFromRequestIntent(t *testing.T) {
 func TestUsageMeterOpenAISSEUsesResponseTierWithoutRequestFallback(t *testing.T) {
 	ctx := context.Background()
 	sink := &memoryUsageSink{}
-	registry := enabledUsageMeterRegistry(sink)
-	chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
+	chain := enabledOpenAIUsageHTTP(ctx, sink)
 	// Synthetic SSE literals exercise a priority/Fast request followed by one
 	// downgraded default response and one response with no tier evidence.
 	request := []byte(`{"model":"gpt-5.6-sol-fast","service_tier":"priority"}`)

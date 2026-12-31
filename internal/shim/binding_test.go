@@ -126,7 +126,7 @@ func TestEachHTTPBindingRunsOnlyItsOwnRewrite(t *testing.T) {
 	}
 }
 
-func TestMixedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
+func TestOrderedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
 	for _, outer := range []bool{true, false} {
 		var turns []usage.Turn
 		sink := recordFunc(func(turn usage.Turn) { turns = append(turns, turn) })
@@ -219,6 +219,50 @@ func meterRegistryWithProbe(record recordFunc, probe shim.Registration, outer bo
 		return append(shim.Registry{probe}, registry...), []string{"meter", "probe"}
 	}
 	return append(registry, probe), []string{"probe", "meter"}
+}
+
+func TestLegacyMessagesMeterOnlyInstallsPresentObservers(t *testing.T) {
+	const request = `{"model":"requested"}`
+	const message = `{"id":"m","type":"message","model":"reported","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}`
+	var observed string
+	var completions []usage.Transport
+	requestOnly := messages.Hooks{ObserveRequestedModel: func(model *string) { observed = *model }}
+	completionOnly := messages.Hooks{ObserveCompletion: func(c messages.Completion) { completions = append(completions, c.Transport) }}
+	for _, tc := range []struct {
+		name           string
+		factory        func(context.Context) messages.Hooks
+		wantModel      string
+		wantCompletion bool
+	}{
+		{name: "nil factory"},
+		{name: "empty hooks", factory: func(context.Context) messages.Hooks { return messages.Hooks{} }},
+		{name: "request only", factory: func(context.Context) messages.Hooks { return requestOnly }, wantModel: "requested"},
+		{name: "completion only", factory: func(context.Context) messages.Hooks { return completionOnly }, wantCompletion: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observed, completions = "", nil
+			ctx := t.Context()
+			row := shim.WithLegacyMessagesMeter(shim.Registration{Name: "meter", Enabled: true}, tc.factory)
+			chain := shim.Registry{row}.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
+			if _, got, err := chain.RunRequest(ctx, "", nil, []byte(request)); err != nil || string(got) != request || observed != tc.wantModel {
+				t.Fatalf("request = %q, %v; observed %q", got, err, observed)
+			}
+			stream := chain.StreamAdapter(ctx, nil)
+			if chain.HasBufferedTransformer() != tc.wantCompletion || (stream != nil) != tc.wantCompletion {
+				t.Fatalf("buffered and SSE participation must match completion observer = %v", tc.wantCompletion)
+			}
+			if got, err := chain.RunBuffered(ctx, []byte(message)); err != nil || string(got) != message {
+				t.Fatalf("buffered = %q, %v", got, err)
+			}
+			if stream != nil {
+				sendMessageFrame(t, stream, "message_start", `{"type":"message_start","message":`+message+`}`)
+				sendMessageFrame(t, stream, "message_stop", `{"type":"message_stop"}`)
+				if !slices.Equal(completions, []usage.Transport{usage.TransportBuffered, usage.TransportSSE}) {
+					t.Fatalf("completions = %v", completions)
+				}
+			}
+		})
+	}
 }
 
 func TestMixedMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {

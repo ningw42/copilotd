@@ -4,11 +4,18 @@ package shim
 // hooks for the other transport, even when one old instance implements both.
 func bridgeHTTP(instance any) hooks {
 	var h hooks
+	if m, ok := instance.(*legacyMessagesMeter); ok {
+		// The legacy type implements both response interfaces even if this
+		// instance has no completion observer. Select only active hooks.
+		if observe := m.hooks.ObserveRequestedModel; observe != nil {
+			h.observeRequest = requestedModelObserver(observe)
+		}
+		if m.hooks.ObserveCompletion == nil {
+			return h
+		}
+	}
 	if t, ok := instance.(RequestTransformer); ok {
 		h.request = t.TransformRequest
-	}
-	if t, ok := instance.(interface{ observeRequestedModel(*string) }); ok {
-		h.observeRequest = requestedModelObserver(t.observeRequestedModel)
 	}
 	if t, ok := instance.(PreludeTransformer); ok {
 		h.prelude = t.TransformPrelude

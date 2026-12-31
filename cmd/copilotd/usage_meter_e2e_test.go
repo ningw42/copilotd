@@ -623,21 +623,7 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 	harness := startUsageMeterServeHarnessWithSyntheticPricing(t, upstream.URL)
 	baseURL := harness.baseURL
 
-	httpRequest, err := http.NewRequest(http.MethodPost, baseURL+"/openai/v1/responses", strings.NewReader(`{"model":"requested-http-model"}`))
-	if err != nil {
-		t.Fatalf("build shared-sink HTTP request: %v", err)
-	}
-	httpRequest.Header.Set("Authorization", "Bearer "+testAPIKey)
-	httpRequest.Header.Set("X-Request-Id", "meter-shared-http-request")
-	httpResponse, err := http.DefaultClient.Do(httpRequest)
-	if err != nil {
-		t.Fatalf("forward shared-sink HTTP response: %v", err)
-	}
-	httpBody, err := io.ReadAll(httpResponse.Body)
-	_ = httpResponse.Body.Close()
-	if err != nil {
-		t.Fatalf("read shared-sink HTTP response: %v", err)
-	}
+	_, httpBody := doUsagePOST(t, t.Context(), baseURL, "/openai/v1/responses", "meter-shared-http-request", `{"model":"requested-http-model"}`)
 	if !bytes.Equal(httpBody, bufferedPayload) {
 		t.Fatalf("shared-sink HTTP body = %q, want exact %q", httpBody, bufferedPayload)
 	}
