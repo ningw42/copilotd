@@ -192,6 +192,7 @@ func TestAnthropicUsageMeterPermanentlyPoisonsMalformedRelevantSequences(t *test
 		{name: "wrong nested object", prefix: []sse.Frame{validStart, anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":{"cache_creation":[]}}`)}},
 		{name: "conflicting starts", prefix: []sse.Frame{validStart, validStart}},
 		{name: "upstream error", prefix: []sse.Frame{validStart, anthropicSSEFrame("error", `{"type":"error","error":{"message":"upstream"}}`)}},
+		{name: "error without data", prefix: []sse.Frame{validStart, {Type: "error", Raw: []byte("event: error\n\n")}}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -214,6 +215,9 @@ func TestAnthropicUsageMeterClearsCandidatesAndKeepsSubmittedSnapshotsImmutable(
 			anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"interrupted","model":"reported"}}`),
 			anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":{"input_tokens":1,"output_tokens":2}}`),
 		)
+		if frames := adapter.Finalize(context.Background()); len(frames) != 0 {
+			t.Fatalf("interrupted stream emitted frames at teardown: %+v", frames)
+		}
 		if turns := sink.snapshot(); len(turns) != 0 {
 			t.Fatalf("interrupted stream recorded Turns: %+v", turns)
 		}

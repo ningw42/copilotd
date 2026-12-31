@@ -12,6 +12,7 @@ import (
 
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/logging"
+	"github.com/ningw42/copilotd/internal/protocol/messages"
 	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim/shimtest"
@@ -638,12 +639,15 @@ func TestWebSocketAdaptersConfiguredZeroDisableMonitoring(t *testing.T) {
 
 func TestDecliningAdaptersArmWatchdogPerRegistration(t *testing.T) {
 	// The fake timer records every arm. No semantic callback runs, so only
-	// timing the adapter itself can produce an arm for these malformed inputs.
+	// timing the adapter itself can produce an arm for these inputs.
 	clock := newFakeMonitorClock()
 	monitor := NewMonitor(slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second, WithClock(clock))
 	unexpected := func(responses.Completion) { t.Fatal("observed malformed completion") }
 	probe := func(name string) Registration {
 		return Registration{Name: name, Enabled: true,
+			Messages: func(context.Context) messages.Hooks {
+				return messages.Hooks{ObserveCompletion: func(messages.Completion) { t.Fatal("observed incomplete message") }}
+			},
 			ResponsesHTTP: func(context.Context) responses.HTTPHooks { return responses.HTTPHooks{ObserveCompletion: unexpected} },
 			ResponsesWS: func(context.Context) responses.WSHooks {
 				return responses.WSHooks{
@@ -664,12 +668,21 @@ func TestDecliningAdaptersArmWatchdogPerRegistration(t *testing.T) {
 			t.Errorf("armed %d times, want once per registration", got)
 		}
 	}
-	const raw = "event: response.completed\ndata: {\n\n"
-	before := clock.armed
-	if got := stream.Transform(ctx, sse.Frame{Type: "response.completed", Raw: []byte(raw)}); len(got) != 1 || string(got[0].Raw) != raw {
-		t.Fatalf("SSE changed: %q", got)
+	checkFrame := func(adapter sse.FrameTransformer, kind, data string) {
+		t.Helper()
+		raw := "event: " + kind + "\ndata: " + data + "\n\n"
+		before := clock.armed
+		if got := adapter.Transform(ctx, sse.Frame{Type: kind, Raw: []byte(raw)}); len(got) != 1 || string(got[0].Raw) != raw {
+			t.Fatalf("SSE changed: %q", got)
+		}
+		checkArms(before)
 	}
-	checkArms(before)
+	checkFrame(stream, "response.completed", "{")
+	msgStream := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx).StreamAdapter(ctx, monitor)
+	checkFrame(msgStream, "content_block_delta", "not JSON")
+	checkFrame(msgStream, "message_start", `{"type":"message_start","message":{"id":"m","model":"reported"}}`)
+	checkFrame(msgStream, "message_delta", "{")
+	checkFrame(msgStream, "message_stop", `{"type":"message_stop"}`)
 	for _, transform := range []MessageTransform{client, server} {
 		before := clock.armed
 		msg := &Message{Kind: MessageText, Data: []byte("{")}
@@ -705,6 +718,9 @@ func TestMixedPostCommitStepsAttributeEachOverrunToItsRegistration(t *testing.T)
 			})
 		}, endpoint.OpenAIResponsesHTTP()),
 		typed,
+		{Name: "slow-messages", Enabled: true, Messages: func(context.Context) messages.Hooks {
+			return messages.Hooks{ObserveCompletion: func(messages.Completion) { clock.Advance(time.Second) }}
+		}},
 		shimtest.WS("legacy-ws", func(context.Context) any { return &monitoredWebSocketHooks{clock: clock} }),
 	}
 	const event = `{"type":"response.completed","response":{"id":"r","status":"completed","model":"m","usage":{"input_tokens":0,"output_tokens":1}}}`
@@ -712,6 +728,12 @@ func TestMixedPostCommitStepsAttributeEachOverrunToItsRegistration(t *testing.T)
 	stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, monitor)
 	stream.Transform(ctx, sse.Frame{Type: "response.completed", Raw: []byte("event: response.completed\ndata: " + event + "\n\n")})
 	assertHookOverrunsAttr(t, httpSummary.Finish(requestsummary.ResponseResult{}), 2)
+	ctx, msgSummary := requestsummary.Begin(t.Context(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
+	msgStream := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx).StreamAdapter(ctx, monitor)
+	const start = `{"type":"message_start","message":{"id":"m","model":"reported","usage":{"input_tokens":1,"output_tokens":2}}}`
+	msgStream.Transform(ctx, sse.Frame{Type: "message_start", Raw: []byte("event: message_start\ndata: " + start + "\n\n")})
+	msgStream.Transform(ctx, sse.Frame{Type: "message_stop", Raw: []byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")})
+	assertHookOverrunsAttr(t, msgSummary.Finish(requestsummary.ResponseResult{}), 1)
 	ctx, wsSummary := requestsummary.Begin(t.Context(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	session := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 	session.WSClientAdapter(ctx, monitor)(ctx, &Message{Kind: MessageText, Data: []byte(`{"type":"response.create","model":"m"}`)})
@@ -719,6 +741,7 @@ func TestMixedPostCommitStepsAttributeEachOverrunToItsRegistration(t *testing.T)
 	assertHookOverrunsAttr(t, wsSummary.Finish(requestsummary.ResponseResult{}), 4)
 	want := []string{
 		"typed:event_transform", "legacy-http:event_transform",
+		"slow-messages:event_transform",
 		"typed:client_message_transform", "legacy-ws:client_message_transform",
 		"legacy-ws:server_message_transform", "typed:server_message_transform",
 	}

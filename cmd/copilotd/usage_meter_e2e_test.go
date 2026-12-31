@@ -1861,6 +1861,11 @@ func TestServeLifecycleAnthropicMalformedErrorAndPrematureStreamsProduceNoUsageR
 }
 
 func TestServeLifecycleDisconnectBeforeAnthropicStopProducesNoUsageRow(t *testing.T) {
+	t.Run("while serving", func(t *testing.T) { checkInterruptedAnthropicStream(t, false) })
+	t.Run("during shutdown", func(t *testing.T) { checkInterruptedAnthropicStream(t, true) })
+}
+
+func checkInterruptedAnthropicStream(t *testing.T, duringShutdown bool) {
 	const partial = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-interrupted\",\"model\":\"reported\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n" +
 		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
 	upstreamCanceled := make(chan struct{})
@@ -1874,8 +1879,8 @@ func TestServeLifecycleDisconnectBeforeAnthropicStopProducesNoUsageRow(t *testin
 		close(upstreamCanceled)
 	}))
 	t.Cleanup(upstream.Close)
-	var logs bytes.Buffer
-	base := newPhase4Logger(t, &logs)
+	logs := newUsageReportLogs()
+	base := newPhase4Logger(t, logs)
 	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, nil)
 	req, err := http.NewRequest(http.MethodPost, harness.baseURL+"/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
 	if err != nil {
@@ -1887,12 +1892,18 @@ func TestServeLifecycleDisconnectBeforeAnthropicStopProducesNoUsageRow(t *testin
 	if err != nil {
 		t.Fatalf("forward response: %v", err)
 	}
+	defer resp.Body.Close()
 	got := make([]byte, len(partial))
 	if _, err := io.ReadFull(resp.Body, got); err != nil {
 		t.Fatalf("read partial stream: %v", err)
 	}
 	if !bytes.Equal(got, []byte(partial)) {
 		t.Fatalf("partial stream = %q, want %q", got, partial)
+	}
+	if duringShutdown {
+		// The observer has both required counts, but no message_stop.
+		harness.run.cancel()
+		logs.await(t, `msg="shutting down"`)
 	}
 	if err := resp.Body.Close(); err != nil {
 		t.Fatalf("disconnect downstream: %v", err)
