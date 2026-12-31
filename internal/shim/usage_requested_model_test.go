@@ -178,12 +178,8 @@ func TestUsageMeterWebSocketIgnoresSyntheticRequestMetadataAndHasNoClientHook(t 
 		t.Fatal("meter installed a WebSocket client-message hook")
 	}
 	server := chain.WSServerAdapter(ctx, nil)
-	for i, kind := range []shim.MessageKind{shim.MessageText, shim.MessageBinary} {
-		data := []byte(`{"type":"response.completed","response":{"id":"reused","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`)
-		message := &shim.Message{Kind: kind, Data: data}
-		if !server(ctx, message) || message.Kind != kind || !bytes.Equal(message.Data, data) || &message.Data[0] != &data[0] {
-			t.Fatalf("WebSocket message changed: %+v", message)
-		}
+	for i := range 2 {
+		observeWSMessage(t, server, []byte(`{"type":"response.completed","response":{"id":"reused","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`))
 		turns := sink.snapshot()
 		if len(turns) != i+1 || turns[i].RequestedModel != nil || turns[i].Model != "reported" || turns[i].TurnIndex != i {
 			t.Fatalf("WebSocket Turns = %+v, want unchanged response-derived metadata with nil requested model", turns)

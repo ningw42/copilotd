@@ -20,7 +20,7 @@ func WithLegacyMessagesMeter(row Registration, factory func(context.Context) mes
 		endpoint.AnthropicMessages(): func(ctx context.Context) any {
 			return &legacyMessagesMeter{hooks: factory(ctx)}
 		},
-	}, nil)
+	})
 }
 
 // legacyMessagesMeter adapts the shared recorder to the old Messages hooks.

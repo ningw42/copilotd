@@ -43,8 +43,20 @@ func enabledOpenAIUsageStream(ctx context.Context, sink usage.Sink) sse.FrameTra
 	return enabledOpenAIUsageHTTP(ctx, sink).StreamAdapter(ctx, nil)
 }
 
-func enabledOpenAIUsageWSServer(ctx context.Context, sink usage.Sink) shim.MessageTransform {
+func enabledOpenAIUsageWSServer(ctx context.Context, sink usage.Sink) *shim.WSServerAdapter {
 	return enabledUsageMeterRegistry(sink).BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
+}
+
+// Reuse the transport buffer immediately after observation. The adapter sees
+// the same bytes for Text and Binary; kind preservation is tested at the pump.
+func observeWSMessage(t *testing.T, server *shim.WSServerAdapter, payload []byte) {
+	t.Helper()
+	input := bytes.Clone(payload)
+	server.Observe(input)
+	if !bytes.Equal(input, payload) {
+		t.Fatalf("WebSocket observation changed %q to %q", payload, input)
+	}
+	clear(input)
 }
 
 func TestOpenAIUsageMeterRecordsRecordedSSECompletionWithoutChangingFrames(t *testing.T) {
@@ -235,16 +247,8 @@ func TestOpenAIUsageMeterRecordsRecordedWebSocketCompletionWithoutChangingMessag
 	constructionCtx := logging.WithRequestID(context.Background(), "websocket-handshake-correlation")
 	adapter := enabledOpenAIUsageWSServer(constructionCtx, sink)
 	before := time.Now()
-	for _, kind := range []shim.MessageKind{shim.MessageText, shim.MessageBinary} {
-		message := &shim.Message{Kind: kind, Data: append([]byte(nil), fixture...)}
-		executionCtx := logging.WithRequestID(context.Background(), "must-not-replace-handshake-correlation")
-
-		if emit := adapter(executionCtx, message); !emit {
-			t.Fatalf("TransformServerMessage(%v) returned emit=false", kind)
-		}
-		if message.Kind != kind || !bytes.Equal(message.Data, fixture) {
-			t.Fatalf("TransformServerMessage(%v) changed Message to kind=%v data=%q", kind, message.Kind, message.Data)
-		}
+	for range 2 {
+		observeWSMessage(t, adapter, fixture)
 	}
 
 	turns := sink.snapshot()
@@ -292,19 +296,8 @@ func TestOpenAIUsageMeterKeepsWebSocketCompletionsSelfContainedAcrossInvalidAndT
 		[]byte(`{"type":"response.completed","response":{"id":"resp-b","model":"reported-b","status":"completed","usage":{"input_tokens":7,"output_tokens":8,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens_details":{"reasoning_tokens":0},"total_tokens":0}}}`),
 		[]byte(`{"type":"response.completed","response":{"id":"resp-b","model":"reported-b-duplicate","status":"completed","service_tier":"fast","usage":{"input_tokens":70,"output_tokens":80}}}`),
 	}
-	for index, payload := range payloads {
-		kind := shim.MessageText
-		if index%2 == 1 {
-			kind = shim.MessageBinary
-		}
-		message := &shim.Message{Kind: kind, Data: append([]byte(nil), payload...)}
-		executionCtx := logging.WithRequestID(context.Background(), "must-not-backfill-missing-construction-correlation")
-		if emit := adapter(executionCtx, message); !emit {
-			t.Fatalf("Message %d returned emit=false", index)
-		}
-		if message.Kind != kind || !bytes.Equal(message.Data, payload) {
-			t.Fatalf("Message %d changed to kind=%v data=%q", index, message.Kind, message.Data)
-		}
+	for _, payload := range payloads {
+		observeWSMessage(t, adapter, payload)
 	}
 
 	turns := sink.snapshot()
@@ -340,10 +333,7 @@ func TestOpenAIUsageMeterAdvancesDuplicateWebSocketSubmissionOrdinalWhenSinkDrop
 	payload := []byte(`{"type":"response.completed","response":{"id":"resp-duplicate","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`)
 
 	for range 2 {
-		message := &shim.Message{Kind: shim.MessageText, Data: append([]byte(nil), payload...)}
-		if emit := adapter(context.Background(), message); !emit || message.Kind != shim.MessageText || !bytes.Equal(message.Data, payload) {
-			t.Fatalf("TransformServerMessage() = emit:%t Message:%+v, want true and exact input", emit, message)
-		}
+		observeWSMessage(t, adapter, payload)
 	}
 
 	turns := sink.kept.snapshot()
@@ -370,11 +360,8 @@ func TestOpenAIUsageMeterHandlesSustainedWebSocketTurnsWithoutHistoryDependence(
 	sink := &lastUsageSink{}
 	adapter := enabledOpenAIUsageWSServer(context.Background(), sink)
 	payload := []byte(`{"type":"response.completed","response":{"id":"resp-repeated","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`)
-	for index := range completions {
-		message := &shim.Message{Kind: shim.MessageBinary, Data: append([]byte(nil), payload...)}
-		if emit := adapter(context.Background(), message); !emit || message.Kind != shim.MessageBinary || !bytes.Equal(message.Data, payload) {
-			t.Fatalf("completion %d did not pass through exactly", index)
-		}
+	for range completions {
+		observeWSMessage(t, adapter, payload)
 	}
 	if sink.calls != completions || sink.last.ResponseID != "resp-repeated" || sink.last.TurnIndex != completions-1 || sink.last.Transport != usage.TransportWebSocket {
 		t.Fatalf("sustained submissions = calls:%d last:%+v", sink.calls, sink.last)
@@ -475,15 +462,13 @@ func TestOpenAIUsageMeterDoesNotAddCrossFieldArithmeticValidation(t *testing.T) 
 type syntheticOpenAITransportCase struct {
 	name      string
 	transport usage.Transport
-	kind      shim.MessageKind
 }
 
 func syntheticOpenAITransportCases() []syntheticOpenAITransportCase {
 	return []syntheticOpenAITransportCase{
 		{name: "buffered", transport: usage.TransportBuffered},
 		{name: "SSE", transport: usage.TransportSSE},
-		{name: "WebSocket text", transport: usage.TransportWebSocket, kind: shim.MessageText},
-		{name: "WebSocket binary", transport: usage.TransportWebSocket, kind: shim.MessageBinary},
+		{name: "WebSocket", transport: usage.TransportWebSocket},
 	}
 }
 
@@ -573,18 +558,8 @@ func TestOpenAIUsageMeterIgnoresEarlierEventTierEvidence(t *testing.T) {
 	t.Run("WebSocket", func(t *testing.T) {
 		sink := &memoryUsageSink{}
 		adapter := enabledOpenAIUsageWSServer(context.Background(), sink)
-		messages := []shim.Message{
-			{Kind: shim.MessageText, Data: []byte(`{"type":"response.created","response":{"service_tier":"priority"}}`)},
-			{Kind: shim.MessageBinary, Data: syntheticOpenAICompletedEvent(syntheticOpenAIResponse(nil))},
-		}
-		for index := range messages {
-			message := &messages[index]
-			wantKind, wantData := message.Kind, bytes.Clone(message.Data)
-			if emit := adapter(context.Background(), message); !emit || message.Kind != wantKind || !bytes.Equal(message.Data, wantData) {
-				t.Fatalf("Message %d changed: emit=%t got=%+v want kind=%v data=%q", index, emit, message, wantKind, wantData)
-			}
-			clear(message.Data)
-		}
+		observeWSMessage(t, adapter, []byte(`{"type":"response.created","response":{"service_tier":"priority"}}`))
+		observeWSMessage(t, adapter, syntheticOpenAICompletedEvent(syntheticOpenAIResponse(nil)))
 		turns := sink.snapshot()
 		if len(turns) != 1 || turns[0].OpenAIServiceTier != nil {
 			t.Fatalf("Turns = %+v, want completion-local unavailable tier", turns)
@@ -648,13 +623,7 @@ func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITr
 	case usage.TransportWebSocket:
 		server := enabledOpenAIUsageWSServer(ctx, sink)
 		observe = func(response []byte) {
-			input := bytes.Clone(syntheticOpenAICompletedEvent(response))
-			message := &shim.Message{Kind: transport.kind, Data: input}
-			want := bytes.Clone(input)
-			if emit := server(ctx, message); !emit || message.Kind != transport.kind || !bytes.Equal(message.Data, want) || &message.Data[0] != &input[0] {
-				t.Fatalf("WebSocket completion changed: emit=%t message=%+v want kind=%v data=%q", emit, message, transport.kind, want)
-			}
-			clear(input)
+			observeWSMessage(t, server, syntheticOpenAICompletedEvent(response))
 		}
 	default:
 		t.Fatalf("unsupported synthetic transport %q", transport.transport)

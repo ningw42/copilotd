@@ -1,7 +1,6 @@
 package shim
 
-// Only unmigrated features and transport probes need discovery. Never install
-// hooks for the other transport, even when one old instance implements both.
+// Only unmigrated HTTP features and transport probes need discovery.
 func bridgeHTTP(instance any) hooks {
 	var h hooks
 	if m, ok := instance.(*legacyMessagesMeter); ok {
@@ -28,17 +27,6 @@ func bridgeHTTP(instance any) hooks {
 	}
 	if t, ok := instance.(StreamFinalizer); ok {
 		h.finalize = t.Finalize
-	}
-	return h
-}
-
-func bridgeWS(instance any) hooks {
-	var h hooks
-	if t, ok := instance.(ClientMessageTransformer); ok {
-		h.client = t.TransformClientMessage
-	}
-	if t, ok := instance.(ServerMessageTransformer); ok {
-		h.server = t.TransformServerMessage
 	}
 	return h
 }

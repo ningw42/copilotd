@@ -195,7 +195,7 @@ func TestServeLifecycleModelOverrideReachesEveryInferenceTransport(t *testing.T)
 					return
 				}
 				wsReceived <- modelOverrideWSMessage{kind: kind, data: string(data)}
-				if err := conn.Write(context.Background(), websocket.MessageText, modelOverrideWebSocketCompletion(n)); err != nil {
+				if err := conn.Write(context.Background(), kind, modelOverrideWebSocketCompletion(n)); err != nil {
 					t.Errorf("write upstream completion %d: %v", n, err)
 					return
 				}
@@ -263,8 +263,8 @@ func TestServeLifecycleModelOverrideReachesEveryInferenceTransport(t *testing.T)
 			t.Fatalf("client Message %d did not reach Copilot", n)
 		}
 		kind, reply, err := conn.Read(ctx)
-		if err != nil || kind != websocket.MessageText || !bytes.Equal(reply, modelOverrideWebSocketCompletion(n)) {
-			t.Fatalf("server Message %d = (%v, %q, %v), want upstream bytes unchanged", n, kind, reply, err)
+		if err != nil || kind != message.kind || !bytes.Equal(reply, modelOverrideWebSocketCompletion(n)) {
+			t.Fatalf("server Message %d = (%v, %q, %v), want %v and upstream bytes unchanged", n, kind, reply, err, message.kind)
 		}
 	}
 	if err := conn.Close(websocket.StatusNormalClosure, "done"); err != nil {
@@ -288,10 +288,14 @@ func TestServeLifecycleModelOverrideReachesEveryInferenceTransport(t *testing.T)
 			t.Errorf("%s Turn: model=%q requested=%+v transport=%q tier=%+v err=%v, want Requested %+v with completion-derived evidence", tc.name, model, requested, transport, serviceTier, err, tc.requested)
 		}
 	}
+	if got := queryUsageCount(t, db, "openai_turn", "request_id = 'model-override-websocket'"); got != len(modelOverrideWebSocketMessages) {
+		t.Errorf("WebSocket Turns = %d, want one per completion", got)
+	}
 	for n := range modelOverrideWebSocketMessages {
 		var model, transport string
 		var requested, serviceTier sql.NullString
-		err := db.QueryRow("SELECT model, requested_model, transport, service_tier FROM openai_turn WHERE response_id=?", fmt.Sprintf("ws-%d", n)).Scan(&model, &requested, &transport, &serviceTier)
+		err := db.QueryRow(`SELECT model, requested_model, transport, service_tier FROM openai_turn
+			WHERE request_id='model-override-websocket' AND turn_index=? AND response_id=?`, n, fmt.Sprintf("ws-%d", n)).Scan(&model, &requested, &transport, &serviceTier)
 		if err != nil || model != "gpt-5.6-sol-reported" || requested.Valid || transport != "websocket" || serviceTier != (sql.NullString{String: "priority", Valid: true}) {
 			t.Errorf("WebSocket Turn ws-%d: model=%q requested=%+v transport=%q tier=%+v err=%v, want unavailable Requested model", n, model, requested, transport, serviceTier, err)
 		}

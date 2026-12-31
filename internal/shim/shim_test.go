@@ -479,22 +479,21 @@ func TestStreamAdapterSelectionAndHoldSemantics(t *testing.T) {
 	}
 }
 
-type monitoredWebSocketHooks struct {
-	clock     *fakeMonitorClock
-	clientCtx context.Context
-	serverCtx context.Context
-}
+const (
+	wsCreation   = `{"type":"response.create","model":"m"}`
+	wsCompletion = `{"type":"response.completed","response":{"id":"r","status":"completed","model":"m","usage":{"input_tokens":0,"output_tokens":1}}}`
+)
 
-func (h *monitoredWebSocketHooks) TransformClientMessage(ctx context.Context, _ *Message) bool {
-	h.clientCtx = ctx
-	h.clock.Advance(time.Second)
-	return true
-}
-
-func (h *monitoredWebSocketHooks) TransformServerMessage(ctx context.Context, _ *Message) bool {
-	h.serverCtx = ctx
-	h.clock.Advance(time.Second)
-	return true
+func wsProbe(name string, invoke func(string)) Registration {
+	return Registration{Name: name, Enabled: true, ResponsesWS: func(context.Context) responses.WSHooks {
+		return responses.WSHooks{
+			RewriteCreationModel: func(string) (string, bool) {
+				invoke("client")
+				return "", false
+			},
+			ObserveCompletion: func(responses.Completion) { invoke("server") },
+		}
+	}}
 }
 
 func TestWebSocketAdaptersMonitorBothDirectionsWithSharedRecorder(t *testing.T) {
@@ -502,23 +501,10 @@ func TestWebSocketAdaptersMonitorBothDirectionsWithSharedRecorder(t *testing.T) 
 	logs := &hookLogRecorder{minimum: slog.LevelDebug}
 	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
 	requestCtx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
-	executionCtx := context.WithValue(context.Background(), struct{ name string }{"context"}, "process-rooted execution")
-	logCtx := context.WithValue(requestCtx, struct{ name string }{"context"}, "correlated response")
-	hooks := &monitoredWebSocketHooks{clock: clock}
-	chain := (Registry{shimtest.WS("both-directions", func(context.Context) any {
-		return hooks
-	})}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(requestCtx)
-
-	if emit := chain.WSClientAdapter(logCtx, monitor)(executionCtx, &Message{}); !emit {
-		t.Fatal("client adapter dropped message")
-	}
-	if emit := chain.WSServerAdapter(logCtx, monitor)(executionCtx, &Message{}); !emit {
-		t.Fatal("server adapter dropped message")
-	}
-
-	if hooks.clientCtx != executionCtx || hooks.serverCtx != executionCtx {
-		t.Fatal("monitor replaced the process-rooted hook execution context")
-	}
+	probe := wsProbe("both-directions", func(string) { clock.Advance(time.Second) })
+	chain := (Registry{probe}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(requestCtx)
+	chain.WSClientAdapter(requestCtx, monitor).RewriteCreationModel(MessageText, []byte(wsCreation))
+	chain.WSServerAdapter(requestCtx, monitor).Observe([]byte(wsCompletion))
 	records := logs.snapshot()
 	if len(records) != 4 {
 		t.Fatalf("WebSocket overrun records = %d, want two pairs", len(records))
@@ -533,21 +519,11 @@ func TestWebSocketAdaptersMonitorBothDirectionsWithSharedRecorder(t *testing.T) 
 	assertHookOverrunsAttr(t, publication, 2)
 }
 
-type blockingWebSocketHooks struct {
-	entered chan string
-	release chan struct{}
-}
-
-func (h *blockingWebSocketHooks) TransformClientMessage(context.Context, *Message) bool {
-	h.entered <- "client"
-	<-h.release
-	return true
-}
-
-func (h *blockingWebSocketHooks) TransformServerMessage(context.Context, *Message) bool {
-	h.entered <- "server"
-	<-h.release
-	return true
+func blockingWSProbe(entered chan<- string, release <-chan struct{}) Registration {
+	return wsProbe("blocking", func(direction string) {
+		entered <- direction
+		<-release
+	})
 }
 
 func TestWebSocketDirectionsCountConcurrentOverrunsOnSharedRecorder(t *testing.T) {
@@ -555,10 +531,8 @@ func TestWebSocketDirectionsCountConcurrentOverrunsOnSharedRecorder(t *testing.T
 	logs := &hookLogRecorder{minimum: slog.LevelDebug}
 	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
 	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
-	hooks := &blockingWebSocketHooks{entered: make(chan string, 2), release: make(chan struct{})}
-	chain := (Registry{shimtest.WS("concurrent-directions", func(context.Context) any {
-		return hooks
-	})}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
+	entered, release := make(chan string, 2), make(chan struct{})
+	chain := (Registry{blockingWSProbe(entered, release)}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 	client := chain.WSClientAdapter(ctx, monitor)
 	server := chain.WSServerAdapter(ctx, monitor)
 
@@ -566,16 +540,17 @@ func TestWebSocketDirectionsCountConcurrentOverrunsOnSharedRecorder(t *testing.T
 	calls.Add(2)
 	go func() {
 		defer calls.Done()
-		client(context.Background(), &Message{})
+		client.RewriteCreationModel(MessageText, []byte(wsCreation))
 	}()
 	go func() {
 		defer calls.Done()
-		server(context.Background(), &Message{})
+		server.Observe([]byte(wsCompletion))
 	}()
-	<-hooks.entered
-	<-hooks.entered
+	if first, second := <-entered, <-entered; first == second {
+		t.Errorf("both probes ran in %s direction", first)
+	}
 	clock.Advance(time.Second)
-	close(hooks.release)
+	close(release)
 	calls.Wait()
 	publication := summary.Finish(requestsummary.ResponseResult{})
 
@@ -590,21 +565,19 @@ func TestWebSocketAdapterContinuesMonitoringAfterServerDrain(t *testing.T) {
 	logs := &hookLogRecorder{minimum: slog.LevelDebug}
 	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
 	requestCtx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
-	drainCtx, startDrain := context.WithCancel(context.Background())
-	hooks := &blockingWebSocketHooks{entered: make(chan string, 1), release: make(chan struct{})}
-	chain := (Registry{shimtest.WS("draining-websocket", func(context.Context) any {
-		return hooks
-	})}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(requestCtx)
-	adapter := chain.WSClientAdapter(requestCtx, monitor)
+	drainCtx, startDrain := context.WithCancel(requestCtx)
+	entered, release := make(chan string, 1), make(chan struct{})
+	chain := (Registry{blockingWSProbe(entered, release)}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(requestCtx)
+	adapter := chain.WSClientAdapter(drainCtx, monitor)
 	done := make(chan struct{})
 	go func() {
-		adapter(drainCtx, &Message{})
+		adapter.RewriteCreationModel(MessageText, []byte(wsCreation))
 		close(done)
 	}()
-	<-hooks.entered
+	<-entered
 	startDrain()
 	clock.Advance(time.Second)
-	close(hooks.release)
+	close(release)
 	<-done
 
 	records := logs.snapshot()
@@ -619,14 +592,13 @@ func TestWebSocketAdaptersConfiguredZeroDisableMonitoring(t *testing.T) {
 	logs := &hookLogRecorder{minimum: slog.LevelDebug}
 	monitor := NewMonitor(slog.New(logs), 0, WithClock(clock))
 	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
-	hooks := &monitoredWebSocketHooks{clock: clock}
-	chain := (Registry{shimtest.WS("disabled-monitoring", func(context.Context) any {
-		return hooks
-	})}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
-
-	if !chain.WSClientAdapter(ctx, monitor)(context.Background(), &Message{}) ||
-		!chain.WSServerAdapter(ctx, monitor)(context.Background(), &Message{}) {
-		t.Fatal("disabled monitoring changed WebSocket emission")
+	var calls int
+	probe := wsProbe("disabled-monitoring", func(string) { calls++; clock.Advance(time.Second) })
+	chain := (Registry{probe}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
+	chain.WSClientAdapter(ctx, monitor).RewriteCreationModel(MessageText, []byte(wsCreation))
+	chain.WSServerAdapter(ctx, monitor).Observe([]byte(wsCompletion))
+	if calls != 2 {
+		t.Fatalf("disabled monitoring ran %d callbacks, want 2", calls)
 	}
 	publication := summary.Finish(requestsummary.ResponseResult{})
 
@@ -670,32 +642,26 @@ func TestDecliningAdaptersArmWatchdogPerRegistration(t *testing.T) {
 		t.Fatalf("SSE changed: %q", got)
 	}
 	checkArms(before)
-	for _, transform := range []MessageTransform{client, server} {
+	for _, kind := range []MessageKind{MessageText, MessageBinary} {
 		before := clock.armed
-		msg := &Message{Kind: MessageText, Data: []byte("{")}
-		if !transform(ctx, msg) || msg.Kind != MessageText || string(msg.Data) != "{" {
-			t.Fatalf("Message changed: %+v", msg)
+		if got := client.RewriteCreationModel(kind, []byte("{")); string(got) != "{" {
+			t.Fatalf("Message changed: %q", got)
 		}
 		checkArms(before)
 	}
+	before = clock.armed
+	server.Observe([]byte("{"))
+	checkArms(before)
 }
 
 func TestMixedPostCommitStepsAttributeEachOverrunToItsRegistration(t *testing.T) {
 	clock := newFakeMonitorClock()
 	logs := &hookLogRecorder{}
 	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
-	slow := func(responses.Completion) { clock.Advance(time.Second) }
-	typed := Registration{Name: "typed", Enabled: true,
-		ResponsesHTTP: func(context.Context) responses.HTTPHooks { return responses.HTTPHooks{ObserveCompletion: slow} },
-		ResponsesWS: func(context.Context) responses.WSHooks {
-			return responses.WSHooks{
-				RewriteCreationModel: func(model string) (string, bool) {
-					clock.Advance(time.Second)
-					return model, false
-				},
-				ObserveCompletion: slow,
-			}
-		},
+	slow := func(string) { clock.Advance(time.Second) }
+	typed := wsProbe("typed", slow)
+	typed.ResponsesHTTP = func(context.Context) responses.HTTPHooks {
+		return responses.HTTPHooks{ObserveCompletion: func(responses.Completion) { clock.Advance(time.Second) }}
 	}
 	registry := Registry{
 		shimtest.HTTP("legacy-http", func(context.Context) any {
@@ -705,22 +671,21 @@ func TestMixedPostCommitStepsAttributeEachOverrunToItsRegistration(t *testing.T)
 			})
 		}, endpoint.OpenAIResponsesHTTP()),
 		typed,
-		shimtest.WS("legacy-ws", func(context.Context) any { return &monitoredWebSocketHooks{clock: clock} }),
+		wsProbe("inner-ws", slow),
 	}
-	const event = `{"type":"response.completed","response":{"id":"r","status":"completed","model":"m","usage":{"input_tokens":0,"output_tokens":1}}}`
 	ctx, httpSummary := requestsummary.Begin(t.Context(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, monitor)
-	stream.Transform(ctx, sse.Frame{Type: "response.completed", Raw: []byte("event: response.completed\ndata: " + event + "\n\n")})
+	stream.Transform(ctx, sse.Frame{Type: "response.completed", Raw: []byte("event: response.completed\ndata: " + wsCompletion + "\n\n")})
 	assertHookOverrunsAttr(t, httpSummary.Finish(requestsummary.ResponseResult{}), 2)
 	ctx, wsSummary := requestsummary.Begin(t.Context(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	session := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
-	session.WSClientAdapter(ctx, monitor)(ctx, &Message{Kind: MessageText, Data: []byte(`{"type":"response.create","model":"m"}`)})
-	session.WSServerAdapter(ctx, monitor)(ctx, &Message{Kind: MessageBinary, Data: []byte(event)})
+	session.WSClientAdapter(ctx, monitor).RewriteCreationModel(MessageText, []byte(wsCreation))
+	session.WSServerAdapter(ctx, monitor).Observe([]byte(wsCompletion))
 	assertHookOverrunsAttr(t, wsSummary.Finish(requestsummary.ResponseResult{}), 4)
 	want := []string{
 		"typed:event_transform", "legacy-http:event_transform",
-		"typed:client_message_transform", "legacy-ws:client_message_transform",
-		"legacy-ws:server_message_transform", "typed:server_message_transform",
+		"typed:client_message_transform", "inner-ws:client_message_transform",
+		"inner-ws:server_message_transform", "typed:server_message_transform",
 	}
 	records := logs.snapshot()
 	if len(records) != 2*len(want) {

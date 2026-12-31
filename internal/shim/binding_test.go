@@ -200,10 +200,10 @@ func TestOrderedCreationRewritesReadCurrentMessageOnce(t *testing.T) {
 			}
 			ctx := t.Context()
 			client := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSClientAdapter(ctx, nil)
-			msg := &shim.Message{Kind: shim.MessageText, Data: []byte(creation)}
+			got := client.RewriteCreationModel(shim.MessageText, []byte(creation))
 			want := `{"type":"response.create","model":"` + tc.want + `"}`
-			if !client(ctx, msg) || msg.Kind != shim.MessageText || string(msg.Data) != want || !slices.Equal(seen, []string{tc.seen}) {
-				t.Errorf("got %v %q, saw %v, want Text %q and one lookup of %q", msg.Kind, msg.Data, seen, want, tc.seen)
+			if string(got) != want || !slices.Equal(seen, []string{tc.seen}) {
+				t.Errorf("got %q, saw %v, want %q and one lookup of %q", got, seen, want, tc.seen)
 			}
 		})
 	}
@@ -342,10 +342,7 @@ func TestResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 				}
 			case usage.TransportWebSocket:
 				server := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
-				msg := &shim.Message{Kind: shim.MessageBinary, Data: []byte(event)}
-				if !server(ctx, msg) || msg.Kind != shim.MessageBinary || string(msg.Data) != event {
-					t.Fatalf("Message = %+v", msg)
-				}
+				observeWSMessage(t, server, []byte(event))
 			}
 			native, ok := recorded.Usage.(usage.OpenAIUsage)
 			if !slices.Equal(order, want) || recorded.Transport != transport || recorded.OpenAIServiceTier == nil || *recorded.OpenAIServiceTier != "default" ||
@@ -405,20 +402,16 @@ func TestMessagesObserversKeepRequestAndStreamStatePerInstance(t *testing.T) {
 }
 
 func TestReplacingOneSlotDoesNotRunItsBridgeOrDisplaceAnotherBinding(t *testing.T) {
-	// Simulate migrating only the HTTP binding of a legacy registration.
 	legacyHTTP := func(context.Context) any {
 		t.Fatal("constructed a legacy instance despite a typed HTTP factory")
 		return nil
 	}
-	legacyWS := func(context.Context) any {
-		return clientMessageTransformFunc(func(_ context.Context, msg *shim.Message) bool {
-			msg.Data = []byte(`{"type":"response.create","model":"legacy"}`)
-			return true
-		})
-	}
 	row := binding.Bridge(shim.Registration{Name: "probe", Enabled: true}, map[endpoint.HTTPForward]binding.Factory[any]{
 		endpoint.OpenAIResponsesHTTP(): legacyHTTP,
-	}, legacyWS)
+	})
+	row.ResponsesWS = func(context.Context) responses.WSHooks {
+		return responses.WSHooks{RewriteCreationModel: func(model string) (string, bool) { return "ws", model == "a" }}
+	}
 	row.ResponsesHTTP = func(context.Context) responses.HTTPHooks {
 		return responses.HTTPHooks{RewriteRequestModel: func(model string) (string, bool) { return "typed", model == "a" }}
 	}
@@ -429,8 +422,8 @@ func TestReplacingOneSlotDoesNotRunItsBridgeOrDisplaceAnotherBinding(t *testing.
 		t.Fatalf("HTTP: got %s, %v", got, err)
 	}
 	client := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSClientAdapter(ctx, nil)
-	msg := &shim.Message{Kind: shim.MessageText, Data: []byte(`{"type":"response.create","model":"a"}`)}
-	if client == nil || !client(ctx, msg) || string(msg.Data) != `{"type":"response.create","model":"legacy"}` {
-		t.Fatalf("WebSocket: got %s", msg.Data)
+	got := client.RewriteCreationModel(shim.MessageText, []byte(`{"type":"response.create","model":"a"}`))
+	if string(got) != `{"type":"response.create","model":"ws"}` {
+		t.Fatalf("WebSocket: got %s", got)
 	}
 }

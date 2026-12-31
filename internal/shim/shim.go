@@ -7,8 +7,8 @@ package shim
 import (
 	"context"
 	"net/http"
-	"slices"
 
+	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/sse"
 )
@@ -35,21 +35,6 @@ type Body struct {
 	Bytes []byte
 }
 
-// MessageKind is the transport-neutral WebSocket message kind.
-type MessageKind int
-
-const (
-	MessageText MessageKind = iota
-	MessageBinary
-)
-
-// Message carries one mutable, reassembled WebSocket message. A transformer
-// mutates Kind and/or Data in place.
-type Message struct {
-	Kind MessageKind
-	Data []byte
-}
-
 // RequestTransformer transforms one inbound request before forwarding.
 // Implementations should include a compile-time guard such as:
 //
@@ -67,24 +52,6 @@ type PreludeTransformer interface {
 type BufferedTransformer interface {
 	TransformBuffered(context.Context, *Body) error
 }
-
-// ClientMessageTransformer transforms one client-to-upstream WebSocket
-// message. It runs synchronously and must be prompt and non-blocking. Return
-// emit=false to drop the message. A transformer that cannot interpret a message
-// declines by leaving it unchanged and returning emit=true.
-type ClientMessageTransformer interface {
-	TransformClientMessage(context.Context, *Message) (emit bool)
-}
-
-// ServerMessageTransformer transforms one upstream-to-client WebSocket
-// message under the same rules as ClientMessageTransformer.
-type ServerMessageTransformer interface {
-	TransformServerMessage(context.Context, *Message) (emit bool)
-}
-
-// MessageTransform folds the enabled directional hooks for one direction into
-// one call. Nil means no shim participates in that direction.
-type MessageTransform func(context.Context, *Message) (emit bool)
 
 // EventTransformer transforms one upstream SSE frame into zero or more frames.
 // It runs synchronously in the SSE pump and must be prompt and non-blocking
@@ -113,7 +80,7 @@ type hooks struct {
 	buffered       func(context.Context, *Body) error
 	event          func(context.Context, sse.Frame) []sse.Frame
 	finalize       func(context.Context) []sse.Frame
-	client, server MessageTransform
+	ws             responses.WSHooks
 }
 
 type namedInstance struct {
@@ -199,50 +166,6 @@ func (c *Chain) StreamAdapter(logCtx context.Context, monitor *Monitor) sse.Fram
 	return &sseAdapter{
 		instances: streamInstances,
 		watchdog:  monitor.NewWatchdog(logCtx, c.overruns),
-	}
-}
-
-// WSClientAdapter runs client hooks in registration order.
-func (c *Chain) WSClientAdapter(logCtx context.Context, monitor *Monitor) MessageTransform {
-	return c.messageAdapter(logCtx, monitor, hookClientMessageTransform)
-}
-
-// WSServerAdapter runs server hooks in reverse registration order.
-func (c *Chain) WSServerAdapter(logCtx context.Context, monitor *Monitor) MessageTransform {
-	return c.messageAdapter(logCtx, monitor, hookServerMessageTransform)
-}
-
-func (c *Chain) messageAdapter(logCtx context.Context, monitor *Monitor, role hookRole) MessageTransform {
-	type participant struct {
-		name      string
-		transform MessageTransform
-	}
-	var participants []participant
-	for _, step := range c.instances {
-		transform := step.client
-		if role == hookServerMessageTransform {
-			transform = step.server
-		}
-		if transform != nil {
-			participants = append(participants, participant{step.name, transform})
-		}
-	}
-	if len(participants) == 0 {
-		return nil
-	}
-	if role == hookServerMessageTransform {
-		slices.Reverse(participants)
-	}
-	watchdog := monitor.NewWatchdog(logCtx, c.overruns)
-	return func(ctx context.Context, message *Message) bool {
-		for _, p := range participants {
-			var emit bool
-			watchdog.Invoke(p.name, role, func() { emit = p.transform(ctx, message) })
-			if !emit {
-				return false
-			}
-		}
-		return true
 	}
 }
 

@@ -189,19 +189,19 @@ func TestModelOverrideDeclinesUninterpretableRequestsByPassthrough(t *testing.T)
 	}
 }
 
-func overrideWSClient(t *testing.T, rules map[string]string, monitor *shim.Monitor) shim.MessageTransform {
+func overrideWSClient(t *testing.T, rules map[string]string, monitor *shim.Monitor) *shim.WSClientAdapter {
 	t.Helper()
 	registry := enableOnly(t, shimregistry.Canonical(nil, rules), "model-override")
 	chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(t.Context())
-	transform := chain.WSClientAdapter(t.Context(), monitor)
-	if transform == nil {
+	client := chain.WSClientAdapter(t.Context(), monitor)
+	if client == nil {
 		t.Fatal("enabled Model override did not participate in client Messages")
 	}
-	return transform
+	return client
 }
 
 func TestModelOverrideRewritesEachResponseCreateTextMessageIndependently(t *testing.T) {
-	transform := overrideWSClient(t, map[string]string{"A": "B", "B": "C"}, nil)
+	client := overrideWSClient(t, map[string]string{"A": "B", "B": "C"}, nil)
 	// One session's Messages in order: each is interpreted independently, so a
 	// later Message without a model is never given one.
 	for _, tc := range []struct {
@@ -227,12 +227,8 @@ func TestModelOverrideRewritesEachResponseCreateTextMessageIndependently(t *test
 		{name: "binary Message", kind: shim.MessageBinary, data: `{"type":"response.create","model":"A"}`, want: `{"type":"response.create","model":"A"}`},
 		{name: "final response.create", kind: shim.MessageText, data: `{"type":"response.create","model":"A"}`, want: `{"type":"response.create","model":"B"}`},
 	} {
-		message := &shim.Message{Kind: tc.kind, Data: []byte(tc.data)}
-		if emit := transform(context.Background(), message); !emit {
-			t.Errorf("%s: emit = false, want every Message forwarded", tc.name)
-		}
-		if message.Kind != tc.kind || string(message.Data) != tc.want {
-			t.Errorf("%s: Message = (%v, %q), want (%v, %q)", tc.name, message.Kind, message.Data, tc.kind, tc.want)
+		if got := client.RewriteCreationModel(tc.kind, []byte(tc.data)); string(got) != tc.want {
+			t.Errorf("%s: Message = %q, want %q", tc.name, got, tc.want)
 		}
 	}
 }
@@ -327,16 +323,17 @@ func TestModelOverrideChangesNoTrafficWhenDisabledOrEmpty(t *testing.T) {
 	if _, got, err := disabled.RunRequest(context.Background(), "", nil, []byte(body)); err != nil || string(got) != body {
 		t.Errorf("disabled override request = %q, %v, want unchanged", got, err)
 	}
-	if transform := shimregistry.Canonical(nil, map[string]string{"A": "B"}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(context.Background()).WSClientAdapter(context.Background(), nil); transform != nil {
-		t.Error("disabled override installed a client Message transform")
+	ws := shimregistry.Canonical(nil, map[string]string{"A": "B"}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(t.Context())
+	if ws.WSClientAdapter(t.Context(), nil) != nil {
+		t.Error("disabled override installed a client Message adapter")
 	}
 	for _, rules := range []map[string]string{nil, {}} {
 		assertOverride(t, rules, body, body)
-		message := &shim.Message{Kind: shim.MessageText, Data: []byte(`{"type":"response.create","model":"A"}`)}
+		const message = `{"type":"response.create","model":"A"}`
 		monitor, arms := shim.NewCountingMonitor()
-		transform := overrideWSClient(t, rules, monitor)
-		if emit := transform(context.Background(), message); !emit || message.Kind != shim.MessageText || string(message.Data) != `{"type":"response.create","model":"A"}` {
-			t.Errorf("empty-map override Message = (%t, %v, %q), want emitted unchanged", emit, message.Kind, message.Data)
+		client := overrideWSClient(t, rules, monitor)
+		if got := client.RewriteCreationModel(shim.MessageText, []byte(message)); string(got) != message {
+			t.Errorf("empty-map override Message = %q, want unchanged", got)
 		}
 		if got := arms(); got != 1 {
 			t.Errorf("watchdog armed %d times, want one invocation even for empty rules", got)
