@@ -21,14 +21,10 @@
 //     most one valid terminal calendar date, in either order; and
 //  5. an undated Reported stem to a unique dated candidate.
 //
-// The explicit-alias stage is intentionally empty. Neither the observed
-// gpt-5.6-sol-fast/gpt-5.6-sol relationship nor the observed dotted/hyphenated,
-// dated Claude relationship needs an alias: the constrained suffix,
-// normalization, and dated rules explain them. Their evidence is retained in
-// docs/research/2026-09-05-native-usage-shapes.md and
-// docs/research/2026-07-26-anthropic-model-id-aliases.md. Any future alias must
-// add linked source or observational evidence and a literal matcher-interface
-// acceptance case in the same change; aliases are not operator-configurable.
+// The explicit-alias stage is intentionally empty. Add an alias only for a
+// relationship the existing rules cannot explain. Include linked evidence and
+// a literal matcher acceptance case in the same change. Aliases are not
+// operator-configurable.
 //
 // A recognized provider qualifier restricts its namespace. Other prefixes stay
 // in the model bytes. Suffix lookup ranks fewer removals first, then a retained

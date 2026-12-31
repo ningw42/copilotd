@@ -141,11 +141,6 @@ There is no silent UTC or daemon-local fallback. Every successful invocation
 transmits the accepted name; raw HTTP still requires `timezone` (missing is
 400). Traversal/read bounds cover normal filesystem work, not arbitrary stuck
 I/O or an atomic guarantee against concurrent OS reconfiguration.
-Native Linux static-executable isolation covers discovery and embedded loading.
-Policy fixtures and cross-builds are not native runtime certification. The
-[verification guide](docs/verification/usage-reporting.md) describes native image
-observations, separately controlled discovery, embedded-fallback evidence, and
-revision-specific results on #213.
 
 `--model` is an exact, case-sensitive **Reported model** filter, independent of
 Requested model and Catalog aliases. Its value must be non-empty valid UTF-8;
@@ -289,7 +284,7 @@ with `=false`. The former TOML key `shim-responses-item-id-stabilizer-enabled` a
 environment variable `COPILOTD_SHIM_RESPONSES_ITEM_ID_STABILIZER_ENABLED` are
 ignored like other unknown settings. Responses SSE and WebSocket clients now
 receive Copilot's item IDs unchanged, even if they differ between events and
-the terminal snapshot. See [retired ADR-0011](docs/adr/0011-responses-item-id-stabilization-policy.md).
+the terminal snapshot.
 
 | CLI flag (highest precedence) | Environment variable | TOML key | Default (lowest precedence) |
 | --- | --- | --- | --- |

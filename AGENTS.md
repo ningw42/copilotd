@@ -1,29 +1,12 @@
-# Agent instructions
+# Working on copilotd
 
-## Development environment
-
-The Go toolchain is provided by the Nix development shell rather than the host
-environment. Run Go commands through `nix develop`, for example:
-
-- `nix develop -c go test ./...`
-- `nix develop -c go test -race ./... -count=1`
-
-Use `nix fmt` to format the tree and `nix flake check` for the complete local
-verification suite.
-
-## Agent skills
-
-### Issue tracker
-
-Issues are tracked in GitHub Issues; external pull requests are not a triage
-request surface. See `docs/agents/issue-tracker.md`.
-
-### Triage labels
-
-Use the canonical `needs-triage`, `needs-info`, `ready-for-agent`,
-`ready-for-human`, and `wontfix` labels. See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-This is a single-context repository with `CONTEXT.md` and `docs/adr/` at the
-root. See `docs/agents/domain.md`.
+- Run Go through Nix: `nix develop -c go test ./...`. Format with `nix fmt`.
+  `nix flake check` does not run the race detector; run it separately with
+  `nix develop -c go test -race ./... -count=1`.
+- Prefer the Go standard library unless a dependency offers a clear advantage.
+- Start with [CONTEXT.md](CONTEXT.md) for project terms. Read relevant
+  [ADRs](docs/adr/) before changing an area. Flag conflicts explicitly.
+  Record durable human decisions and their rationale in ADRs. Keep other
+  docs to information the source doesn't readily explain.
+- When publishing or triaging work, follow the [GitHub Issues conventions](docs/agents/issue-tracker.md).
+- When updating vendored data, follow the adjacent `PROVENANCE.md`.

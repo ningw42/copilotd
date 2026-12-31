@@ -69,7 +69,7 @@ For Chat Completions in Pi, use `api: "openai-completions"`, a base URL
 such as `http://127.0.0.1:8080/openai/v1`, the copilotd API key, and an explicit
 model ID that accepts `/chat/completions` on Copilot. Chat-only models are not
 added to the OpenAI catalog. This route does not translate Google-native requests
-or support WebSockets. See the [Pi configuration and fixture check](docs/verification/chat-completions.md).
+or support WebSockets. Check `supported_endpoints` in `GET /models` for compatible IDs.
 
 On Responses SSE and WebSocket, copilotd forwards Copilot's item IDs unchanged,
 even if an item's ID changes mid-stream. If you configured the former item-ID
@@ -137,9 +137,6 @@ See [report options and limits](CONFIGURATION.md#usage) and
   bounded counters accompany each component; API keys, GitHub OAuth tokens, and
   Copilot tokens stay out of logs. Counters are not a full exported metrics system.
 
-See the [shim design](docs/design/2026-07-16-phase-3-middleware-framework-design.md)
-and [architecture decisions](docs/adr/) for implementation contracts.
-
 ### State at rest
 
 No database or companion service is required by default. The owner-only GitHub
@@ -165,10 +162,7 @@ for upgrades, backups, retention, and Windows permission caveats.
 - [Automation setup](AUTOMATION_SETUP.md): release notifications to Kura and the
   required repository secret.
 - [Domain glossary](CONTEXT.md): canonical terminology.
-- [Architecture decisions](docs/adr/) and [design documents](docs/design/):
-  rationale and implementation details; historical plans are not a completion checklist.
-- [Verification guide](docs/verification/usage-reporting.md): platform evidence
-  and revision-specific release gates, not guarantees from cross-builds alone.
+- [Architecture decisions](docs/adr/): trade-offs and invariants.
 - [GitHub Issues](https://github.com/ningw42/copilotd/issues): proposed and planned work.
 
 The Go toolchain comes from the Nix development shell (Linux x86-64 and macOS arm64):
@@ -179,3 +173,6 @@ nix develop -c go test -race ./... -count=1
 nix fmt
 nix flake check
 ```
+
+Release checks require the [native jobs and Linux race suite](.github/workflows/test.yml)
+to pass on the same revision. Cross-builds alone do not establish runtime support.
