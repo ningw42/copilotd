@@ -19,6 +19,7 @@ import (
 	"github.com/ningw42/copilotd/internal/config"
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
@@ -533,17 +534,8 @@ func (s *heldComposedBufferedShim) Release() {
 }
 
 func composedOuterBufferedRegistration(name string, transformer shim.BufferedTransformer) func(shim.Registry) shim.Registry {
-	return func(registry shim.Registry) shim.Registry {
-		return append(shim.Registry{{
-			Name:    name,
-			Enabled: true,
-			Scope: func(surface endpoint.Surface, route endpoint.Route) bool {
-				return (surface == endpoint.OpenAI && route == endpoint.RouteOpenAIResponses) ||
-					(surface == endpoint.Anthropic && route == endpoint.RouteAnthropicMessages)
-			},
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any { return transformer },
-		}}, registry...)
-	}
+	return withOuterShim(shimtest.HTTP(name, func(context.Context) any { return transformer },
+		endpoint.AnthropicMessages(), endpoint.OpenAIResponsesHTTP()))
 }
 
 func TestServeLifecycleRetainsBufferedUsageAfterDownstreamOrOuterFailure(t *testing.T) {

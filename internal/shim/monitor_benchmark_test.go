@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ningw42/copilotd/internal/endpoint"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/sse"
 )
 
@@ -31,13 +32,8 @@ var (
 func BenchmarkHookMonitoring(b *testing.B) {
 	ctx := context.Background()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	registry := Registry{{
-		Name:    "benchmark",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return benchmarkPostCommitHooks{}
-		},
-	}}
+	newProbe := func(context.Context) any { return benchmarkPostCommitHooks{} }
+	registry := Registry{shimtest.HTTP("benchmark", newProbe, endpoint.OpenAIResponsesHTTP()), shimtest.WS("ws-benchmark", newProbe)}
 
 	for _, monitoring := range []struct {
 		name      string
@@ -47,7 +43,7 @@ func BenchmarkHookMonitoring(b *testing.B) {
 		{name: "enabled", threshold: time.Hour},
 	} {
 		b.Run("sse_event_transform/"+monitoring.name, func(b *testing.B) {
-			chain := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+			chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 			adapter := chain.StreamAdapter(ctx, NewMonitor(logger, monitoring.threshold))
 			frame := sse.Frame{Type: "response.output_text.delta", Raw: []byte("event: response.output_text.delta\ndata: {}\n\n")}
 			b.ReportAllocs()
@@ -58,7 +54,7 @@ func BenchmarkHookMonitoring(b *testing.B) {
 		})
 
 		b.Run("websocket_client_message/"+monitoring.name, func(b *testing.B) {
-			chain := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+			chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 			adapter := chain.WSClientAdapter(ctx, NewMonitor(logger, monitoring.threshold))
 			message := Message{Kind: MessageText, Data: []byte(`{"type":"response.create"}`)}
 			b.ReportAllocs()
@@ -69,7 +65,7 @@ func BenchmarkHookMonitoring(b *testing.B) {
 		})
 
 		b.Run("websocket_server_message/"+monitoring.name, func(b *testing.B) {
-			chain := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+			chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 			adapter := chain.WSServerAdapter(ctx, NewMonitor(logger, monitoring.threshold))
 			message := Message{Kind: MessageText, Data: []byte(`{"type":"response.output_text.delta"}`)}
 			b.ReportAllocs()

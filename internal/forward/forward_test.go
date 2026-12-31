@@ -25,6 +25,7 @@ import (
 	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/sse"
 	upstreampolicy "github.com/ningw42/copilotd/internal/upstream"
 )
@@ -92,16 +93,7 @@ func TestForwardRequestShimMutationsReachUpstreamAndQueryStaysCoreOwned(t *testi
 	defer upstream.Close()
 
 	instance := &requestMutationShim{}
-	var gotSurface endpoint.Surface
-	var gotRoute endpoint.Route
-	registry := shim.Registry{{
-		Name:    "request-mutation",
-		Enabled: true,
-		New: func(_ context.Context, surface endpoint.Surface, route endpoint.Route) any {
-			gotSurface, gotRoute = surface, route
-			return instance
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("request-mutation", func(context.Context) any { return instance }, ep)}
 	f := newTestForwarder(readyStub(upstream.URL), 5*time.Second, 5*time.Second, 5*time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
 	req := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages?tag=first&escaped=%2f%2F&flag", strings.NewReader(`{"original":true}`))
 	rec := newDeadlineRecorder()
@@ -110,9 +102,6 @@ func TestForwardRequestShimMutationsReachUpstreamAndQueryStaysCoreOwned(t *testi
 
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, want upstream 204", rec.Code)
-	}
-	if gotSurface != endpoint.Anthropic || gotRoute != ep.Upstream() {
-		t.Errorf("shim factory Surface/Route = (%v, %q), want (Anthropic, %q)", gotSurface, gotRoute, ep.Upstream())
 	}
 	if instance.query != "tag=first&escaped=%2f%2F&flag" {
 		t.Errorf("shim Query() = %q, want exact inbound raw query", instance.query)
@@ -142,13 +131,10 @@ func TestForwardRequestShimMutationsReachUpstreamAndQueryStaysCoreOwned(t *testi
 }
 
 func TestGoogleQueryRejectedBeforeBodyLimitAndShimConstruction(t *testing.T) {
-	registry := shim.Registry{{
-		Name: "unexpected", Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			t.Error("constructed a Shim for a rejected query")
-			return nil
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("unexpected", func(context.Context) any {
+		t.Error("constructed a Shim for a rejected query")
+		return nil
+	}, endpoint.GoogleInteractions())}
 	f := newTestForwarder(readyStub("https://upstream.invalid"), time.Second, time.Second, time.Second, 0, 0, 2, 1024, registry)
 	for _, body := range []string{"{}", "larger than the body limit"} {
 		req := httptest.NewRequest(http.MethodPost, "/google/v1/interactions?alt=sse;%6bey=secret", strings.NewReader(body))
@@ -304,13 +290,9 @@ func TestForwardBufferedShimTransformsBodyAndRecomputesContentLength(t *testing.
 			Request: r,
 		}, nil
 	})
-	registry := shim.Registry{{
-		Name:    "buffered",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return instance
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
+		return instance
+	}, endpoint.OpenAIResponsesHTTP())}
 	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
 	rec := newDeadlineRecorder()
 
@@ -388,13 +370,9 @@ func TestForwardBufferedShimSkipsNonIdentityEncodedResponse(t *testing.T) {
 			Request: r,
 		}, nil
 	})
-	registry := shim.Registry{{
-		Name:    "buffered",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return instance
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
+		return instance
+	}, endpoint.OpenAIResponsesHTTP())}
 	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1, registry)
 	rec := newDeadlineRecorder()
 
@@ -427,13 +405,9 @@ func TestForwardBufferedResponseOverCapRendersBeforeCommit(t *testing.T) {
 			Request: r,
 		}, nil
 	})
-	registry := shim.Registry{{
-		Name:    "buffered",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return instance
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
+		return instance
+	}, endpoint.OpenAIResponsesHTTP())}
 	provider := readyStub("https://upstream.invalid")
 	caller := newStubCaller(provider, transport, time.Second, 8, slog.Default())
 	// The inference path must use the cap owned by the shared Caller.
@@ -494,13 +468,9 @@ func TestForwardClientCancelDuringBufferedReadIsSilent(t *testing.T) {
 			Request:    r,
 		}, nil
 	})
-	registry := shim.Registry{{
-		Name:    "buffered",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return &bufferedResponseShim{}
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
+		return &bufferedResponseShim{}
+	}, endpoint.AnthropicMessages())}
 	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
 	ctx, cancel := context.WithCancel(context.Background())
 	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{}`)).WithContext(ctx)
@@ -538,13 +508,9 @@ func TestForwardBufferedReadTimeoutRendersClassifiedGatewayTimeout(t *testing.T)
 			Request:    r,
 		}, nil
 	})
-	registry := shim.Registry{{
-		Name:    "buffered",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return &bufferedResponseShim{}
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
+		return &bufferedResponseShim{}
+	}, endpoint.OpenAIResponsesHTTP())}
 	f := newStubForwarderWithLogger(readyStub("https://upstream.invalid"), transport, 20*time.Millisecond, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, logger, registry)
 	recorder := newDeadlineRecorder()
 
@@ -582,13 +548,9 @@ func TestForwardStartsBufferedReadTimerOnlyAfterResponse(t *testing.T) {
 			Request:    r,
 		}, nil
 	})
-	registry := shim.Registry{{
-		Name:    "buffered",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return instance
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
+		return instance
+	}, endpoint.OpenAIResponsesHTTP())}
 	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, outboundTimeout, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
 	recorder := newDeadlineRecorder()
 
@@ -612,13 +574,9 @@ func TestForwardBufferedShimFailureRendersBeforeCommit(t *testing.T) {
 			Request: r,
 		}, nil
 	})
-	registry := shim.Registry{{
-		Name:    "buffered",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return instance
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
+		return instance
+	}, endpoint.AnthropicMessages())}
 	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
 	rec := newDeadlineRecorder()
 
@@ -679,13 +637,9 @@ func TestForwardPreludeShimCommitsMutationsBeforeBodyOnBothPaths(t *testing.T) {
 					Request: r,
 				}, nil
 			})
-			registry := shim.Registry{{
-				Name:    "prelude-mutation",
-				Enabled: true,
-				New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-					return &preludeMutationShim{}
-				},
-			}}
+			registry := shim.Registry{shimtest.HTTP("prelude-mutation", func(context.Context) any {
+				return &preludeMutationShim{}
+			}, endpoint.AnthropicMessages())}
 			f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
 			rec := newFirstWriteRecorder()
 
@@ -748,13 +702,9 @@ func TestForwardRequestShimRejectionUsesNativeShapeWithoutCallingUpstream(t *tes
 				upstreamCalls++
 				return nil, errors.New("must not be called")
 			})
-			registry := shim.Registry{{
-				Name:    "reject",
-				Enabled: true,
-				New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-					return &rejectingRequestShim{err: tc.err}
-				},
-			}}
+			registry := shim.Registry{shimtest.HTTP("reject", func(context.Context) any {
+				return &rejectingRequestShim{err: tc.err}
+			}, tc.ep)}
 			f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
 			rec := newDeadlineRecorder()
 
@@ -796,13 +746,9 @@ func TestForwardPreludeShimRejectionReplacesUpstreamResponseBeforeCommit(t *test
 			Request:    r,
 		}, nil
 	})
-	registry := shim.Registry{{
-		Name:    "reject-prelude",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return &rejectingPreludeShim{}
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("reject-prelude", func(context.Context) any {
+		return &rejectingPreludeShim{}
+	}, endpoint.OpenAIResponsesHTTP())}
 	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
 	rec := newDeadlineRecorder()
 
@@ -1178,13 +1124,9 @@ func TestForwardUsesConfiguredHookOverrunThresholdAndCorrelatedContext(t *testin
 			Request: r,
 		}, nil
 	})
-	registry := shim.Registry{{
-		Name:    "delayed-event",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return &advancingEventShim{clock: clock, delay: threshold}
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("delayed-event", func(context.Context) any {
+		return &advancingEventShim{clock: clock, delay: threshold}
+	}, endpoint.AnthropicMessages())}
 	var logs bytes.Buffer
 	base, err := logging.NewWithWriter(&logs, config.ServeConfig{LogLevel: "info", LogFormat: "text"})
 	if err != nil {
@@ -1260,13 +1202,9 @@ func TestForwardStreamShimPanicRendersNativeTerminalAndReleasesUpstream(t *testi
 			Request:    r,
 		}, nil
 	})
-	registry := shim.Registry{{
-		Name:    "panicking-event",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return &panickingEventShim{clock: clock, delay: threshold}
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("panicking-event", func(context.Context) any {
+		return &panickingEventShim{clock: clock, delay: threshold}
+	}, endpoint.AnthropicMessages())}
 	var logs bytes.Buffer
 	logger, err := logging.NewWithWriter(&logs, config.ServeConfig{LogLevel: "info", LogFormat: "text"})
 	if err != nil {
@@ -1316,13 +1254,9 @@ func TestForwardSuppressesPostTerminalShimPanicAndRecordsIt(t *testing.T) {
 			Request: r,
 		}, nil
 	})
-	registry := shim.Registry{{
-		Name:    "post-terminal-panic",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return &postTerminalPanickingEventShim{clock: clock, delay: threshold}
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("post-terminal-panic", func(context.Context) any {
+		return &postTerminalPanickingEventShim{clock: clock, delay: threshold}
+	}, endpoint.AnthropicMessages())}
 	var logs bytes.Buffer
 	logger, err := logging.NewWithWriter(&logs, config.ServeConfig{LogLevel: "info", LogFormat: "text"})
 	if err != nil {
@@ -1373,8 +1307,8 @@ func TestForwardComposesHeldFinalizeOutputThroughOuterShim(t *testing.T) {
 		}, nil
 	})
 	registry := shim.Registry{
-		{Name: "outer-prefix", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return &prefixingEventShim{} }},
-		{Name: "inner-hold", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any { return &holdingEventShim{} }},
+		shimtest.HTTP("outer-prefix", func(context.Context) any { return &prefixingEventShim{} }, endpoint.AnthropicMessages()),
+		shimtest.HTTP("inner-hold", func(context.Context) any { return &holdingEventShim{} }, endpoint.AnthropicMessages()),
 	}
 	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
 	req := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
@@ -1410,13 +1344,9 @@ func TestForwardFinalizePanicRendersNativeTerminalAndReleasesUpstream(t *testing
 			Request:    r,
 		}, nil
 	})
-	registry := shim.Registry{{
-		Name:    "finalize-panic",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return &finalizePanickingEventShim{clock: clock, delay: threshold}
-		},
-	}}
+	registry := shim.Registry{shimtest.HTTP("finalize-panic", func(context.Context) any {
+		return &finalizePanickingEventShim{clock: clock, delay: threshold}
+	}, endpoint.AnthropicMessages())}
 	var logs bytes.Buffer
 	logger, err := logging.NewWithWriter(&logs, config.ServeConfig{LogLevel: "info", LogFormat: "text"})
 	if err != nil {
@@ -1944,9 +1874,9 @@ func TestGoogleStreamShimPanic(t *testing.T) {
 		{"after terminal", terminal + trailer, terminal, sse.OutcomeClean, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			registry := shim.Registry{{Name: "panic", Enabled: true, New: func(context.Context, endpoint.Surface, endpoint.Route) any {
+			registry := shim.Registry{shimtest.HTTP("panic", func(context.Context) any {
 				return &postTerminalPanickingEventShim{clock: newManualHookClock()}
-			}}}
+			}, endpoint.GoogleInteractions())}
 			f := googleStreamForwarder(io.NopCloser(strings.NewReader(tc.wire)), registry)
 			ctx, stream := beginStreamPublication(t.Context())
 			rec := newDeadlineRecorder()

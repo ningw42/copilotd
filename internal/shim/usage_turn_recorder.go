@@ -4,9 +4,23 @@ import (
 	"context"
 	"time"
 
+	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/logging"
+	"github.com/ningw42/copilotd/internal/shim/internal/binding"
 	"github.com/ningw42/copilotd/internal/usage"
 )
+
+func usageMeterRegistration(sink usage.Sink) Registration {
+	row := Registration{Name: "usage-meter"}
+	if sink == nil {
+		return row
+	}
+	openAI := func(ctx context.Context) any { return newOpenAIUsageMeter(ctx, sink) }
+	return binding.Bridge(row, map[endpoint.HTTPForward]binding.Factory[any]{
+		endpoint.AnthropicMessages():   func(ctx context.Context) any { return newAnthropicUsageMeter(ctx, sink) },
+		endpoint.OpenAIResponsesHTTP(): openAI,
+	}, openAI)
+}
 
 // turnRecorder owns the immutable metadata shared by the two native Usage
 // meter parsers. Surface-specific validation and accumulation remain with the
@@ -23,25 +37,8 @@ func newTurnRecorder(ctx context.Context, sink usage.Sink) turnRecorder {
 	return turnRecorder{sink: sink, requestID: requestID}
 }
 
-// observeRequest runs once at the innermost request hook. Only the decoded
-// string survives extraction; the request body is never retained or changed.
-func (r *turnRecorder) observeRequest(body []byte) {
-	r.requestedModel = requestedModelFrom(body)
-}
-
-// requestedModelFrom returns the request's unique, losslessly decoded top-level
-// model. Anything else has unknown attribution rather than a guessed or
-// replacement-derived model name.
-func requestedModelFrom(body []byte) *string {
-	modelMember := topLevelMember{name: "model"}
-	if !scanTopLevelMembers(body, &modelMember) {
-		return nil
-	}
-	model, ok := modelMember.uniqueString()
-	if !ok {
-		return nil
-	}
-	return &model
+func (r *turnRecorder) observeRequestedModel(model *string) {
+	r.requestedModel = model
 }
 
 func (r *turnRecorder) record(turn usage.Turn) {

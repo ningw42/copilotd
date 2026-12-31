@@ -27,8 +27,10 @@ import (
 	"github.com/ningw42/copilotd/internal/config"
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/logging"
+	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/server"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/pricing"
@@ -157,11 +159,11 @@ func startUsageMeterServeHarnessWithEdges(t *testing.T, upstreamURL string, base
 		Edges:    serveEdges,
 		Listener: ln,
 		DecorateRegistry: func(registry shim.Registry) shim.Registry {
-			if decorate != nil {
-				registry = decorate(registry)
-			}
 			if name := registry[len(registry)-1].Name; name != "usage-meter" {
 				t.Errorf("last registration = %q, want usage-meter innermost", name)
+			}
+			if decorate != nil {
+				return decorate(registry)
 			}
 			return registry
 		},
@@ -867,16 +869,7 @@ func (s *heldServerMessageShim) Release() {
 }
 
 func withHeldServerMessageShim(held *heldServerMessageShim) func(shim.Registry) shim.Registry {
-	return func(registry shim.Registry) shim.Registry {
-		return append(shim.Registry{{
-			Name:    "hold-after-usage-observation",
-			Enabled: true,
-			Scope: func(surface endpoint.Surface, route endpoint.Route) bool {
-				return surface == endpoint.OpenAI && route == endpoint.RouteOpenAIResponses
-			},
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any { return held },
-		}}, registry...)
-	}
+	return withOuterShim(shimtest.WS("hold-after-usage-observation", func(context.Context) any { return held }))
 }
 
 func TestServeLifecycleRetainsOpenAIWebSocketUsageObservedBeforeDownstreamWriteFailure(t *testing.T) {
@@ -1292,7 +1285,7 @@ func (h blockingForcedDrainWarnHandler) WithGroup(name string) slog.Handler {
 // usageMeterHold holds the server Message carrying marker before the real usage
 // meter observes it; observed closes once that observation has returned.
 type usageMeterHold struct {
-	marker       []byte
+	marker       string
 	entered      chan struct{}
 	release      chan struct{}
 	observed     chan struct{}
@@ -1302,45 +1295,30 @@ type usageMeterHold struct {
 }
 
 func newUsageMeterHold(marker string) *usageMeterHold {
-	return &usageMeterHold{marker: []byte(marker), entered: make(chan struct{}), release: make(chan struct{}), observed: make(chan struct{})}
+	return &usageMeterHold{marker: marker, entered: make(chan struct{}), release: make(chan struct{}), observed: make(chan struct{})}
 }
 
 func (h *usageMeterHold) Release() { h.releaseOnce.Do(func() { close(h.release) }) }
 
-type heldBeforeUsageMeter struct {
-	meter shim.ServerMessageTransformer
-	hold  *usageMeterHold
-}
-
-func (s heldBeforeUsageMeter) TransformServerMessage(ctx context.Context, message *shim.Message) bool {
-	if !bytes.Contains(message.Data, s.hold.marker) {
-		return s.meter.TransformServerMessage(ctx, message)
-	}
-	s.hold.enteredOnce.Do(func() { close(s.hold.entered) })
-	<-s.hold.release
-	defer s.hold.observedOnce.Do(func() { close(s.hold.observed) })
-	return s.meter.TransformServerMessage(ctx, message)
-}
-
-// holdBeforeUsageMeter keeps every configured registration and wraps each
-// WebSocket-capable instance the real usage-meter factory builds. The wrapper
-// exposes only the server-Message hook, so only WebSocket sessions reach it.
+// Two completion probes bracket the real meter in reverse (server) order.
+// Neither probe needs access to the meter factory or raw Message.
 func holdBeforeUsageMeter(hold *usageMeterHold) func(shim.Registry) shim.Registry {
-	return func(registry shim.Registry) shim.Registry {
-		for i := range registry {
-			if registry[i].Name != "usage-meter" {
-				continue
-			}
-			configured := registry[i].New
-			registry[i].New = func(ctx context.Context, surface endpoint.Surface, route endpoint.Route) any {
-				instance := configured(ctx, surface, route)
-				if meter, ok := instance.(shim.ServerMessageTransformer); ok {
-					return heldBeforeUsageMeter{meter: meter, hold: hold}
+	probe := func(name string, onMatch func()) shim.Registration {
+		return shim.Registration{Name: name, Enabled: true, ResponsesWS: func(context.Context) responses.WSHooks {
+			return responses.WSHooks{ObserveCompletion: func(c responses.Completion) {
+				if c.ResponseID == hold.marker {
+					onMatch()
 				}
-				return instance
-			}
-		}
-		return registry
+			}}
+		}}
+	}
+	return func(registry shim.Registry) shim.Registry {
+		before := probe("before-meter", func() {
+			hold.enteredOnce.Do(func() { close(hold.entered) })
+			<-hold.release
+		})
+		after := probe("after-meter", func() { hold.observedOnce.Do(func() { close(hold.observed) }) })
+		return append(append(shim.Registry{after}, registry...), before)
 	}
 }
 
@@ -1585,15 +1563,10 @@ func TestServeLifecycleRetainsOpenAIUsageObservedBeforeOuterShimPanic(t *testing
 	t.Cleanup(upstream.Close)
 	var logs bytes.Buffer
 	base := newPhase4Logger(t, &logs)
-	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, func(registry shim.Registry) shim.Registry {
-		return append(shim.Registry{{
-			Name:    "outer-panic-after-usage",
-			Enabled: true,
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-				return panicOnOpenAICompletion{}
-			},
-		}}, registry...)
-	})
+	probe := shimtest.HTTP("outer-panic-after-usage", func(context.Context) any {
+		return panicOnOpenAICompletion{}
+	}, endpoint.OpenAIResponsesHTTP())
+	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, withOuterShim(probe))
 
 	req, err := http.NewRequest(http.MethodPost, harness.baseURL+"/openai/v1/responses", strings.NewReader(`{"stream":true}`))
 	if err != nil {
@@ -1860,16 +1833,10 @@ func TestServeLifecycleRetainsAnthropicSSEUsageObservedBeforeOuterShimPanic(t *t
 	t.Cleanup(upstream.Close)
 	var logs bytes.Buffer
 	base := newPhase4Logger(t, &logs)
-	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, func(registry shim.Registry) shim.Registry {
-		return append(shim.Registry{{
-			Name:    "outer-panic-after-anthropic-usage",
-			Enabled: true,
-			Scope: func(surface endpoint.Surface, route endpoint.Route) bool {
-				return surface == endpoint.Anthropic && route == endpoint.RouteAnthropicMessages
-			},
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any { return panicOnAnthropicStop{} },
-		}}, registry...)
-	})
+	probe := shimtest.HTTP("outer-panic-after-anthropic-usage", func(context.Context) any {
+		return panicOnAnthropicStop{}
+	}, endpoint.AnthropicMessages())
+	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, withOuterShim(probe))
 	req, err := http.NewRequest(http.MethodPost, harness.baseURL+"/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
 	if err != nil {
 		t.Fatal(err)

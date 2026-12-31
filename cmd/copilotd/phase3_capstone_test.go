@@ -15,6 +15,7 @@ import (
 	"github.com/ningw42/copilotd/internal/config"
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/sse"
 )
 
@@ -199,6 +200,35 @@ func TestPhase3EnabledNopMatchesEmptyChainBufferedEndToEnd(t *testing.T) {
 	}
 }
 
+func TestServedEmptyAndNopBypassBufferingAndReportOnlyConstructedChains(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, phase3BufferedBody)
+	}))
+	t.Cleanup(upstream.Close)
+	for _, nop := range []bool{false, true} {
+		cfg := e2eConfig("gho-phase3")
+		cfg.ShimNopEnabled = nop
+		cfg.MaxBufferedResponseBytes = 1
+		cfg.MaxRequestBytes = 2
+		logs := newUsageReportLogs()
+		base := startPhase3Lifecycle(t, cfg, upstream.URL, newPhase4Logger(t, logs), nil)
+		call := func(body, id string) (int, string, string) {
+			resp, data := doPhase4Request(t, nil, http.MethodPost, base+"/openai/v1/responses", strings.NewReader(body), func(r *http.Request) {
+				r.Header.Set("Authorization", "Bearer "+testAPIKey)
+				r.Header.Set("X-Request-Id", id)
+			})
+			return resp.StatusCode, string(data), logs.await(t, "msg=access", "request_id="+id)
+		}
+		if status, body, line := call("{}", "accepted"); status != 200 || body != phase3BufferedBody || !strings.Contains(line, "hook_overruns=0") {
+			t.Errorf("nop=%v: %d %q %s", nop, status, body, line)
+		}
+		if status, _, line := call("too large", "oversize"); status != 413 || strings.Contains(line, "hook_overruns=") {
+			t.Errorf("nop=%v: rejected before chain: %d %s", nop, status, line)
+		}
+	}
+}
+
 func TestPhase3EnabledNopMatchesEmptyChainStreamingEndToEnd(t *testing.T) {
 	emptyCfg := e2eConfig("gho-phase3")
 	emptyCfg.ShimNopEnabled = false
@@ -267,14 +297,10 @@ func (s *phase3IdentityShim) Finalize(context.Context) []sse.Frame {
 }
 
 func phase3IdentityRegistration(calls *phase3HookCalls) shim.Registration {
-	return shim.Registration{
-		Name:    "phase3-identity-double",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			calls.constructed.Add(1)
-			return &phase3IdentityShim{calls: calls}
-		},
-	}
+	return shimtest.HTTP("phase3-identity-double", func(context.Context) any {
+		calls.constructed.Add(1)
+		return &phase3IdentityShim{calls: calls}
+	}, endpoint.AnthropicMessages())
 }
 
 func TestPhase3IdentityDoublePreservesBufferedRequestAndResponseEndToEnd(t *testing.T) {
@@ -350,13 +376,9 @@ func TestPhase3PostCommitShimPanicStaysOnStreamAndIsWarnedAndRedacted(t *testing
 	t.Cleanup(upstream.Close)
 
 	logOutput := newUsageReportLogs()
-	base := startPhase3Lifecycle(t, e2eConfig("gho-phase3"), upstream.URL, newPhase4Logger(t, logOutput), withOuterShim(shim.Registration{
-		Name:    "phase3-panicking-event",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return &phase3PanickingEventShim{}
-		},
-	}))
+	base := startPhase3Lifecycle(t, e2eConfig("gho-phase3"), upstream.URL, newPhase4Logger(t, logOutput), withOuterShim(shimtest.HTTP("phase3-panicking-event", func(context.Context) any {
+		return &phase3PanickingEventShim{}
+	}, endpoint.AnthropicMessages())))
 
 	req, err := http.NewRequest(http.MethodPost, base+"/anthropic/v1/messages", strings.NewReader(requestSecret))
 	if err != nil {
@@ -405,13 +427,9 @@ func TestPhase3PostTerminalShimPanicIsSuppressedAndRedacted(t *testing.T) {
 	t.Cleanup(upstream.Close)
 
 	logOutput := newUsageReportLogs()
-	base := startPhase3Lifecycle(t, e2eConfig("gho-phase3"), upstream.URL, newPhase4Logger(t, logOutput), withOuterShim(shim.Registration{
-		Name:    "phase3-post-terminal-panic",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return &phase3PostTerminalPanickingShim{}
-		},
-	}))
+	base := startPhase3Lifecycle(t, e2eConfig("gho-phase3"), upstream.URL, newPhase4Logger(t, logOutput), withOuterShim(shimtest.HTTP("phase3-post-terminal-panic", func(context.Context) any {
+		return &phase3PostTerminalPanickingShim{}
+	}, endpoint.AnthropicMessages())))
 
 	req, err := http.NewRequest(http.MethodPost, base+"/anthropic/v1/messages", strings.NewReader(requestSecret))
 	if err != nil {

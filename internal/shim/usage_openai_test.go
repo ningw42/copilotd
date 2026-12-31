@@ -37,13 +37,13 @@ func (s *memoryUsageSink) snapshot() []usage.Turn {
 func enabledOpenAIUsageStream(ctx context.Context, sink usage.Sink) sse.FrameTransformer {
 	registry := CanonicalRegistry(sink, nil)
 	registry[len(registry)-1].Enabled = true
-	return registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses).StreamAdapter(ctx, nil)
+	return registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, nil)
 }
 
 func enabledOpenAIUsageWSServer(ctx context.Context, sink usage.Sink) MessageTransform {
 	registry := CanonicalRegistry(sink, nil)
 	registry[len(registry)-1].Enabled = true
-	return registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses).WSServerAdapter(ctx, nil)
+	return registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
 }
 
 func TestOpenAIUsageMeterRecordsRecordedSSECompletionWithoutChangingFrames(t *testing.T) {
@@ -243,10 +243,9 @@ func TestCanonicalShimsPreserveResponsesItemIDsAndMeterNativeUsage(t *testing.T)
 			for i := range registry {
 				registry[i].Enabled = true
 			}
-			chain := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
 			switch transport {
 			case usage.TransportSSE:
-				stream := chain.StreamAdapter(ctx, nil)
+				stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, nil)
 				for _, event := range events {
 					raw := "event: " + event.name + "\ndata: " + event.payload + "\n\n"
 					got := stream.Transform(ctx, sse.Frame{Type: event.name, Raw: []byte(raw)})
@@ -255,7 +254,7 @@ func TestCanonicalShimsPreserveResponsesItemIDsAndMeterNativeUsage(t *testing.T)
 					}
 				}
 			case usage.TransportWebSocket:
-				server := chain.WSServerAdapter(ctx, nil)
+				server := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
 				for _, event := range events {
 					msg := &Message{Kind: event.kind, Data: []byte(event.payload)}
 					if emit := server(ctx, msg); !emit || msg.Kind != event.kind || string(msg.Data) != event.payload {
@@ -560,72 +559,23 @@ func TestCanonicalRegistryKeepsUsageMeterExactLastWithOpenAIStreamingHooksActive
 	sink := &memoryUsageSink{}
 	withSink := CanonicalRegistry(sink, nil)
 	registration := withSink[len(withSink)-1]
-	if registration.Name != "usage-meter" || registration.Enabled || registration.Scope == nil {
+	if registration.Name != "usage-meter" || registration.Enabled {
 		t.Fatalf("usage registration = %+v", registration)
 	}
-	for _, tc := range []struct {
-		name    string
-		surface endpoint.Surface
-		route   endpoint.Route
-		want    bool
-	}{
-		{name: "Anthropic Messages", surface: endpoint.Anthropic, route: endpoint.RouteAnthropicMessages, want: true},
-		{name: "OpenAI Responses", surface: endpoint.OpenAI, route: endpoint.RouteOpenAIResponses, want: true},
-		{name: "Google Interactions", surface: endpoint.Google, route: endpoint.RouteGoogleInteractions},
-		{name: "OpenAI Chat Completions", surface: endpoint.OpenAI, route: endpoint.RouteOpenAIChatCompletions},
-		{name: "Anthropic count tokens", surface: endpoint.Anthropic, route: endpoint.RouteAnthropicCountTokens},
-		{name: "Anthropic catalog source", surface: endpoint.Anthropic, route: endpoint.RouteModels},
-		{name: "Anthropic with Responses route", surface: endpoint.Anthropic, route: endpoint.RouteOpenAIResponses},
-		{name: "OpenAI with Messages route", surface: endpoint.OpenAI, route: endpoint.RouteAnthropicMessages},
-		{name: "OpenAI catalog source", surface: endpoint.OpenAI, route: endpoint.RouteModels},
-		{name: "GitHub Copilot support", surface: endpoint.GitHubCopilot, route: endpoint.RouteModels},
-		{name: "GitHub Copilot with Responses route", surface: endpoint.GitHubCopilot, route: endpoint.RouteOpenAIResponses},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := registration.Scope(tc.surface, tc.route); got != tc.want {
-				t.Errorf("Scope(%q, %q) = %t, want %t", tc.surface, tc.route, got, tc.want)
+	ctx := t.Context()
+	for hasSink, registry := range map[bool]Registry{false: withoutSink, true: withSink} {
+		registry[len(registry)-1].Enabled = true
+		for _, ep := range []endpoint.HTTPForward{endpoint.AnthropicMessages(), endpoint.OpenAIResponsesHTTP(), endpoint.AnthropicCountTokens(), endpoint.OpenAIChatCompletions(), endpoint.GoogleInteractions()} {
+			chain := registry.BindHTTP(ep).NewChain(ctx)
+			want := hasSink && (ep == endpoint.AnthropicMessages() || ep == endpoint.OpenAIResponsesHTTP())
+			if chain.HasBufferedTransformer() != want || (chain.StreamAdapter(ctx, nil) != nil) != want || chain.WSServerAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil {
+				t.Errorf("%s: want buffered and SSE only = %v", ep.Upstream(), want)
 			}
-			if !tc.want {
-				if instance := registration.New(t.Context(), tc.surface, tc.route); instance != nil {
-					t.Errorf("factory constructed %T outside Usage meter scope", instance)
-				}
-			}
-		})
-	}
-
-	instances := []struct {
-		name    string
-		value   any
-		wantSSE bool
-		wantWS  bool
-	}{
-		{name: "Anthropic adds SSE without WebSocket", value: registration.New(context.Background(), endpoint.Anthropic, endpoint.RouteAnthropicMessages), wantSSE: true},
-		{name: "OpenAI adds SSE and WebSocket", value: registration.New(context.Background(), endpoint.OpenAI, endpoint.RouteOpenAIResponses), wantSSE: true, wantWS: true},
-	}
-	for _, instance := range instances {
-		t.Run(instance.name, func(t *testing.T) {
-			if _, ok := instance.value.(RequestTransformer); !ok {
-				t.Fatalf("usage-meter instance = %T, want RequestTransformer", instance.value)
-			}
-			if _, ok := instance.value.(BufferedTransformer); !ok {
-				t.Fatalf("usage-meter instance = %T, want BufferedTransformer", instance.value)
-			}
-			if _, ok := instance.value.(EventTransformer); ok != instance.wantSSE {
-				t.Fatalf("usage-meter instance %T EventTransformer = %t, want %t", instance.value, ok, instance.wantSSE)
-			}
-			if _, ok := instance.value.(ServerMessageTransformer); ok != instance.wantWS {
-				t.Fatalf("usage-meter instance %T ServerMessageTransformer = %t, want %t", instance.value, ok, instance.wantWS)
-			}
-			if _, ok := instance.value.(ClientMessageTransformer); ok {
-				t.Fatalf("usage-meter instance = %T, must not install client-message hooks", instance.value)
-			}
-			if _, ok := instance.value.(StreamFinalizer); ok {
-				t.Fatalf("usage-meter instance = %T, must not install finalizers", instance.value)
-			}
-			if _, ok := instance.value.(PreludeTransformer); ok {
-				t.Fatalf("usage-meter instance = %T, must not install Prelude hooks", instance.value)
-			}
-		})
+		}
+		chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
+		if chain.HasBufferedTransformer() || chain.StreamAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil || (chain.WSServerAdapter(ctx, nil) != nil) != hasSink {
+			t.Errorf("WebSocket: want server hook only = %v", hasSink)
+		}
 	}
 }
 
@@ -684,7 +634,7 @@ func TestOpenAIUsageMeterServiceTierEvidenceMatrixAcrossTransports(t *testing.T)
 			response := syntheticOpenAIResponse(tc.members)
 			for _, transport := range syntheticOpenAITransportCases() {
 				t.Run(transport.name, func(t *testing.T) {
-					turn := observeSyntheticOpenAICompletions(t, transport, response)[0]
+					turn := observeSyntheticOpenAICompletions(t, transport, 1, response)[0]
 					if !reflect.DeepEqual(turn.OpenAIServiceTier, tc.want) {
 						t.Errorf("OpenAIServiceTier = %v, want %v", turn.OpenAIServiceTier, tc.want)
 					}
@@ -756,7 +706,7 @@ func TestOpenAIUsageMeterOwnsTierEvidenceAcrossInputReuseAndLaterCompletions(t *
 	second := syntheticOpenAIResponse(nil)
 	for _, transport := range syntheticOpenAITransportCases() {
 		t.Run(transport.name, func(t *testing.T) {
-			turns := observeSyntheticOpenAICompletions(t, transport, first, second)
+			turns := observeSyntheticOpenAICompletions(t, transport, 2, first, second)
 			if len(turns) != 2 || turns[0].OpenAIServiceTier == nil || *turns[0].OpenAIServiceTier != "priority" ||
 				turns[1].OpenAIServiceTier != nil || turns[0].TurnIndex != 0 || turns[1].TurnIndex != 1 {
 				t.Fatalf("immutable completion evidence = %+v", turns)
@@ -775,7 +725,7 @@ func syntheticOpenAICompletedEvent(response []byte) []byte {
 	return append(payload, '}')
 }
 
-func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITransportCase, responses ...[]byte) []usage.Turn {
+func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITransportCase, wantTurns int, responses ...[]byte) []usage.Turn {
 	t.Helper()
 	sink := &memoryUsageSink{}
 	ctx := context.Background()
@@ -784,7 +734,7 @@ func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITr
 	case usage.TransportBuffered:
 		registry := CanonicalRegistry(sink, nil)
 		registry[len(registry)-1].Enabled = true
-		chain := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+		chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 		observe = func(response []byte) {
 			input, want := bytes.Clone(response), bytes.Clone(response)
 			got, err := chain.RunBuffered(ctx, input)
@@ -799,7 +749,7 @@ func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITr
 			payload := syntheticOpenAICompletedEvent(response)
 			frame := sse.Frame{Type: "response.completed", Raw: append(append([]byte("event: response.completed\ndata: "), payload...), '\n', '\n')}
 			want := sse.Frame{Type: frame.Type, Raw: bytes.Clone(frame.Raw)}
-			if got := stream.Transform(ctx, frame); !reflect.DeepEqual(got, []sse.Frame{want}) {
+			if got := stream.Transform(ctx, frame); !reflect.DeepEqual(got, []sse.Frame{want}) || &got[0].Raw[0] != &frame.Raw[0] {
 				t.Fatalf("SSE completion changed: got=%#v want=%#v", got, want)
 			}
 			clear(frame.Raw)
@@ -825,8 +775,8 @@ func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITr
 	}
 
 	turns := sink.snapshot()
-	if len(turns) != len(responses) {
-		t.Fatalf("Turns = %+v, want %d", turns, len(responses))
+	if len(turns) != wantTurns {
+		t.Fatalf("Turns = %+v, want %d", turns, wantTurns)
 	}
 	for index, turn := range turns {
 		if turn.Transport != transport.transport || turn.TurnIndex != index {

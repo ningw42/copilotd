@@ -95,7 +95,7 @@ func TestConfiguredShimRegistrySuppliesModelOverrides(t *testing.T) {
 				ShimModelOverrideEnabled: tc.enabled,
 				ModelOverrides:           map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast"},
 			}, nil)
-			chain := registry.NewChain(context.Background(), endpoint.Anthropic, endpoint.RouteAnthropicCountTokens)
+			chain := registry.BindHTTP(endpoint.AnthropicCountTokens()).NewChain(context.Background())
 			_, got, err := chain.RunRequest(context.Background(), "", http.Header{}, []byte(`{"model":"gpt-5.6-sol"}`))
 			if err != nil || string(got) != tc.want {
 				t.Errorf("RunRequest() = %q, %v, want %q", got, err, tc.want)

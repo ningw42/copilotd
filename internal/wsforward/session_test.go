@@ -22,6 +22,7 @@ import (
 	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 )
 
 func TestProxyAppliesClientMessageShimAndPreservesKinds(t *testing.T) {
@@ -29,16 +30,12 @@ func TestProxyAppliesClientMessageShimAndPreservesKinds(t *testing.T) {
 		kind websocket.MessageType
 		data []byte
 	}, 2)
-	registry := shim.Registry{{
-		Name:    "prefix-client-message",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return clientMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
-				message.Data = append([]byte("shim:"), message.Data...)
-				return true
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("prefix-client-message", func(context.Context) any {
+		return clientMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
+			message.Data = append([]byte("shim:"), message.Data...)
+			return true
+		})
+	})}
 	client, _, cleanup := startSessionWithRegistry(t, 1<<20, time.Second, registry, func(conn *websocket.Conn) {
 		for range 2 {
 			kind, data, err := conn.Read(context.Background())
@@ -82,16 +79,12 @@ func TestMonitoredClientMessagePanicReachesExistingRecoveryBoundary(t *testing.T
 	clock := newWebSocketMonitorClock()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ctx, summary := requestsummary.Begin(context.Background(), telemetryStreamObserver{})
-	chain := (shim.Registry{{
-		Name:    "monitored-panic",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return clientMessageTransformFunc(func(context.Context, *shim.Message) bool {
-				clock.Advance(time.Second)
-				panic("private panic")
-			})
-		},
-	}}).NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
+	chain := (shim.Registry{shimtest.WS("monitored-panic", func(context.Context) any {
+		return clientMessageTransformFunc(func(context.Context, *shim.Message) bool {
+			clock.Advance(time.Second)
+			panic("private panic")
+		})
+	})}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 	adapter := chain.WSClientAdapter(ctx, shim.NewMonitor(logger, time.Second, shim.WithClock(clock)))
 
 	emit, panicked := invokeMessageTransform(context.Background(), adapter, &shim.Message{})
@@ -118,15 +111,11 @@ func TestMonitoredClientMessagePanicReachesExistingRecoveryBoundary(t *testing.T
 func TestProxyClientMessageShimPanicClosesBothSidesWith1011AndRecordsError(t *testing.T) {
 	observed := &recordingWsMetrics{}
 	upstreamClosed := make(chan websocket.StatusCode, 1)
-	registry := shim.Registry{{
-		Name:    "panicking-client-message",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return clientMessageTransformFunc(func(context.Context, *shim.Message) bool {
-				panic("boom")
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("panicking-client-message", func(context.Context) any {
+		return clientMessageTransformFunc(func(context.Context, *shim.Message) bool {
+			panic("boom")
+		})
+	})}
 	client, sessionDone, cleanup := startSessionWithRegistryAndMetrics(t, 1<<20, time.Second, registry, WsMetrics{SessionTerminal: observed}, func(conn *websocket.Conn) {
 		_, _, err := conn.Read(context.Background())
 		upstreamClosed <- websocket.CloseStatus(err)
@@ -163,16 +152,12 @@ func TestProxyClientMessageShimPanicClosesBothSidesWith1011AndRecordsError(t *te
 
 func TestProxyAppliesServerMessageShimWhileClientMessagesStayVerbatim(t *testing.T) {
 	upstreamReceived := make(chan []byte, 1)
-	registry := shim.Registry{{
-		Name:    "prefix-server-message",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return serverMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
-				message.Data = append([]byte("shim:"), message.Data...)
-				return true
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("prefix-server-message", func(context.Context) any {
+		return serverMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
+			message.Data = append([]byte("shim:"), message.Data...)
+			return true
+		})
+	})}
 	client, _, cleanup := startSessionWithRegistry(t, 1<<20, time.Second, registry, func(conn *websocket.Conn) {
 		kind, data, err := conn.Read(context.Background())
 		if err != nil {
@@ -206,15 +191,11 @@ func TestProxyAppliesServerMessageShimWhileClientMessagesStayVerbatim(t *testing
 func TestProxyServerMessageShimPanicClosesBothSidesWith1011AndRecordsError(t *testing.T) {
 	observed := &recordingWsMetrics{}
 	upstreamClosed := make(chan websocket.StatusCode, 1)
-	registry := shim.Registry{{
-		Name:    "panicking-server-message",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return serverMessageTransformFunc(func(context.Context, *shim.Message) bool {
-				panic("boom")
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("panicking-server-message", func(context.Context) any {
+		return serverMessageTransformFunc(func(context.Context, *shim.Message) bool {
+			panic("boom")
+		})
+	})}
 	client, sessionDone, cleanup := startSessionWithRegistryAndMetrics(t, 1<<20, time.Second, registry, WsMetrics{SessionTerminal: observed}, func(conn *websocket.Conn) {
 		if err := conn.Write(context.Background(), websocket.MessageText, []byte("trigger")); err != nil {
 			upstreamClosed <- websocket.CloseStatus(err)
@@ -302,23 +283,19 @@ func TestProxyPreservesResponsesMessagesWithChangingItemIDs(t *testing.T) {
 
 func TestProxyHonorsClientMessageKindMutationsWithInvalidKindFallingBackToText(t *testing.T) {
 	received := make(chan websocket.MessageType, 3)
-	registry := shim.Registry{{
-		Name:    "mutate-client-message-kind",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return clientMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
-				switch string(message.Data) {
-				case "to-binary":
-					message.Kind = shim.MessageBinary
-				case "to-text":
-					message.Kind = shim.MessageText
-				case "invalid":
-					message.Kind = shim.MessageKind(99)
-				}
-				return true
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("mutate-client-message-kind", func(context.Context) any {
+		return clientMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
+			switch string(message.Data) {
+			case "to-binary":
+				message.Kind = shim.MessageBinary
+			case "to-text":
+				message.Kind = shim.MessageText
+			case "invalid":
+				message.Kind = shim.MessageKind(99)
+			}
+			return true
+		})
+	})}
 	client, _, cleanup := startSessionWithRegistry(t, 1<<20, time.Second, registry, func(conn *websocket.Conn) {
 		for range 3 {
 			kind, _, err := conn.Read(context.Background())
@@ -357,21 +334,17 @@ func TestProxyHonorsClientMessageKindMutationsWithInvalidKindFallingBackToText(t
 }
 
 func TestProxyHonorsServerMessageKindMutations(t *testing.T) {
-	registry := shim.Registry{{
-		Name:    "mutate-server-message-kind",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return serverMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
-				switch string(message.Data) {
-				case "to-binary":
-					message.Kind = shim.MessageBinary
-				case "to-text":
-					message.Kind = shim.MessageText
-				}
-				return true
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("mutate-server-message-kind", func(context.Context) any {
+		return serverMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
+			switch string(message.Data) {
+			case "to-binary":
+				message.Kind = shim.MessageBinary
+			case "to-text":
+				message.Kind = shim.MessageText
+			}
+			return true
+		})
+	})}
 	client, _, cleanup := startSessionWithRegistry(t, 1<<20, time.Second, registry, func(conn *websocket.Conn) {
 		_ = conn.Write(context.Background(), websocket.MessageText, []byte("to-binary"))
 		_ = conn.Write(context.Background(), websocket.MessageBinary, []byte("to-text"))
@@ -391,50 +364,42 @@ func TestProxyHonorsServerMessageKindMutations(t *testing.T) {
 
 func TestProxyComposesTwoBidirectionalShimsAndShortCircuitsDrops(t *testing.T) {
 	registry := shim.Registry{
-		{
-			Name:    "outer",
-			Enabled: true,
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-				return bidirectionalMessageTransformFuncs{
-					client: func(_ context.Context, message *shim.Message) bool {
-						if string(message.Data) == "drop-client" {
-							return false
-						}
-						message.Data = []byte("outer(" + string(message.Data) + ")")
-						return true
-					},
-					server: func(_ context.Context, message *shim.Message) bool {
-						if string(message.Data) == "drop-server" {
-							panic("server drop did not short-circuit")
-						}
-						message.Data = []byte("outer(" + string(message.Data) + ")")
-						return true
-					},
-				}
-			},
-		},
-		{
-			Name:    "inner",
-			Enabled: true,
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-				return bidirectionalMessageTransformFuncs{
-					client: func(_ context.Context, message *shim.Message) bool {
-						if string(message.Data) == "drop-client" {
-							panic("client drop did not short-circuit")
-						}
-						message.Data = []byte("inner(" + string(message.Data) + ")")
-						return true
-					},
-					server: func(_ context.Context, message *shim.Message) bool {
-						if string(message.Data) == "drop-server" {
-							return false
-						}
-						message.Data = []byte("inner(" + string(message.Data) + ")")
-						return true
-					},
-				}
-			},
-		},
+		shimtest.WS("outer", func(context.Context) any {
+			return bidirectionalMessageTransformFuncs{
+				client: func(_ context.Context, message *shim.Message) bool {
+					if string(message.Data) == "drop-client" {
+						return false
+					}
+					message.Data = []byte("outer(" + string(message.Data) + ")")
+					return true
+				},
+				server: func(_ context.Context, message *shim.Message) bool {
+					if string(message.Data) == "drop-server" {
+						panic("server drop did not short-circuit")
+					}
+					message.Data = []byte("outer(" + string(message.Data) + ")")
+					return true
+				},
+			}
+		}),
+		shimtest.WS("inner", func(context.Context) any {
+			return bidirectionalMessageTransformFuncs{
+				client: func(_ context.Context, message *shim.Message) bool {
+					if string(message.Data) == "drop-client" {
+						panic("client drop did not short-circuit")
+					}
+					message.Data = []byte("inner(" + string(message.Data) + ")")
+					return true
+				},
+				server: func(_ context.Context, message *shim.Message) bool {
+					if string(message.Data) == "drop-server" {
+						return false
+					}
+					message.Data = []byte("inner(" + string(message.Data) + ")")
+					return true
+				},
+			}
+		}),
 	}
 	upstreamMessages := make(chan []string, 1)
 	client, _, cleanup := startSessionWithRegistry(t, 1<<20, time.Second, registry, func(conn *websocket.Conn) {
@@ -481,13 +446,9 @@ func TestProxyComposesTwoBidirectionalShimsAndShortCircuitsDrops(t *testing.T) {
 }
 
 func TestProxySharesSynchronizedShimStateAcrossConcurrentDirectionsAndTurns(t *testing.T) {
-	registry := shim.Registry{{
-		Name:    "session-state",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return newSynchronizedSessionStateShim()
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("session-state", func(context.Context) any {
+		return newSynchronizedSessionStateShim()
+	})}
 	upstreamMessages := make(chan string, 2)
 	client, _, cleanup := startSessionWithRegistry(t, 1<<20, time.Second, registry, func(conn *websocket.Conn) {
 		if err := conn.Write(context.Background(), websocket.MessageText, []byte("server-one")); err != nil {
@@ -572,27 +533,23 @@ func TestProxySnapshotsRegistryAndBuildsFreshContextualChainPerSession(t *testin
 	defer upstream.Close()
 
 	var instanceCount atomic.Int64
-	registry := shim.Registry{{
-		Name:    "session-state",
-		Enabled: true,
-		New: func(ctx context.Context, surface endpoint.Surface, route endpoint.Route) any {
-			instance := instanceCount.Add(1)
-			requestID, _ := logging.RequestIDFrom(ctx)
-			messageCount := 0
-			return clientMessageTransformFunc(func(transformCtx context.Context, message *shim.Message) bool {
-				messageCount++
-				transformRequestID := "none"
-				if value, ok := logging.RequestIDFrom(transformCtx); ok {
-					transformRequestID = value
-				}
-				message.Data = []byte(fmt.Sprintf(
-					"instance=%d message=%d request=%s transform_request=%s surface=%s route=%s",
-					instance, messageCount, requestID, transformRequestID, surface, route,
-				))
-				return true
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("session-state", func(ctx context.Context) any {
+		instance := instanceCount.Add(1)
+		requestID, _ := logging.RequestIDFrom(ctx)
+		messageCount := 0
+		return clientMessageTransformFunc(func(transformCtx context.Context, message *shim.Message) bool {
+			messageCount++
+			transformRequestID := "none"
+			if value, ok := logging.RequestIDFrom(transformCtx); ok {
+				transformRequestID = value
+			}
+			message.Data = []byte(fmt.Sprintf(
+				"instance=%d message=%d request=%s transform_request=%s",
+				instance, messageCount, requestID, transformRequestID,
+			))
+			return true
+		})
+	})}
 	provider := identity.NewStatic(identity.Credential{BaseURL: upstream.URL, Token: "copilot-token"}, true)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	proxy := New(
@@ -613,16 +570,17 @@ func TestProxySnapshotsRegistryAndBuildsFreshContextualChainPerSession(t *testin
 			t.Errorf("shutdown proxy: %v", err)
 		}
 	}()
-	registry[0].New = func(context.Context, endpoint.Surface, endpoint.Route) any {
+	registry[0] = shimtest.WS("mutated", func(context.Context) any {
 		return clientMessageTransformFunc(func(context.Context, *shim.Message) bool {
 			panic("mutated caller registry")
 		})
-	}
+	})
 
 	handlerDone := make(chan struct{}, 2)
+	handler := proxy.Handler(endpoint.OpenAIResponsesWS())
 	downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := logging.WithRequestID(r.Context(), "request-99")
-		proxy.Handler(endpoint.OpenAIResponsesWS()).ServeHTTP(w, r.WithContext(ctx))
+		handler.ServeHTTP(w, r.WithContext(ctx))
 		handlerDone <- struct{}{}
 	}))
 	defer downstream.Close()
@@ -650,7 +608,7 @@ func TestProxySnapshotsRegistryAndBuildsFreshContextualChainPerSession(t *testin
 		if err != nil {
 			t.Fatalf("read session %d echoed message: %v", session, err)
 		}
-		want := fmt.Sprintf("instance=%d message=1 request=request-99 transform_request=none surface=openai route=/responses", session)
+		want := fmt.Sprintf("instance=%d message=1 request=request-99 transform_request=none", session)
 		if kind != websocket.MessageText || string(data) != want {
 			t.Errorf("session %d echoed message = (%v, %q), want (text, %q)", session, kind, data, want)
 		}
@@ -667,22 +625,18 @@ func TestProxySnapshotsRegistryAndBuildsFreshContextualChainPerSession(t *testin
 func TestProxyShutdownCancelsRunningClientTransformAndSiblingPump(t *testing.T) {
 	transformEntered := make(chan struct{})
 	transformResult := make(chan error, 1)
-	registry := shim.Registry{{
-		Name:    "blocking-client-message",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return clientMessageTransformFunc(func(ctx context.Context, _ *shim.Message) bool {
-				close(transformEntered)
-				select {
-				case <-ctx.Done():
-					transformResult <- ctx.Err()
-				case <-time.After(300 * time.Millisecond):
-					transformResult <- nil
-				}
-				return false
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("blocking-client-message", func(context.Context) any {
+		return clientMessageTransformFunc(func(ctx context.Context, _ *shim.Message) bool {
+			close(transformEntered)
+			select {
+			case <-ctx.Done():
+				transformResult <- ctx.Err()
+			case <-time.After(300 * time.Millisecond):
+				transformResult <- nil
+			}
+			return false
+		})
+	})}
 	upstreamClosed := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)

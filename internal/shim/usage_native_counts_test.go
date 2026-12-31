@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage"
 )
@@ -306,16 +305,11 @@ func TestOpenAIUsageMeterCountParsingCharacterization(t *testing.T) {
 			response := `{"id":"resp-count","model":"reported","status":"completed","usage":` + tc.object + `}`
 			for _, transport := range syntheticOpenAITransportCases() {
 				t.Run(transport.name, func(t *testing.T) {
-					turns := observeOpenAIUsage(t, transport, response)
 					if tc.want == nil {
-						if len(turns) != 0 {
-							t.Fatalf("declined candidate recorded %+v", turns)
-						}
+						observeSyntheticOpenAICompletions(t, transport, 0, []byte(response))
 						return
 					}
-					if len(turns) != 1 || turns[0].Transport != transport.transport {
-						t.Fatalf("Turns = %+v, want one %s Turn", turns, transport.transport)
-					}
+					turns := observeSyntheticOpenAICompletions(t, transport, 1, []byte(response))
 					if got := turns[0].Usage; !reflect.DeepEqual(got, *tc.want) {
 						t.Errorf("native usage = %s, want %s", formatOpenAIUsage(got), formatOpenAIUsage(*tc.want))
 					}
@@ -417,10 +411,7 @@ func TestUsageMeterBindsEveryNativeCountToItsOwnField(t *testing.T) {
 	for _, transport := range syntheticOpenAITransportCases() {
 		t.Run("OpenAI "+transport.name, func(t *testing.T) {
 			assertAllNativeCountsReported(t, usage.OpenAIProjection(), want)
-			turns := observeOpenAIUsage(t, transport, response)
-			if len(turns) != 1 || turns[0].Transport != transport.transport {
-				t.Fatalf("Turns = %+v, want one %s Turn", turns, transport.transport)
-			}
+			turns := observeSyntheticOpenAICompletions(t, transport, 1, []byte(response))
 			if got := turns[0].Usage; !reflect.DeepEqual(got, want) {
 				t.Errorf("native usage = %s, want %s", formatOpenAIUsage(got), formatOpenAIUsage(want))
 			}
@@ -455,39 +446,6 @@ func observeAnthropicSSEUsage(t *testing.T, frames ...sse.Frame) []usage.Turn {
 	t.Helper()
 	sink := &memoryUsageSink{}
 	transformAnthropicFrames(t, enabledAnthropicUsageStream(context.Background(), sink), frames...)
-	return sink.snapshot()
-}
-
-// observeOpenAIUsage submits one literal Response through transport and returns
-// every recorded Turn; a declined Response records none.
-func observeOpenAIUsage(t *testing.T, transport syntheticOpenAITransportCase, response string) []usage.Turn {
-	t.Helper()
-	sink := &memoryUsageSink{}
-	ctx := context.Background()
-	switch transport.transport {
-	case usage.TransportBuffered:
-		registry := CanonicalRegistry(sink, nil)
-		registry[len(registry)-1].Enabled = true
-		chain := registry.NewChain(ctx, endpoint.OpenAI, endpoint.RouteOpenAIResponses)
-		raw := []byte(response)
-		if got, err := chain.RunBuffered(ctx, raw); err != nil || !reflect.DeepEqual(got, raw) {
-			t.Fatalf("RunBuffered = %v body %q, want nil and unchanged %q", err, got, raw)
-		}
-	case usage.TransportSSE:
-		payload := syntheticOpenAICompletedEvent([]byte(response))
-		frame := sse.Frame{Type: "response.completed", Raw: append(append([]byte("event: response.completed\ndata: "), payload...), '\n', '\n')}
-		if got := enabledOpenAIUsageStream(ctx, sink).Transform(ctx, frame); !reflect.DeepEqual(got, []sse.Frame{frame}) {
-			t.Fatalf("SSE Transform = %#v, want exact original frame %#v", got, frame)
-		}
-	case usage.TransportWebSocket:
-		data := syntheticOpenAICompletedEvent([]byte(response))
-		message := &Message{Kind: transport.kind, Data: data}
-		if emit := enabledOpenAIUsageWSServer(ctx, sink)(ctx, message); !emit || message.Kind != transport.kind || !reflect.DeepEqual(message.Data, data) {
-			t.Fatalf("WebSocket Message changed: emit=%t message=%+v", emit, message)
-		}
-	default:
-		t.Fatalf("unsupported transport %q", transport.transport)
-	}
 	return sink.snapshot()
 }
 

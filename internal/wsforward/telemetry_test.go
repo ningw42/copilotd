@@ -17,8 +17,10 @@ import (
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/identity"
 	"github.com/ningw42/copilotd/internal/logging"
+	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/upstream"
 )
@@ -165,6 +167,52 @@ func (m *recordingWsMetrics) snapshot() ([]AcceptOutcome, []SessionTerminal) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]AcceptOutcome(nil), m.accepts...), append([]SessionTerminal(nil), m.terminals...)
+}
+
+func TestProxyDoesNotConstructChainWhenDownstreamAcceptFails(t *testing.T) {
+	accepted := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Errorf("accept upstream: %v", err)
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		close(accepted)
+		_, _, _ = conn.Read(r.Context())
+	}))
+	t.Cleanup(upstream.Close)
+	provider := identity.NewStatic(identity.Credential{BaseURL: upstream.URL, Token: "copilot-token"}, true)
+	constructed := 0
+	registry := shim.Registry{{Name: "probe", Enabled: true, ResponsesWS: func(context.Context) responses.WSHooks {
+		constructed++
+		return responses.WSHooks{}
+	}}}
+	logger := slog.New(slog.DiscardHandler)
+	observed := &recordingWsMetrics{}
+	proxy := New(newTestCaller(provider, logger), time.Second, time.Second, 1<<20, registry, logger, logger, 0, WsMetrics{Accept: observed, SessionTerminal: observed})
+	t.Cleanup(func() { shutdownPreupgradeTestProxy(t, proxy) })
+	ctx, summary := requestsummary.Begin(t.Context(), telemetryStreamObserver{})
+	// ResponseRecorder cannot be hijacked: the upstream socket is open, but
+	// the proxy cannot establish the client side of the session.
+	proxy.Handler(endpoint.OpenAIResponsesWS()).ServeHTTP(httptest.NewRecorder(), validUpgradeRequest().WithContext(ctx))
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("upstream handshake did not succeed")
+	}
+	accepts, terminals := observed.snapshot()
+	if len(accepts) != 1 || accepts[0] != AcceptRejected || len(terminals) != 0 {
+		t.Fatalf("accepts=%v terminals=%v, want downstream rejection only", accepts, terminals)
+	}
+	if constructed != 0 {
+		t.Errorf("constructed %d WebSocket instances before establishment", constructed)
+	}
+	for _, attr := range summary.Finish(requestsummary.ResponseResult{}).Attrs {
+		if attr.Key == logging.HookOverrunsKey {
+			t.Errorf("unexpected %v on failed downstream acceptance", attr)
+		}
+	}
 }
 
 func TestProxyObservesOnePreUpgradeAcceptOutcome(t *testing.T) {
@@ -455,13 +503,9 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 	proxyLogger := logging.ForComponent(base, "internal/wsforward")
 	shimLogger := logging.ForComponent(base, "internal/shim")
 	provider := identity.NewStatic(identity.Credential{BaseURL: upstream.URL, Token: "private-copilot-token"}, true)
-	registry := shim.Registry{{
-		Name:    "observed-bidirectional",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return hooks
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("observed-bidirectional", func(context.Context) any {
+		return hooks
+	})}
 	proxy := New(newTestCaller(provider, proxyLogger), time.Second, time.Second, 1<<20,
 		registry, proxyLogger, shimLogger, 375*time.Millisecond, WsMetrics{}, WithShimMonitorClock(clock))
 	defer func() {
@@ -554,15 +598,11 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 func TestProxyDroppedClientMessageIsNotForwardedOrCounted(t *testing.T) {
 	observed := &recordingWsMetrics{}
 	var logs bytes.Buffer
-	registry := shim.Registry{{
-		Name:    "drop-client-message",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return clientMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
-				return string(message.Data) != "drop"
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("drop-client-message", func(context.Context) any {
+		return clientMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
+			return string(message.Data) != "drop"
+		})
+	})}
 	received := make(chan string, 1)
 	client, handlerDone, resultSummaries, cleanup := startTelemetrySessionWithRegistry(
 		t,
@@ -614,15 +654,11 @@ func TestProxyDroppedClientMessageIsNotForwardedOrCounted(t *testing.T) {
 func TestProxyDroppedServerMessageIsNotForwardedOrCounted(t *testing.T) {
 	observed := &recordingWsMetrics{}
 	var logs bytes.Buffer
-	registry := shim.Registry{{
-		Name:    "drop-server-message",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return serverMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
-				return string(message.Data) != "drop"
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("drop-server-message", func(context.Context) any {
+		return serverMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
+			return string(message.Data) != "drop"
+		})
+	})}
 	client, handlerDone, resultSummaries, cleanup := startTelemetrySessionWithRegistry(
 		t,
 		slog.New(slog.NewTextHandler(&logs, nil)),
@@ -664,15 +700,11 @@ func TestProxyClientMessageShimPanicIsWarnedAndRedacted(t *testing.T) {
 	)
 	observed := &recordingWsMetrics{}
 	var logs bytes.Buffer
-	registry := shim.Registry{{
-		Name:    "panicking-client-message",
-		Enabled: true,
-		New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-			return clientMessageTransformFunc(func(context.Context, *shim.Message) bool {
-				panic(panicSecret)
-			})
-		},
-	}}
+	registry := shim.Registry{shimtest.WS("panicking-client-message", func(context.Context) any {
+		return clientMessageTransformFunc(func(context.Context, *shim.Message) bool {
+			panic(panicSecret)
+		})
+	})}
 	upstreamClosed := make(chan websocket.StatusCode, 1)
 	client, handlerDone, resultSummaries, cleanup := startTelemetrySessionWithRegistry(
 		t,

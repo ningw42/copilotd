@@ -150,6 +150,7 @@ func New(caller *upstream.Caller, dialTimeout, writeTimeout time.Duration, maxMe
 func (p *Proxy) Handler(ep endpoint.WSForward) http.HandlerFunc {
 	surface := ep.Surface()
 	upstreamRoute := ep.Upstream()
+	plan := p.registry.BindWS(ep)
 	return func(w http.ResponseWriter, r *http.Request) {
 		handshakeStart := time.Now()
 		if !p.admit() {
@@ -240,7 +241,7 @@ func (p *Proxy) Handler(ep endpoint.WSForward) http.HandlerFunc {
 			return
 		}
 		defer func() { _ = client.CloseNow() }()
-		chain := p.registry.NewChain(responseCtx, surface, upstreamRoute)
+		chain := plan.NewChain(responseCtx)
 		p.logger.LogAttrs(responseCtx, slog.LevelInfo, "websocket established",
 			slog.Int(logging.StatusKey, http.StatusSwitchingProtocols),
 			slog.Duration(logging.HandshakeDurationKey, time.Since(handshakeStart)),

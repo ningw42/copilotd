@@ -20,6 +20,7 @@ import (
 	"github.com/ningw42/copilotd/internal/identity"
 	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shim/shimtest"
 )
 
 func TestPassthroughPreservesRawQueryAndForceQuery(t *testing.T) {
@@ -253,13 +254,9 @@ func TestPassthroughHandlerMapsMethodAndRouteAndCopiesBasicResponse(t *testing.T
 					Request: r,
 				}, nil
 			})
-			registry := shim.Registry{{
-				Name:    "must-not-run",
-				Enabled: true,
-				New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-					panic("passthrough instantiated the shim onion")
-				},
-			}}
+			registry := shim.Registry{shimtest.HTTP("must-not-run", func(context.Context) any {
+				panic("passthrough instantiated the shim onion")
+			}, endpoint.AnthropicMessages(), endpoint.AnthropicCountTokens(), endpoint.OpenAIResponsesHTTP(), endpoint.OpenAIChatCompletions(), endpoint.GoogleInteractions())}
 			f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, time.Second, time.Second, 1, 1, registry)
 			req := httptest.NewRequest(tc.method, "/models", nil)
 			req.Body = inboundBody

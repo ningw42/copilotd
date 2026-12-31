@@ -101,6 +101,7 @@ func (f *Forwarder) SuppressedShimErrorCount() uint64 {
 func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 	upstreamRoute := ep.Upstream()
 	surface := ep.Surface()
+	plan := f.registry.BindHTTP(ep)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if rejected := upstream.CheckQuery(upstreamRoute, r.URL.RawQuery); rejected != nil {
 			apierror.Write(w, surface, rejected.Kind, rejected.Msg)
@@ -110,7 +111,7 @@ func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		chain := f.registry.NewChain(r.Context(), surface, upstreamRoute)
+		chain := plan.NewChain(r.Context())
 		header, body, err := chain.RunRequest(r.Context(), r.URL.RawQuery, r.Header, body)
 		if err != nil {
 			writeShimError(w, surface, err)
