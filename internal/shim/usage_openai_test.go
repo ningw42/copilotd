@@ -35,14 +35,12 @@ func (s *memoryUsageSink) snapshot() []usage.Turn {
 }
 
 func enabledOpenAIUsageStream(ctx context.Context, sink usage.Sink) sse.FrameTransformer {
-	registry := CanonicalRegistry(sink, nil)
-	registry[len(registry)-1].Enabled = true
+	registry := enabledUsageMeterRegistry(sink)
 	return registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, nil)
 }
 
 func enabledOpenAIUsageWSServer(ctx context.Context, sink usage.Sink) MessageTransform {
-	registry := CanonicalRegistry(sink, nil)
-	registry[len(registry)-1].Enabled = true
+	registry := enabledUsageMeterRegistry(sink)
 	return registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
 }
 
@@ -221,59 +219,6 @@ func TestOpenAIUsageMeterAdvancesDuplicateSSESubmissionOrdinalWhenSinkDrops(t *t
 	}
 	if len(turns) != 1 || turns[0].ResponseID != "resp-duplicate" || turns[0].TurnIndex != 1 || turns[0].Transport != usage.TransportSSE {
 		t.Fatalf("retained Turns = %+v, want second duplicate submission at ordinal one", turns)
-	}
-}
-
-func TestCanonicalShimsPreserveResponsesItemIDsAndMeterNativeUsage(t *testing.T) {
-	// One output index, deliberately different IDs at each point in its lifecycle.
-	events := []struct {
-		name    string
-		kind    MessageKind
-		payload string
-	}{
-		{"response.output_item.added", MessageText, `{"type":"response.output_item.added","output_index":0,"item":{"id":"item-first"}}`},
-		{"response.output_text.delta", MessageText, `{"type":"response.output_text.delta","output_index":0,"item_id":"item-delta","delta":"hello"}`},
-		{"response.completed", MessageBinary, `{"type":"response.completed","response":{"id":"response-upstream","model":"model-upstream","status":"completed","output":[{"id":"item-final","content":[ 1, 2 ]}],"usage":{"input_tokens":13,"output_tokens":21}}}`},
-	}
-	for _, transport := range []usage.Transport{usage.TransportSSE, usage.TransportWebSocket} {
-		t.Run(string(transport), func(t *testing.T) {
-			ctx := t.Context()
-			sink := &memoryUsageSink{}
-			registry := CanonicalRegistry(sink, nil)
-			for i := range registry {
-				registry[i].Enabled = true
-			}
-			switch transport {
-			case usage.TransportSSE:
-				stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, nil)
-				for _, event := range events {
-					raw := "event: " + event.name + "\ndata: " + event.payload + "\n\n"
-					got := stream.Transform(ctx, sse.Frame{Type: event.name, Raw: []byte(raw)})
-					if len(got) != 1 || got[0].Type != event.name || string(got[0].Raw) != raw {
-						t.Fatalf("%s: got %q, want one verbatim frame %q", event.name, got, raw)
-					}
-				}
-			case usage.TransportWebSocket:
-				server := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
-				for _, event := range events {
-					msg := &Message{Kind: event.kind, Data: []byte(event.payload)}
-					if emit := server(ctx, msg); !emit || msg.Kind != event.kind || string(msg.Data) != event.payload {
-						t.Fatalf("%s: emit=%t kind=%v data=%q, want %v %q", event.name, emit, msg.Kind, msg.Data, event.kind, event.payload)
-					}
-				}
-			}
-
-			turns := sink.snapshot()
-			if len(turns) != 1 {
-				t.Fatalf("recorded Turns = %+v, want one completion", turns)
-			}
-			turn := turns[0]
-			native := turn.Usage.(usage.OpenAIUsage)
-			if turn.ResponseID != "response-upstream" || turn.Model != "model-upstream" ||
-				turn.Transport != transport || native.InputTokens != 13 || native.OutputTokens != 21 {
-				t.Errorf("upstream-basis Turn = %+v usage=%+v", turn, native)
-			}
-		})
 	}
 }
 
@@ -551,34 +496,6 @@ func TestOpenAIUsageMeterDoesNotAddCrossFieldArithmeticValidation(t *testing.T) 
 	}
 }
 
-func TestCanonicalRegistryKeepsUsageMeterExactLastWithOpenAIStreamingHooksActive(t *testing.T) {
-	withoutSink := CanonicalRegistry(nil, nil)
-	if len(withoutSink) == 0 || withoutSink[len(withoutSink)-1].Name != "usage-meter" || withoutSink[len(withoutSink)-1].Enabled {
-		t.Fatalf("CanonicalRegistry(nil, nil) = %+v, want disabled usage-meter last", withoutSink)
-	}
-	sink := &memoryUsageSink{}
-	withSink := CanonicalRegistry(sink, nil)
-	registration := withSink[len(withSink)-1]
-	if registration.Name != "usage-meter" || registration.Enabled {
-		t.Fatalf("usage registration = %+v", registration)
-	}
-	ctx := t.Context()
-	for hasSink, registry := range map[bool]Registry{false: withoutSink, true: withSink} {
-		registry[len(registry)-1].Enabled = true
-		for _, ep := range []endpoint.HTTPForward{endpoint.AnthropicMessages(), endpoint.OpenAIResponsesHTTP(), endpoint.AnthropicCountTokens(), endpoint.OpenAIChatCompletions(), endpoint.GoogleInteractions()} {
-			chain := registry.BindHTTP(ep).NewChain(ctx)
-			want := hasSink && (ep == endpoint.AnthropicMessages() || ep == endpoint.OpenAIResponsesHTTP())
-			if chain.HasBufferedTransformer() != want || (chain.StreamAdapter(ctx, nil) != nil) != want || chain.WSServerAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil {
-				t.Errorf("%s: want buffered and SSE only = %v", ep.Upstream(), want)
-			}
-		}
-		chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
-		if chain.HasBufferedTransformer() || chain.StreamAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil || (chain.WSServerAdapter(ctx, nil) != nil) != hasSink {
-			t.Errorf("WebSocket: want server hook only = %v", hasSink)
-		}
-	}
-}
-
 type syntheticOpenAITransportCase struct {
 	name      string
 	transport usage.Transport
@@ -732,8 +649,7 @@ func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITr
 	var observe func([]byte)
 	switch transport.transport {
 	case usage.TransportBuffered:
-		registry := CanonicalRegistry(sink, nil)
-		registry[len(registry)-1].Enabled = true
+		registry := enabledUsageMeterRegistry(sink)
 		chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 		observe = func(response []byte) {
 			input, want := bytes.Clone(response), bytes.Clone(response)

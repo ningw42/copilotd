@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -45,22 +46,25 @@ func TestShimProductionImports(t *testing.T) {
 	}
 }
 
-func forbiddenShimImport(path, name string) bool {
+func forbiddenShimImport(file, name string) bool {
 	if name == internalPath+"shim/shimtest" {
 		return true
 	}
-	// Only registry assembly needs the concrete feature. Its factories take
-	// construction context and bind semantic callbacks, never wire codecs.
-	if name == internalPath+"modeloverride" {
-		return path != "../shim/registry.go"
+	// Keep the concrete feature and its assembly out of both Forwarders,
+	// the framework and protocol adapters, even through a helper package.
+	switch name {
+	case internalPath + "modeloverride":
+		return path.Dir(file) != "../shimregistry"
+	case internalPath + "shimregistry":
+		return path.Dir(file) != "../../cmd/copilotd"
 	}
-	if strings.HasPrefix(path, "../modeloverride/") {
+	if strings.HasPrefix(file, "../modeloverride/") {
 		return name != "context" && !strings.HasPrefix(name, internalPath+"protocol/")
 	}
-	if path == "../shim/usage_turn_recorder.go" {
+	if file == "../shim/usage_turn_recorder.go" {
 		return name == internalPath+"shim/internal/wire"
 	}
-	if strings.HasPrefix(path, "../protocol/") {
+	if strings.HasPrefix(file, "../protocol/") {
 		// Protocol contracts consume semantic values, never features, wire
 		// helpers, or the Forwarders. The wire package is under shim/.
 		dep, _, _ := strings.Cut(strings.TrimPrefix(name, internalPath), "/")

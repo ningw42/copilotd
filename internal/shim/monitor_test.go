@@ -35,6 +35,13 @@ func newFakeMonitorClock() *fakeMonitorClock {
 	return &fakeMonitorClock{now: time.Unix(1_000, 0)}
 }
 
+// NewCountingMonitor exposes only the watchdog arm count to external tests.
+func NewCountingMonitor() (*Monitor, func() int) {
+	clock := newFakeMonitorClock()
+	monitor := NewMonitor(slog.New(&hookLogRecorder{}), time.Second, WithClock(clock))
+	return monitor, func() int { return clock.armed }
+}
+
 func (c *fakeMonitorClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()

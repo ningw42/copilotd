@@ -1,15 +1,17 @@
-package shim
+// Package shimregistry assembles the daemon’s ordered Shim registrations.
+package shimregistry
 
 import (
 	"github.com/ningw42/copilotd/internal/modeloverride"
+	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
-// CanonicalRegistry returns the single ordered list. The composition root
-// enables rows from configuration. The validated rules are read-only.
-func CanonicalRegistry(sink usage.Sink, rules map[string]string) Registry {
+// Canonical returns the disabled registrations in execution order. The
+// daemon enables rows from configuration. The validated rules are read-only.
+func Canonical(sink usage.Sink, rules map[string]string) shim.Registry {
 	override := modeloverride.Rules(rules)
-	return Registry{
+	return shim.Registry{
 		{Name: "nop"},
 		{
 			Name:            "model-override",
@@ -20,6 +22,6 @@ func CanonicalRegistry(sink usage.Sink, rules map[string]string) Registry {
 			ChatCompletions: override.ChatCompletions,
 			Interactions:    override.Interactions,
 		},
-		usageMeterRegistration(sink),
+		shim.UsageMeterRegistration(sink),
 	}
 }

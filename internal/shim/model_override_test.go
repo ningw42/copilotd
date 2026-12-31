@@ -1,28 +1,29 @@
-package shim
+package shim_test
 
 import (
 	"context"
-	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/ningw42/copilotd/internal/endpoint"
+	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shimregistry"
+	"github.com/ningw42/copilotd/internal/usage"
 )
 
 // enableOnly enables exactly the named canonical registrations, as the
 // composition root does from configuration.
-func enableOnly(t *testing.T, registry Registry, names ...string) Registry {
+func enableOnly(t *testing.T, registry shim.Registry, names ...string) shim.Registry {
 	t.Helper()
 	for i := range registry {
 		registry[i].Enabled = slices.Contains(names, registry[i].Name)
 	}
 	for _, name := range names {
-		if !slices.ContainsFunc(registry, func(r Registration) bool { return r.Name == name }) {
-			t.Fatalf("CanonicalRegistry has no %s registration", name)
+		if !slices.ContainsFunc(registry, func(r shim.Registration) bool { return r.Name == name }) {
+			t.Fatalf("shimregistry.Canonical has no %s registration", name)
 		}
 	}
 	return registry
@@ -32,7 +33,7 @@ func enableOnly(t *testing.T, registry Registry, names ...string) Registry {
 // Model override on ep and returns the upstream-bound body.
 func overrideHTTPBody(t *testing.T, rules map[string]string, ep endpoint.HTTPForward, body string) string {
 	t.Helper()
-	chain := enableOnly(t, CanonicalRegistry(nil, rules), "model-override").BindHTTP(ep).NewChain(t.Context())
+	chain := enableOnly(t, shimregistry.Canonical(nil, rules), "model-override").BindHTTP(ep).NewChain(t.Context())
 	_, got, err := chain.RunRequest(context.Background(), "", http.Header{}, []byte(body))
 	if err != nil {
 		t.Fatalf("RunRequest() error = %v, want the Model override to never reject", err)
@@ -188,44 +189,45 @@ func TestModelOverrideDeclinesUninterpretableRequestsByPassthrough(t *testing.T)
 	}
 }
 
-func overrideWSClient(t *testing.T, rules map[string]string, monitor *Monitor) MessageTransform {
+func overrideWSClient(t *testing.T, rules map[string]string, monitor *shim.Monitor) shim.MessageTransform {
 	t.Helper()
-	registry := enableOnly(t, CanonicalRegistry(nil, rules), "model-override")
+	registry := enableOnly(t, shimregistry.Canonical(nil, rules), "model-override")
 	chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(t.Context())
-	return chain.WSClientAdapter(t.Context(), monitor)
+	transform := chain.WSClientAdapter(t.Context(), monitor)
+	if transform == nil {
+		t.Fatal("enabled Model override did not participate in client Messages")
+	}
+	return transform
 }
 
 func TestModelOverrideRewritesEachResponseCreateTextMessageIndependently(t *testing.T) {
 	transform := overrideWSClient(t, map[string]string{"A": "B", "B": "C"}, nil)
-	if transform == nil {
-		t.Fatal("WSClientAdapter() = nil, want the Model override to participate in client Messages")
-	}
 	// One session's Messages in order: each is interpreted independently, so a
 	// later Message without a model is never given one.
 	for _, tc := range []struct {
 		name       string
-		kind       MessageKind
+		kind       shim.MessageKind
 		data, want string
 	}{
-		{name: "first response.create", kind: MessageText, data: `{"type":"response.create","model":"A","input":"A"}`, want: `{"type":"response.create","model":"B","input":"A"}`},
-		{name: "agent is unrelated", kind: MessageText, data: `{"type":"response.create","agent":null,"model":"A"}`, want: `{"type":"response.create","agent":null,"model":"B"}`},
-		{name: "later turn without model", kind: MessageText, data: `{"type":"response.create","input":"next"}`, want: `{"type":"response.create","input":"next"}`},
-		{name: "repeated turn uses one lookup", kind: MessageText, data: `{"model":"B","type":"response.create"}`, want: `{"model":"C","type":"response.create"}`},
-		{name: "escaped event type", kind: MessageText, data: `{"type":"response\u002ecreate","model":"A"}`, want: `{"type":"response\u002ecreate","model":"B"}`},
-		{name: "different event type", kind: MessageText, data: `{"type":"response.cancel","model":"A"}`, want: `{"type":"response.cancel","model":"A"}`},
-		{name: "event type is case-sensitive", kind: MessageText, data: `{"type":"Response.Create","model":"A"}`, want: `{"type":"Response.Create","model":"A"}`},
-		{name: "missing event type", kind: MessageText, data: `{"model":"A"}`, want: `{"model":"A"}`},
-		{name: "duplicate event type", kind: MessageText, data: `{"type":"response.create","type":"response.create","model":"A"}`, want: `{"type":"response.create","type":"response.create","model":"A"}`},
-		{name: "ambiguous escaped event type", kind: MessageText, data: `{"type":"response.create","typ\u0065":"other","model":"A"}`, want: `{"type":"response.create","typ\u0065":"other","model":"A"}`},
-		{name: "wrong-typed event type", kind: MessageText, data: `{"type":1,"model":"A"}`, want: `{"type":1,"model":"A"}`},
-		{name: "null event type", kind: MessageText, data: `{"type":null,"model":"A"}`, want: `{"type":null,"model":"A"}`},
-		{name: "lossy event type", kind: MessageText, data: `{"type":"response.create\ud800","model":"A"}`, want: `{"type":"response.create\ud800","model":"A"}`},
-		{name: "duplicate model", kind: MessageText, data: `{"type":"response.create","model":"A","model":"A"}`, want: `{"type":"response.create","model":"A","model":"A"}`},
-		{name: "malformed", kind: MessageText, data: `{"type":"response.create","model":"A"`, want: `{"type":"response.create","model":"A"`},
-		{name: "binary Message", kind: MessageBinary, data: `{"type":"response.create","model":"A"}`, want: `{"type":"response.create","model":"A"}`},
-		{name: "final response.create", kind: MessageText, data: `{"type":"response.create","model":"A"}`, want: `{"type":"response.create","model":"B"}`},
+		{name: "first response.create", kind: shim.MessageText, data: `{"type":"response.create","model":"A","input":"A"}`, want: `{"type":"response.create","model":"B","input":"A"}`},
+		{name: "agent is unrelated", kind: shim.MessageText, data: `{"type":"response.create","agent":null,"model":"A"}`, want: `{"type":"response.create","agent":null,"model":"B"}`},
+		{name: "later turn without model", kind: shim.MessageText, data: `{"type":"response.create","input":"next"}`, want: `{"type":"response.create","input":"next"}`},
+		{name: "repeated turn uses one lookup", kind: shim.MessageText, data: `{"model":"B","type":"response.create"}`, want: `{"model":"C","type":"response.create"}`},
+		{name: "escaped event type", kind: shim.MessageText, data: `{"type":"response\u002ecreate","model":"A"}`, want: `{"type":"response\u002ecreate","model":"B"}`},
+		{name: "different event type", kind: shim.MessageText, data: `{"type":"response.cancel","model":"A"}`, want: `{"type":"response.cancel","model":"A"}`},
+		{name: "event type is case-sensitive", kind: shim.MessageText, data: `{"type":"Response.Create","model":"A"}`, want: `{"type":"Response.Create","model":"A"}`},
+		{name: "missing event type", kind: shim.MessageText, data: `{"model":"A"}`, want: `{"model":"A"}`},
+		{name: "duplicate event type", kind: shim.MessageText, data: `{"type":"response.create","type":"response.create","model":"A"}`, want: `{"type":"response.create","type":"response.create","model":"A"}`},
+		{name: "ambiguous escaped event type", kind: shim.MessageText, data: `{"type":"response.create","typ\u0065":"other","model":"A"}`, want: `{"type":"response.create","typ\u0065":"other","model":"A"}`},
+		{name: "wrong-typed event type", kind: shim.MessageText, data: `{"type":1,"model":"A"}`, want: `{"type":1,"model":"A"}`},
+		{name: "null event type", kind: shim.MessageText, data: `{"type":null,"model":"A"}`, want: `{"type":null,"model":"A"}`},
+		{name: "lossy event type", kind: shim.MessageText, data: `{"type":"response.create\ud800","model":"A"}`, want: `{"type":"response.create\ud800","model":"A"}`},
+		{name: "duplicate model", kind: shim.MessageText, data: `{"type":"response.create","model":"A","model":"A"}`, want: `{"type":"response.create","model":"A","model":"A"}`},
+		{name: "malformed", kind: shim.MessageText, data: `{"type":"response.create","model":"A"`, want: `{"type":"response.create","model":"A"`},
+		{name: "binary Message", kind: shim.MessageBinary, data: `{"type":"response.create","model":"A"}`, want: `{"type":"response.create","model":"A"}`},
+		{name: "final response.create", kind: shim.MessageText, data: `{"type":"response.create","model":"A"}`, want: `{"type":"response.create","model":"B"}`},
 	} {
-		message := &Message{Kind: tc.kind, Data: []byte(tc.data)}
+		message := &shim.Message{Kind: tc.kind, Data: []byte(tc.data)}
 		if emit := transform(context.Background(), message); !emit {
 			t.Errorf("%s: emit = false, want every Message forwarded", tc.name)
 		}
@@ -236,10 +238,10 @@ func TestModelOverrideRewritesEachResponseCreateTextMessageIndependently(t *test
 }
 
 func TestModelOverrideRegistrationIsDisabledAndScopedToInferenceRequests(t *testing.T) {
-	registry := CanonicalRegistry(nil, map[string]string{"A": "B"})
-	index := slices.IndexFunc(registry, func(r Registration) bool { return r.Name == "model-override" })
+	registry := shimregistry.Canonical(nil, map[string]string{"A": "B"})
+	index := slices.IndexFunc(registry, func(r shim.Registration) bool { return r.Name == "model-override" })
 	if index < 0 {
-		t.Fatal("CanonicalRegistry has no model-override registration")
+		t.Fatal("shimregistry.Canonical has no model-override registration")
 	}
 	override := registry[index]
 	if override.Enabled {
@@ -249,7 +251,7 @@ func TestModelOverrideRegistrationIsDisabledAndScopedToInferenceRequests(t *test
 		override.ResponsesWS == nil || override.ChatCompletions == nil || override.Interactions == nil {
 		t.Error("model-override must explicitly bind all six typed factories")
 	}
-	if meter := slices.IndexFunc(registry, func(r Registration) bool { return r.Name == "usage-meter" }); meter <= index {
+	if meter := slices.IndexFunc(registry, func(r shim.Registration) bool { return r.Name == "usage-meter" }); meter <= index {
 		t.Errorf("usage-meter at %d, want after model-override at %d so it observes the substituted model", meter, index)
 	}
 	registry[index].Enabled = true
@@ -279,7 +281,7 @@ func TestModelOverrideGoogleInteractionsPreservesSignedReplay(t *testing.T) {
 	const body = replay + `"A"` + tail
 	const want = replay + `"longer-target"` + tail
 	ep := endpoint.GoogleInteractions()
-	chain := enableOnly(t, CanonicalRegistry(nil, map[string]string{"A": "longer-target"}), "model-override").BindHTTP(ep).NewChain(t.Context())
+	chain := enableOnly(t, shimregistry.Canonical(nil, map[string]string{"A": "longer-target"}), "model-override").BindHTTP(ep).NewChain(t.Context())
 	input := []byte(body)
 	_, got, err := chain.RunRequest(t.Context(), "", nil, input)
 	if err != nil || string(got) != want || string(input) != body {
@@ -321,35 +323,32 @@ func TestModelOverrideGoogleInteractionsAgent(t *testing.T) {
 
 func TestModelOverrideChangesNoTrafficWhenDisabledOrEmpty(t *testing.T) {
 	body := `{"model":"A"}`
-	disabled := CanonicalRegistry(nil, map[string]string{"A": "B"}).BindHTTP(endpoint.AnthropicMessages()).NewChain(context.Background())
+	disabled := shimregistry.Canonical(nil, map[string]string{"A": "B"}).BindHTTP(endpoint.AnthropicMessages()).NewChain(context.Background())
 	if _, got, err := disabled.RunRequest(context.Background(), "", nil, []byte(body)); err != nil || string(got) != body {
 		t.Errorf("disabled override request = %q, %v, want unchanged", got, err)
 	}
-	if transform := CanonicalRegistry(nil, map[string]string{"A": "B"}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(context.Background()).WSClientAdapter(context.Background(), nil); transform != nil {
+	if transform := shimregistry.Canonical(nil, map[string]string{"A": "B"}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(context.Background()).WSClientAdapter(context.Background(), nil); transform != nil {
 		t.Error("disabled override installed a client Message transform")
 	}
 	for _, rules := range []map[string]string{nil, {}} {
 		assertOverride(t, rules, body, body)
-		message := &Message{Kind: MessageText, Data: []byte(`{"type":"response.create","model":"A"}`)}
-		clock := newFakeMonitorClock()
-		monitor := NewMonitor(slog.New(&hookLogRecorder{}), time.Second, WithClock(clock))
+		message := &shim.Message{Kind: shim.MessageText, Data: []byte(`{"type":"response.create","model":"A"}`)}
+		monitor, arms := shim.NewCountingMonitor()
 		transform := overrideWSClient(t, rules, monitor)
-		if transform == nil {
-			t.Fatal("enabled override with empty rules did not participate in client Messages")
-		}
-		if emit := transform(context.Background(), message); !emit || message.Kind != MessageText || string(message.Data) != `{"type":"response.create","model":"A"}` {
+		if emit := transform(context.Background(), message); !emit || message.Kind != shim.MessageText || string(message.Data) != `{"type":"response.create","model":"A"}` {
 			t.Errorf("empty-map override Message = (%t, %v, %q), want emitted unchanged", emit, message.Kind, message.Data)
 		}
-		if clock.armed != 1 {
-			t.Errorf("watchdog armed %d times, want one invocation even for empty rules", clock.armed)
+		if got := arms(); got != 1 {
+			t.Errorf("watchdog armed %d times, want one invocation even for empty rules", got)
 		}
 	}
 }
 
 func TestModelOverrideRunsBeforeUsageMeterSoRequestedModelIsSubstituted(t *testing.T) {
 	ctx := context.Background()
-	sink := &memoryUsageSink{}
-	registry := enableOnly(t, CanonicalRegistry(sink, map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast"}), "model-override", "usage-meter")
+	var turns []usage.Turn
+	sink := recordFunc(func(turn usage.Turn) { turns = append(turns, turn) })
+	registry := enableOnly(t, shimregistry.Canonical(sink, map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast"}), "model-override", "usage-meter")
 	chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	if _, got, err := chain.RunRequest(ctx, "", nil, []byte(`{"model":"gpt-5.6-sol","service_tier":"priority"}`)); err != nil || string(got) != `{"model":"gpt-5.6-sol-fast","service_tier":"priority"}` {
 		t.Fatalf("RunRequest() = %q, %v, want substituted model and preserved service_tier intent", got, err)
@@ -358,7 +357,6 @@ func TestModelOverrideRunsBeforeUsageMeterSoRequestedModelIsSubstituted(t *testi
 	if got, err := chain.RunBuffered(ctx, response); err != nil || string(got) != string(response) {
 		t.Fatalf("RunBuffered() = %q, %v, want unchanged", got, err)
 	}
-	turns := sink.snapshot()
 	if len(turns) != 1 || turns[0].RequestedModel == nil || *turns[0].RequestedModel != "gpt-5.6-sol-fast" ||
 		turns[0].Model != "gpt-5.6-sol-reported" || turns[0].OpenAIServiceTier == nil || *turns[0].OpenAIServiceTier != "default" {
 		t.Fatalf("Turns = %+v, want post-override Requested model with completion-derived model and tier", turns)
@@ -366,7 +364,7 @@ func TestModelOverrideRunsBeforeUsageMeterSoRequestedModelIsSubstituted(t *testi
 }
 
 func TestModelOverrideCarriesNoStateAcrossConcurrentRequests(t *testing.T) {
-	registry := enableOnly(t, CanonicalRegistry(nil, map[string]string{"A": "B", "C": "D"}), "model-override")
+	registry := enableOnly(t, shimregistry.Canonical(nil, map[string]string{"A": "B", "C": "D"}), "model-override")
 	cases := []struct{ body, want string }{
 		{`{"model":"A"}`, `{"model":"B"}`},
 		{`{"model":"C"}`, `{"model":"D"}`},

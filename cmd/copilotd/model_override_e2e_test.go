@@ -167,13 +167,7 @@ func TestServeLifecycleModelOverrideBindings(t *testing.T) {
 			defer cancel()
 			conn := dialUsageMeterWebSocket(t, base, "override-echo")
 			defer func() { _ = conn.CloseNow() }()
-			if err := conn.Write(ctx, websocket.MessageText, []byte(request)); err != nil {
-				t.Fatal(err)
-			}
-			kind, got, err := conn.Read(ctx)
-			if err != nil || kind != websocket.MessageText || string(got) != tc.want {
-				t.Fatalf("WebSocket echo = %v %q %v, want Text %q", kind, got, err, tc.want)
-			}
+			checkShimWebSocketEcho(t, ctx, conn, websocket.MessageText, request, tc.want)
 			_ = conn.Close(websocket.StatusNormalClosure, "done")
 			logs.await(t, "msg=access", "request_id=override-echo", "hook_overruns=0", "msgs_c2u=1", "msgs_u2c=1")
 		})

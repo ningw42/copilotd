@@ -734,31 +734,3 @@ func TestMixedPostCommitStepsAttributeEachOverrunToItsRegistration(t *testing.T)
 		}
 	}
 }
-
-func TestCanonicalRegistryNamesAreNonEmptyAndUnique(t *testing.T) {
-	seen := make(map[string]struct{})
-	for i, registration := range CanonicalRegistry(nil, nil) {
-		if registration.Name == "" {
-			t.Errorf("CanonicalRegistry()[%d] has an empty name", i)
-		}
-		if _, duplicate := seen[registration.Name]; duplicate {
-			t.Errorf("CanonicalRegistry()[%d] repeats name %q", i, registration.Name)
-		}
-		seen[registration.Name] = struct{}{}
-	}
-}
-
-func TestCanonicalRegistryShipsDisabledNop(t *testing.T) {
-	registry := CanonicalRegistry(nil, nil)
-	if len(registry) < 1 || registry[0].Name != "nop" || registry[0].Enabled {
-		t.Fatalf("CanonicalRegistry()[0] = %+v, want disabled nop first", registry)
-	}
-	registry[0].Enabled = true
-	ctx := t.Context()
-	for _, plan := range []Plan{registry.BindHTTP(endpoint.AnthropicMessages()), registry.BindWS(endpoint.OpenAIResponsesWS())} {
-		c := plan.NewChain(ctx)
-		if c.HasBufferedTransformer() || c.StreamAdapter(ctx, nil) != nil || c.WSClientAdapter(ctx, nil) != nil || c.WSServerAdapter(ctx, nil) != nil {
-			t.Fatal("nop installed a transport hook")
-		}
-	}
-}

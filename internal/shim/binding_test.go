@@ -13,6 +13,7 @@ import (
 	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/shim/internal/binding"
+	"github.com/ningw42/copilotd/internal/shimregistry"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage"
 )
@@ -129,7 +130,7 @@ func TestMixedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
 	for _, outer := range []bool{true, false} {
 		var turns []usage.Turn
 		sink := recordFunc(func(turn usage.Turn) { turns = append(turns, turn) })
-		registry := shim.CanonicalRegistry(sink, map[string]string{"A": "B", "AA": "BB", "B": "C"})
+		registry := shimregistry.Canonical(sink, map[string]string{"A": "B", "AA": "BB", "B": "C"})
 		for i := range registry {
 			registry[i].Enabled = true
 		}
@@ -179,7 +180,7 @@ func TestOrderedCreationRewritesReadCurrentMessageOnce(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// A second application of the override would also be visible.
-			registry := shim.CanonicalRegistry(nil, map[string]string{
+			registry := shimregistry.Canonical(nil, map[string]string{
 				"A": "B", "B": "twice", "probe-A": "after-both", "after-both": "twice", "probe-B": "twice",
 			})
 			for i := range registry {
@@ -213,7 +214,7 @@ type recordFunc func(usage.Turn)
 func (f recordFunc) Record(turn usage.Turn) { f(turn) }
 
 func mixedMeterRegistry(record recordFunc, probe shim.Registration, outer bool) (shim.Registry, []string) {
-	registry := shim.CanonicalRegistry(record, nil)
+	registry := shimregistry.Canonical(record, nil)
 	for i := range registry {
 		registry[i].Enabled = registry[i].Name == "usage-meter"
 	}
