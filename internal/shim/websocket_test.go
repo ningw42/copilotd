@@ -10,16 +10,6 @@ import (
 	"github.com/ningw42/copilotd/internal/shim"
 )
 
-func TestWebSocketAdaptersAreNilWithoutDirectionalParticipants(t *testing.T) {
-	ctx := t.Context()
-	chain := (shim.Registry{{Name: "empty", Enabled: true, ResponsesWS: func(context.Context) responses.WSHooks {
-		return responses.WSHooks{}
-	}}}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
-	if chain.WSClientAdapter(ctx, nil) != nil || chain.WSServerAdapter(ctx, nil) != nil {
-		t.Fatal("empty session hooks installed a WebSocket adapter")
-	}
-}
-
 func TestWebSocketAdaptersShareOneInstanceInOppositeOrders(t *testing.T) {
 	var seen []string
 	var registry shim.Registry

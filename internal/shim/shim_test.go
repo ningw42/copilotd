@@ -480,8 +480,8 @@ func TestStreamAdapterSelectionAndHoldSemantics(t *testing.T) {
 }
 
 const (
-	wsCreation   = `{"type":"response.create","model":"m"}`
-	wsCompletion = `{"type":"response.completed","response":{"id":"r","status":"completed","model":"m","usage":{"input_tokens":0,"output_tokens":1}}}`
+	wsCreation          = `{"type":"response.create","model":"m"}`
+	responsesCompletion = `{"type":"response.completed","response":{"id":"r","status":"completed","model":"m","usage":{"input_tokens":0,"output_tokens":1}}}`
 )
 
 func wsProbe(name string, invoke func(string)) Registration {
@@ -504,7 +504,7 @@ func TestWebSocketAdaptersMonitorBothDirectionsWithSharedRecorder(t *testing.T) 
 	probe := wsProbe("both-directions", func(string) { clock.Advance(time.Second) })
 	chain := (Registry{probe}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(requestCtx)
 	chain.WSClientAdapter(requestCtx, monitor).RewriteCreationModel(MessageText, []byte(wsCreation))
-	chain.WSServerAdapter(requestCtx, monitor).Observe([]byte(wsCompletion))
+	chain.WSServerAdapter(requestCtx, monitor).Observe([]byte(responsesCompletion))
 	records := logs.snapshot()
 	if len(records) != 4 {
 		t.Fatalf("WebSocket overrun records = %d, want two pairs", len(records))
@@ -544,7 +544,7 @@ func TestWebSocketDirectionsCountConcurrentOverrunsOnSharedRecorder(t *testing.T
 	}()
 	go func() {
 		defer calls.Done()
-		server.Observe([]byte(wsCompletion))
+		server.Observe([]byte(responsesCompletion))
 	}()
 	if first, second := <-entered, <-entered; first == second {
 		t.Errorf("both probes ran in %s direction", first)
@@ -560,29 +560,29 @@ func TestWebSocketDirectionsCountConcurrentOverrunsOnSharedRecorder(t *testing.T
 	}
 }
 
-func TestWebSocketAdapterContinuesMonitoringAfterServerDrain(t *testing.T) {
+func TestWebSocketAdapterContinuesMonitoringAfterLogContextCancellation(t *testing.T) {
 	clock := newFakeMonitorClock()
 	logs := &hookLogRecorder{minimum: slog.LevelDebug}
 	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
 	requestCtx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
-	drainCtx, startDrain := context.WithCancel(requestCtx)
+	logCtx, cancelLog := context.WithCancel(requestCtx)
 	entered, release := make(chan string, 1), make(chan struct{})
 	chain := (Registry{blockingWSProbe(entered, release)}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(requestCtx)
-	adapter := chain.WSClientAdapter(drainCtx, monitor)
+	adapter := chain.WSClientAdapter(logCtx, monitor)
 	done := make(chan struct{})
 	go func() {
 		adapter.RewriteCreationModel(MessageText, []byte(wsCreation))
 		close(done)
 	}()
 	<-entered
-	startDrain()
+	cancelLog()
 	clock.Advance(time.Second)
 	close(release)
 	<-done
 
 	records := logs.snapshot()
 	if len(records) != 2 || recordedHookState(records[0]) != hookStateInFlight || recordedHookState(records[1]) != hookStateReturned {
-		t.Fatalf("draining WebSocket records = %#v, want crossing/ending pair", records)
+		t.Fatalf("WebSocket records after log context cancellation = %#v, want crossing/ending pair", records)
 	}
 	assertHookOverrunsAttr(t, summary.Finish(requestsummary.ResponseResult{}), 1)
 }
@@ -596,7 +596,7 @@ func TestWebSocketAdaptersConfiguredZeroDisableMonitoring(t *testing.T) {
 	probe := wsProbe("disabled-monitoring", func(string) { calls++; clock.Advance(time.Second) })
 	chain := (Registry{probe}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 	chain.WSClientAdapter(ctx, monitor).RewriteCreationModel(MessageText, []byte(wsCreation))
-	chain.WSServerAdapter(ctx, monitor).Observe([]byte(wsCompletion))
+	chain.WSServerAdapter(ctx, monitor).Observe([]byte(responsesCompletion))
 	if calls != 2 {
 		t.Fatalf("disabled monitoring ran %d callbacks, want 2", calls)
 	}
@@ -675,12 +675,12 @@ func TestMixedPostCommitStepsAttributeEachOverrunToItsRegistration(t *testing.T)
 	}
 	ctx, httpSummary := requestsummary.Begin(t.Context(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, monitor)
-	stream.Transform(ctx, sse.Frame{Type: "response.completed", Raw: []byte("event: response.completed\ndata: " + wsCompletion + "\n\n")})
+	stream.Transform(ctx, sse.Frame{Type: "response.completed", Raw: []byte("event: response.completed\ndata: " + responsesCompletion + "\n\n")})
 	assertHookOverrunsAttr(t, httpSummary.Finish(requestsummary.ResponseResult{}), 2)
 	ctx, wsSummary := requestsummary.Begin(t.Context(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	session := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 	session.WSClientAdapter(ctx, monitor).RewriteCreationModel(MessageText, []byte(wsCreation))
-	session.WSServerAdapter(ctx, monitor).Observe([]byte(wsCompletion))
+	session.WSServerAdapter(ctx, monitor).Observe([]byte(responsesCompletion))
 	assertHookOverrunsAttr(t, wsSummary.Finish(requestsummary.ResponseResult{}), 4)
 	want := []string{
 		"typed:event_transform", "legacy-http:event_transform",

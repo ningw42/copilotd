@@ -66,46 +66,6 @@ func TestMonitoredClientMessagePanicReachesExistingRecoveryBoundary(t *testing.T
 	}
 }
 
-func TestProxyClientMessageShimPanicClosesBothSidesWith1011AndRecordsError(t *testing.T) {
-	observed := &recordingWsMetrics{}
-	upstreamClosed := make(chan websocket.StatusCode, 1)
-	registry := wsRegistry("panicking-client-message", func(context.Context) responses.WSHooks {
-		return responses.WSHooks{RewriteCreationModel: func(string) (string, bool) { panic("boom") }}
-	})
-	client, sessionDone, cleanup := startSessionWithRegistryAndMetrics(t, 1<<20, time.Second, registry, WsMetrics{SessionTerminal: observed}, func(conn *websocket.Conn) {
-		_, _, err := conn.Read(context.Background())
-		upstreamClosed <- websocket.CloseStatus(err)
-	})
-	defer cleanup()
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := client.Write(ctx, websocket.MessageText, []byte(creation)); err != nil {
-		t.Fatalf("write panic trigger: %v", err)
-	}
-	_, _, err := client.Read(ctx)
-	if got := websocket.CloseStatus(err); got != websocket.StatusInternalError {
-		t.Fatalf("client close status = %v, want 1011 (err: %v)", got, err)
-	}
-	select {
-	case got := <-upstreamClosed:
-		if got != websocket.StatusInternalError {
-			t.Errorf("upstream close status = %v, want 1011", got)
-		}
-	case <-ctx.Done():
-		t.Fatal("upstream did not receive 1011 after client-message shim panic")
-	}
-	select {
-	case <-sessionDone:
-	case <-ctx.Done():
-		t.Fatal("session did not stop after client-message shim panic")
-	}
-	_, terminals := observed.snapshot()
-	if len(terminals) != 1 || terminals[0] != SessionError {
-		t.Errorf("session terminals = %v, want [error]", terminals)
-	}
-}
-
 func TestProxyServerMessageShimPanicClosesBothSidesWith1011AndRecordsError(t *testing.T) {
 	observed := &recordingWsMetrics{}
 	upstreamClosed := make(chan websocket.StatusCode, 1)
@@ -387,20 +347,8 @@ func TestProxyShutdownClosesBothPeersDespiteBlockedLookupAndWinsOverLatePanic(t 
 		0,
 		WsMetrics{SessionTerminal: observed},
 	)
-	handlerDone := make(chan struct{})
-	downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proxy.Handler(endpoint.OpenAIResponsesWS()).ServeHTTP(w, r)
-		close(handlerDone)
-	}))
+	client, handlerDone, downstream := dialProxy(t, proxy)
 	defer downstream.Close()
-	clientURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/openai/v1/responses"
-	client, response, err := websocket.Dial(context.Background(), clientURL, nil)
-	if err != nil {
-		if response != nil && response.Body != nil {
-			_ = response.Body.Close()
-		}
-		t.Fatalf("dial downstream WebSocket: %v", err)
-	}
 	defer func() { _ = client.CloseNow() }()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)

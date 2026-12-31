@@ -66,7 +66,7 @@ func BenchmarkHookMonitoring(b *testing.B) {
 		b.Run("websocket_server_message/"+monitoring.name, func(b *testing.B) {
 			chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 			adapter := chain.WSServerAdapter(ctx, NewMonitor(logger, monitoring.threshold))
-			message := []byte(wsCompletion)
+			message := []byte(responsesCompletion)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
