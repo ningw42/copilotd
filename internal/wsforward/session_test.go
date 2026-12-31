@@ -23,6 +23,7 @@ import (
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/shim/shimtest"
+	"github.com/ningw42/copilotd/internal/shimregistry"
 )
 
 func TestProxyAppliesClientMessageShimAndPreservesKinds(t *testing.T) {
@@ -246,7 +247,7 @@ func TestProxyPreservesResponsesMessagesWithChangingItemIDs(t *testing.T) {
 		{websocket.MessageText, `{"type":"response.output_item.done","output_index":0,"item":{"id":"id-done"}}`},
 		{websocket.MessageText, `{"type":"response.completed","response":{"output":[{"id":"id-terminal"}]}}`},
 	}
-	registry := shim.CanonicalRegistry(nil, nil)
+	registry := shimregistry.Canonical(nil, nil)
 	client, sessionDone, cleanup := startSessionWithRegistryAndMetrics(t, 1<<20, time.Second, registry, WsMetrics{SessionTerminal: observed}, func(conn *websocket.Conn) {
 		for _, msg := range messages {
 			if err := conn.Write(ctx, msg.kind, []byte(msg.data)); err != nil {

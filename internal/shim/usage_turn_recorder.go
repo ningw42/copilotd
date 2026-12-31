@@ -10,7 +10,9 @@ import (
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
-func usageMeterRegistration(sink usage.Sink) Registration {
+// UsageMeterRegistration binds the existing meter for registry assembly.
+// The legacy factories remain private until the meter migrations in #323.
+func UsageMeterRegistration(sink usage.Sink) Registration {
 	row := Registration{Name: "usage-meter"}
 	if sink == nil {
 		return row

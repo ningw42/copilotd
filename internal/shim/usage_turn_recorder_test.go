@@ -9,6 +9,12 @@ import (
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
+func enabledUsageMeterRegistry(sink usage.Sink) Registry {
+	meter := UsageMeterRegistration(sink)
+	meter.Enabled = true
+	return Registry{meter}
+}
+
 func TestTurnRecorderOverwritesOwnedMetadataAndPreservesCompletionEvidence(t *testing.T) {
 	sink := &memoryUsageSink{}
 	recorder := newTurnRecorder(logging.WithRequestID(context.Background(), "captured-request"), sink)

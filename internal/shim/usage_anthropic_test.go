@@ -18,8 +18,7 @@ import (
 )
 
 func enabledAnthropicUsageChain(ctx context.Context, sink usage.Sink) *Chain {
-	registry := CanonicalRegistry(sink, nil)
-	registry[len(registry)-1].Enabled = true
+	registry := enabledUsageMeterRegistry(sink)
 	return registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
 }
 

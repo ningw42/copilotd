@@ -34,6 +34,7 @@ import (
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/server"
 	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/shimregistry"
 	"github.com/ningw42/copilotd/internal/upstream"
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/pricing"
@@ -707,7 +708,7 @@ func logCodexCatalogStaging(logger *slog.Logger, cfg config.ServeConfig) {
 }
 
 func configuredShimRegistry(cfg config.ServeConfig, sink usage.Sink) shim.Registry {
-	registry := shim.CanonicalRegistry(sink, cfg.ModelOverrides)
+	registry := shimregistry.Canonical(sink, cfg.ModelOverrides)
 	for i := range registry {
 		switch registry[i].Name {
 		case "nop":

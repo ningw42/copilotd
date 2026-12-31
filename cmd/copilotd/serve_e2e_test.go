@@ -183,6 +183,17 @@ func shimEchoUpstream(t *testing.T) string {
 	return upstream.URL
 }
 
+func checkShimWebSocketEcho(t *testing.T, ctx context.Context, conn *websocket.Conn, kind websocket.MessageType, payload, want string) {
+	t.Helper()
+	if err := conn.Write(ctx, kind, []byte(payload)); err != nil {
+		t.Fatal(err)
+	}
+	gotKind, got, err := conn.Read(ctx)
+	if err != nil || gotKind != kind || string(got) != want {
+		t.Fatalf("WebSocket echo = %v %q %v, want %v %q", gotKind, got, err, kind, want)
+	}
+}
+
 func checkRejectedSession(t *testing.T, ctx context.Context, base string, logs *usageReportLogs) {
 	t.Helper()
 	_, resp, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(base, "http")+"/openai/v1/responses", &websocket.DialOptions{
@@ -220,13 +231,7 @@ func TestServedEmptyAndNopWebSocketPassthroughAndSummary(t *testing.T) {
 			{websocket.MessageText, `{ "type":"response.create", "model":"a" }`},
 			{websocket.MessageBinary, "\xff\x00"},
 		} {
-			if err := conn.Write(ctx, msg.kind, []byte(msg.payload)); err != nil {
-				t.Fatal(err)
-			}
-			kind, got, err := conn.Read(ctx)
-			if err != nil || kind != msg.kind || string(got) != msg.payload {
-				t.Fatalf("nop=%v: echo = %v %q %v, want %v %q", nop, kind, got, err, msg.kind, msg.payload)
-			}
+			checkShimWebSocketEcho(t, ctx, conn, msg.kind, msg.payload, msg.payload)
 		}
 		_ = conn.Close(websocket.StatusNormalClosure, "done")
 		logs.await(t, "msg=access", "request_id=established", "hook_overruns=0", "msgs_c2u=2", "msgs_u2c=2")
@@ -277,14 +282,8 @@ func TestServeLifecycleUsesSuppliedShimRegistryForHTTPAndWebSocket(t *testing.T)
 		conn := dialUsageMeterWebSocket(t, base, "session")
 		defer func() { _ = conn.CloseNow() }()
 		for msg := 1; msg <= 2; msg++ {
-			if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt"}`)); err != nil {
-				t.Fatal(err)
-			}
-			kind, got, err := conn.Read(ctx)
 			want := fmt.Sprintf(`{"type":"response.create","model":"session-%d-%d-gpt"}`, session, msg)
-			if err != nil || kind != websocket.MessageText || string(got) != want {
-				t.Fatalf("echo = %v %q %v, want Text %q", kind, got, err, want)
-			}
+			checkShimWebSocketEcho(t, ctx, conn, websocket.MessageText, `{"type":"response.create","model":"gpt"}`, want)
 		}
 		_ = conn.Close(websocket.StatusNormalClosure, "done")
 	}
