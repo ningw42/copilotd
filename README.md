@@ -71,6 +71,10 @@ model ID that accepts `/chat/completions` on Copilot. Chat-only models are not
 added to the OpenAI catalog. This route does not translate Google-native requests
 or support WebSockets. See the [Pi configuration and fixture check](docs/verification/chat-completions.md).
 
+On Responses SSE and WebSocket, copilotd forwards Copilot's item IDs unchanged,
+even if an item's ID changes mid-stream. If you configured the former item-ID
+Shim, see the [upgrade note](CONFIGURATION.md#serve) before upgrading.
+
 Embeddings, multi-tenant keys/quotas/billing, and multi-account
 pooling are not supported. Responses retrieve, delete, cancel, and input-item
 operations are [out of scope](.out-of-scope/responses-management-operations.md);

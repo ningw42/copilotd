@@ -471,9 +471,8 @@ no reset. Retained session state stays bounded independently of session length.
 
 This replaces the old draft's sequential-turn assumption and single-slot guard.
 The contract is supported by three dedicated recorded Copilot fixtures, one for
-each OpenAI transport (§11.3); existing item-ID tests are not treated as usage
-evidence. If Copilot omits required fields, observation is skipped; silently
-reviving shared-slot accumulation is not the fallback.
+each OpenAI transport (§11.3). If Copilot omits required fields, observation
+is skipped; silently reviving shared-slot accumulation is not the fallback.
 
 ---
 
@@ -972,7 +971,8 @@ completed status, and usage. All six approved scalar counts occur on every path.
 Primary Responses sources establish that `cached_tokens` and
 `cache_write_tokens` are subsets of complete `input_tokens`; the recorded zero
 cache writes prove field presence on those requests, not non-zero Copilot cache
-accounting. The older item-ID stabilizer fixtures remain non-evidence for usage.
+accounting. The [historical item-ID capture](../adr/0011-responses-item-id-stabilization-policy.md)
+was not used as usage evidence.
 
 The 2026-09-05 account had no working Anthropic Messages model, so no live
 Copilot Anthropic fixture exists. The replacement evidence accepted in the
@@ -1083,8 +1083,9 @@ fake Copilot upstream and a temporary database:
   the meter off and 502s with it on. Cover delayed commit, recomputed length,
   non-SSE error bodies, classified read failures/timeouts, and cancellation.
 - Non-identity buffered responses bypass metering; unsupported-encoding SSE is
-  rejected before hooks. Exercise metering with the item-id stabilizer enabled
-  to prove innermost observation and unchanged payload behavior compose.
+  rejected before hooks. Exercise metering with differing upstream item IDs
+  to verify native response identity and counts without changing SSE frames
+  or WebSocket Messages.
 
 Run Go checks through `nix develop` per `AGENTS.md`, including the race suite;
 `nix flake check` verifies the complete local build/check set. Separately verify

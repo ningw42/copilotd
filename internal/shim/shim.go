@@ -28,15 +28,6 @@
 // Registrations may declaratively restrict construction to selected
 // Surface/Route pairs with Scope; a nil Scope includes every pair.
 //
-// The Responses item-id stabilizer is registered as
-// responses-item-id-stabilizer and is governed by the
-// --shim-responses-item-id-stabilizer-enabled flag, represented in
-// configuration as ShimResponsesItemIDStabilizerEnabled. It is opt-in, off by
-// default, and scoped to OpenAI /responses. On both SSE and server-to-client
-// WebSocket paths, it pins the first genuine upstream item id per output index
-// and rewrites later item-id surfaces to that value. This is an Alteration, not
-// Fabrication: it never mints an id.
-//
 // The Model override is registered as model-override and is governed by the
 // --shim-model-override-enabled and --model-overrides flags, represented in
 // configuration as ShimModelOverrideEnabled and ModelOverrides. It is opt-in,
@@ -431,16 +422,6 @@ func CanonicalRegistry(sink usage.Sink, modelOverrides map[string]string) Regist
 			Enabled: false,
 			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
 				return NopShim{}
-			},
-		},
-		{
-			Name:    "responses-item-id-stabilizer",
-			Enabled: false,
-			Scope: func(surface endpoint.Surface, route endpoint.Route) bool {
-				return surface == endpoint.OpenAI && route == endpoint.RouteOpenAIResponses
-			},
-			New: func(context.Context, endpoint.Surface, endpoint.Route) any {
-				return newResponsesItemIDStabilizer()
 			},
 		},
 		// The Usage meter observes the substituted upstream-bound model.

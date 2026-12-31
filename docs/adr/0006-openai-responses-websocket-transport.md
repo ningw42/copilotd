@@ -32,9 +32,9 @@ as ADR-0010, and is merged here so the transport has one decision record.
   could drop unknown fields or reject new event types, violating the
   payload-opaque forwarding policy.
 - **Keep the transport hook-free** (the original stance): rejected — a parity gap
-  a shim closes on the HTTP/SSE path (for example, stabilizing OpenAI Responses
-  item IDs) then cannot be closed on the WebSocket transport, splitting one shim
-  concept across transports.
+  a shim closes on the HTTP/SSE path then cannot be closed on the WebSocket
+  transport, splitting one shim concept across transports. The original example
+  was the now-retired [item-ID policy](0011-responses-item-id-stabilization-policy.md).
 - **A WebSocket-specific transform mechanism**: rejected — a second, parallel
   registry and chain would fork the unified shim concept and duplicate the
   fold/ordering logic, and a shim could not share logic and state across HTTP,

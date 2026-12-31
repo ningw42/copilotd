@@ -1,6 +1,12 @@
 # Responses item-id stabilization shim (opt-in, cross-transport)
 
-Status: implemented; post-commit hook contract amended by [ADR-0014](../adr/0014-infallible-post-commit-shim-hooks.md).
+Status: historical. [ADR-0011](../adr/0011-responses-item-id-stabilization-policy.md)
+records why [#321](https://github.com/ningw42/copilotd/issues/321) retired the
+Shim, its toggle and its dedicated tests. The original design below describes
+the behavior seen in the [2026-07-23 capture](https://github.com/ningw42/copilotd/blob/eb90b0e46fd93f038245373184186b29027ac5b6/internal/shim/testdata/responses_item_id_churn.sse),
+not a current upstream guarantee. Registration scope (§6) and the post-commit
+hook contract amended by [ADR-0014](../adr/0014-infallible-post-commit-shim-hooks.md)
+remain in force.
 
 Design for copilotd's **first concrete shim**: an opt-in transform that stabilizes
 the churning per-item `id` GitHub Copilot emits on the OpenAI Responses stream, so

@@ -238,11 +238,9 @@ _Avoid_: request, session
 **Decline by passthrough**:
 The required outcome when a post-commit shim cannot confidently interpret an SSE
 frame or WebSocket Message: return that input unchanged and continue the stream or
-session. This is distinct from an intentional drop or an SSE hold. The Responses item-id
-stabilizer is the canonical example — malformed or unrecognized payloads stay
-byte-verbatim rather than faulting the transport. The Model override applies the
-same outcome to inference requests it cannot interpret, even though its HTTP
-request hook could reject.
+session. This is distinct from an intentional drop or an SSE hold. The Model
+override applies the same outcome to inference requests it cannot interpret,
+even though its HTTP request hook could reject them.
 _Avoid_: fail open, ignore the error
 
 **Prelude**:
@@ -363,18 +361,6 @@ never hangs; a raw passthrough Route does not acquire SSE semantics from a
 with a forwarded upstream terminal.
 _Avoid_: fake terminal, injected error (unqualified)
 
-**Responses item-id stabilizer**:
-A shim-owned, opt-in transform that pins one genuine upstream `id` per `output_index`
-and rewrites later id-bearing events to it, on both OpenAI `/responses` transports
-(SSE and WebSocket), so `id`-keyed clients stop corrupting on Copilot's per-event id
-churn. An **Alteration**, **not** a copilotd-originated signal: no id is minted, so
-the wire still carries only upstream-basis values. Registered as
-`responses-item-id-stabilizer` and enabled by
-`--shim-responses-item-id-stabilizer-enabled` /
-`ShimResponsesItemIDStabilizerEnabled`; opt-in and off by default. A governed entry
-in the divergence ledger.
-_Avoid_: id rewriting (unqualified); id minting (nothing is minted).
-
 ### Divergence
 
 **Divergence ledger**:
@@ -393,8 +379,8 @@ fabricate information without an upstream basis."
 
 **Alteration**:
 A divergence that rewrites an **upstream-basis** value to another upstream-basis
-value, **fabricating nothing** — e.g. the Responses item-id stabilizer pinning one
-genuine upstream id per `output_index`. A request-side Alteration instead replaces
+value, **fabricating nothing** — for example, replacing dots with hyphens in
+Anthropic Catalog model IDs. A request-side Alteration instead replaces
 a client-supplied value in the request sent to Copilot with an explicit
 operator-configured one, as the **Model override** does. Opt-in and off by default; enumerated by the
 divergence ledger and exposed through a config flag. Transport-owned Alterations

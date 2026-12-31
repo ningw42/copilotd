@@ -712,8 +712,6 @@ func configuredShimRegistry(cfg config.ServeConfig, sink usage.Sink) shim.Regist
 		switch registry[i].Name {
 		case "nop":
 			registry[i].Enabled = cfg.ShimNopEnabled
-		case "responses-item-id-stabilizer":
-			registry[i].Enabled = cfg.ShimResponsesItemIDStabilizerEnabled
 		case "model-override":
 			registry[i].Enabled = cfg.ShimModelOverrideEnabled
 		case "usage-meter":

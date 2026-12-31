@@ -1032,56 +1032,6 @@ func TestShimNopEnabledRejectsMalformedValues(t *testing.T) {
 	}
 }
 
-func TestShimResponsesItemIDStabilizerEnabledConfigPrecedence(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "copilotd.toml")
-	if err := os.WriteFile(path, []byte("shim-responses-item-id-stabilizer-enabled = true\n"), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-	omittedPath := filepath.Join(t.TempDir(), "old-copilotd.toml")
-	if err := os.WriteFile(omittedPath, []byte("log-level = \"info\"\n"), 0o600); err != nil {
-		t.Fatalf("write old config: %v", err)
-	}
-
-	tests := []struct {
-		name string
-		args []string
-		env  map[string]string
-		want bool
-	}{
-		{name: "shim default", want: false},
-		{name: "old TOML omission keeps default", args: []string{"--config", omittedPath}, want: false},
-		{name: "TOML overrides default", args: []string{"--config", path}, want: true},
-		{
-			name: "env overrides TOML",
-			args: []string{"--config", path},
-			env:  map[string]string{"COPILOTD_SHIM_RESPONSES_ITEM_ID_STABILIZER_ENABLED": "false"},
-			want: false,
-		},
-		{
-			name: "flag overrides env",
-			args: []string{"--config", path, "--shim-responses-item-id-stabilizer-enabled=true"},
-			env:  map[string]string{"COPILOTD_SHIM_RESPONSES_ITEM_ID_STABILIZER_ENABLED": "false"},
-			want: true,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			env := map[string]string{"COPILOTD_APIKEY": testAPIKey}
-			for key, value := range tc.env {
-				env[key] = value
-			}
-			got, err := loadServe(tc.args, envFunc(env))
-			if err != nil {
-				t.Fatalf("loadServe() error = %v", err)
-			}
-			if got.ShimResponsesItemIDStabilizerEnabled != tc.want {
-				t.Errorf("ShimResponsesItemIDStabilizerEnabled = %t, want %t", got.ShimResponsesItemIDStabilizerEnabled, tc.want)
-			}
-		})
-	}
-}
-
 func TestAnthropicCatalogModelIDNormalizationEnabledConfigPrecedence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "copilotd.toml")
 	if err := os.WriteFile(path, []byte("anthropic-catalog-model-id-normalization-enabled = true\n"), 0o600); err != nil {
@@ -1131,39 +1081,11 @@ func TestAnthropicCatalogModelIDNormalizationEnabledConfigPrecedence(t *testing.
 	}
 }
 
-func TestShimResponsesItemIDStabilizerEnabledRejectsMalformedValues(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "copilotd.toml")
-	if err := os.WriteFile(path, []byte("shim-responses-item-id-stabilizer-enabled = \"not-a-bool\"\n"), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	tests := []struct {
-		name string
-		args []string
-		env  map[string]string
-	}{
-		{name: "flag", args: []string{"--apikey", testAPIKey, "--shim-responses-item-id-stabilizer-enabled=not-a-bool"}},
-		{name: "env", args: []string{"--apikey", testAPIKey}, env: map[string]string{"COPILOTD_SHIM_RESPONSES_ITEM_ID_STABILIZER_ENABLED": "not-a-bool"}},
-		{name: "TOML", args: []string{"--apikey", testAPIKey, "--config", path}},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := loadServe(tc.args, envFunc(tc.env))
-			if err == nil {
-				t.Fatal("loadServe() error = nil, want malformed shim toggle rejected")
-			}
-			if !strings.Contains(err.Error(), "shim-responses-item-id-stabilizer-enabled") {
-				t.Errorf("error = %q, want shim-responses-item-id-stabilizer-enabled context", err)
-			}
-		})
-	}
-}
-
-func TestRemovedUpstreamBaseSettingsHaveNoEffect(t *testing.T) {
+func TestRemovedServeSettingsHaveNoEffect(t *testing.T) {
 	t.Run("environment variable", func(t *testing.T) {
 		got, err := loadServe([]string{"--apikey", testAPIKey}, envFunc(map[string]string{
-			"COPILOTD_UPSTREAM_BASE": "https://redirect.example.invalid",
+			"COPILOTD_UPSTREAM_BASE":                             "https://redirect.example.invalid",
+			"COPILOTD_SHIM_RESPONSES_ITEM_ID_STABILIZER_ENABLED": "true",
 		}))
 		if err != nil {
 			t.Fatalf("loadServe() error = %v", err)
@@ -1175,7 +1097,7 @@ func TestRemovedUpstreamBaseSettingsHaveNoEffect(t *testing.T) {
 
 	t.Run("TOML setting", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "copilotd.toml")
-		if err := os.WriteFile(path, []byte("upstream-base = \"https://redirect.example.invalid\"\n"), 0o600); err != nil {
+		if err := os.WriteFile(path, []byte("upstream-base = \"https://redirect.example.invalid\"\nshim-responses-item-id-stabilizer-enabled = true\n"), 0o600); err != nil {
 			t.Fatalf("write config: %v", err)
 		}
 		got, err := loadServe([]string{"--apikey", testAPIKey, "--config", path}, noEnv())
@@ -1744,10 +1666,9 @@ func TestConfigLogValueEmitsOnlyNonSecretFields(t *testing.T) {
 		MaxRequestBytes:           33554432,
 		MaxBufferedResponseBytes:  16777216,
 		AnthropicCatalogModelIDNormalizationEnabled: true,
-		ShimNopEnabled:                       true,
-		ShimResponsesItemIDStabilizerEnabled: true,
-		ShimUsageMeterEnabled:                true,
-		ShimModelOverrideEnabled:             true,
+		ShimNopEnabled:           true,
+		ShimUsageMeterEnabled:    true,
+		ShimModelOverrideEnabled: true,
 		ModelOverrides: map[string]string{
 			"gpt-5.6-sol": "gpt-5.6-sol-fast",
 			"A":           "B",
@@ -1797,7 +1718,6 @@ func TestConfigLogValueEmitsOnlyNonSecretFields(t *testing.T) {
 		"config.max-buffered-response-bytes=16777216",
 		"config.anthropic-catalog-model-id-normalization-enabled=true",
 		"config.shim-nop-enabled=true",
-		"config.shim-responses-item-id-stabilizer-enabled=true",
 		"config.shim-usage-meter-enabled=true",
 		"config.shim-model-override-enabled=true",
 		`config.model-overrides="A=B,gpt-5.6-sol=gpt-5.6-sol-fast"`,
@@ -1860,7 +1780,6 @@ func TestConfigLogValueEmitsOnlyNonSecretFields(t *testing.T) {
 		"max-buffered-response-bytes",
 		"anthropic-catalog-model-id-normalization-enabled",
 		"shim-nop-enabled",
-		"shim-responses-item-id-stabilizer-enabled",
 		"shim-usage-meter-enabled",
 		"usage-db-path",
 		"usage-pricing-refresh-interval",

@@ -1,6 +1,8 @@
 # Concentrate SSE data-payload interpretation and replacement
 
-Status: implemented.
+Status: implemented. The original consumer described below, the Responses
+item-id stabilizer, was later [retired](../adr/0011-responses-item-id-stabilization-policy.md).
+Both `Frame.Data` and `Frame.WithData` remain part of the SSE interface.
 
 Implements Candidate 2 from the 2026-09-04 architecture review, narrowed to a
 small on-demand interface in `internal/sse`. The integration and review baseline
