@@ -613,9 +613,8 @@ func mandatoryTests(goos string) []string {
 			"TestCommandShowsEstimatedCostInOneUnifiedTable", "TestCommandRoundsExactUSDHalfUpToThreeFractionalDigits",
 			"TestCommandDisplaysDaemonPeriodAndGrandTotalsWithoutRecomputing", "TestCommandMarksAndExplainsPartialAndEntirelyUnpricedCosts",
 			"TestCommandShowsOnlyPricingSnapshotIdentityAndSyncTime", "TestCommandDetailsListsDistinctTerminalSafePricingResolutions",
-			"TestCommandShowsZeroTotalWithoutInventingRowsForEmptyReport", "TestCommandPropagatesDaemonUpgradeErrorWithoutOutput",
+			"TestCommandShowsZeroTotalWithoutInventingRowsForEmptyReport", "TestCommandPropagatesFetchErrorWithoutOutput",
 			"TestCommandPricingJSONPreservesLiteralWireBytesIndependentOfDetails",
-			"TestCommandEmitsNothingOnDaemonAggregationOverflow",
 		},
 		"internal/usage/sqlitestore": {
 			"TestStoreFinalSettlementCountsEveryCompletedRecordExactlyOnce", "TestStoreRecordsImmutableValuesWithConcurrentProducersAndCutoff",

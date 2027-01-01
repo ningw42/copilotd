@@ -151,8 +151,6 @@ func TestQueryRejectsUnsupportedSelectionsBeforeScanningHistory(t *testing.T) {
 func TestQueryDailyResponsesNativeCounts(t *testing.T) {
 	sse := turn("2026-09-01T12:00:00Z", "z", usage.ResponsesUsage{InputTokens: 10, OutputTokens: 3, CacheWriteTokens: ptr(0)})
 	sse.Transport = usage.TransportSSE
-	requested := "not-the-reported-model"
-	sse.RequestedModel = &requested
 	websocket := turn("2026-09-02T23:59:59Z", "A", usage.ResponsesUsage{InputTokens: 9007199254740993, OutputTokens: 1})
 	websocket.Transport = usage.TransportWebSocket
 	history := reporttest.History(

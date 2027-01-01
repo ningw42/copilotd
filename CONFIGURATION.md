@@ -330,7 +330,8 @@ These are **native** counts, not the comparable Input column above:
 
 ```sh
 sqlite3 -readonly -header "$USAGE_DB" <<'SQL'
-SELECT at_utc, protocol, transport, model, json_quote(requested_model) AS requested_model,
+SELECT at_utc, protocol, transport, json_quote(model) AS model,
+       json_quote(requested_model) AS requested_model,
        json_extract(native_usage, '$.input_tokens') AS native_input,
        json_extract(native_usage, '$.output_tokens') AS output,
        json_quote(json_extract(evidence, '$.service_tier')) AS service_tier

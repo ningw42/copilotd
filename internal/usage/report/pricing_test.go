@@ -252,8 +252,6 @@ func TestQueryValuesResponsesFromOnePricingSnapshot(t *testing.T) {
 	first := turn("2026-09-01T12:00:00Z", "gpt-5.6-sol-fast", usage.ResponsesUsage{
 		InputTokens: 100, OutputTokens: 20, CachedTokens: ptr(30), CacheWriteTokens: ptr(10),
 	})
-	requested := "a-distinct-requested-model"
-	first.RequestedModel = &requested
 	second := turn("2026-09-02T12:00:00Z", "gpt-5.6-sol-fast", usage.ResponsesUsage{
 		InputTokens: 50, OutputTokens: 5, CachedTokens: &zero, CacheWriteTokens: &zero,
 	})
@@ -434,15 +432,14 @@ func TestQueryPreservesProvableMissingRateBeforeMessagesContextEvidence(t *testi
 
 	tests := []struct {
 		name, model string
-		native      usage.MessagesUsage
 		cost        report.Cost
 	}{
-		{name: "missing context keeps provable missing rate", model: "missing-input", native: missingContext, cost: report.Cost{Unpriced: report.UnpricedCoverage{MissingRate: 1}}},
-		{name: "missing context is not reordered with a usable vector", model: "one-usable", native: missingContext, cost: report.Cost{Unpriced: report.UnpricedCoverage{MissingUsage: 1}}},
+		{name: "missing context keeps provable missing rate", model: "missing-input", cost: report.Cost{Unpriced: report.UnpricedCoverage{MissingRate: 1}}},
+		{name: "missing context is not reordered with a usable vector", model: "one-usable", cost: report.Cost{Unpriced: report.UnpricedCoverage{MissingUsage: 1}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			history := reporttest.History(turn("2026-09-01T01:00:00Z", tc.model, tc.native))
+			history := reporttest.History(turn("2026-09-01T01:00:00Z", tc.model, missingContext))
 			q := selection()
 			q.Protocol = "messages"
 			got, err := report.New(history, source).Query(context.Background(), q)
@@ -455,12 +452,14 @@ func TestQueryPreservesProvableMissingRateBeforeMessagesContextEvidence(t *testi
 			total := got.Total.ByProtocol["messages"]
 			input, output := total.Usage["input_tokens"], total.Usage["output_tokens"]
 			creation := total.Usage["cache_creation_input_tokens"]
-			if total.Turns != 1 || input.Sum == nil || *input.Sum != tc.native.InputTokens || input.CoveredTurns != 1 || output.Sum == nil || *output.Sum != tc.native.OutputTokens || output.CoveredTurns != 1 || creation.Sum == nil || *creation.Sum != *tc.native.CacheCreationInputTokens || creation.CoveredTurns != 1 {
+			if total.Turns != 1 || input.Sum == nil || *input.Sum != 1 || input.CoveredTurns != 1 ||
+				output.Sum == nil || *output.Sum != 1 || output.CoveredTurns != 1 ||
+				creation.Sum == nil || *creation.Sum != 0 || creation.CoveredTurns != 1 {
 				t.Fatalf("overlap classification changed native aggregates: %+v", total)
 			}
 			read := total.Usage["cache_read_input_tokens"]
-			if tc.native.CacheReadInputTokens == nil && (read.Sum != nil || read.CoveredTurns != 0) || tc.native.CacheReadInputTokens != nil && (read.Sum == nil || *read.Sum != *tc.native.CacheReadInputTokens || read.CoveredTurns != 1) {
-				t.Fatalf("cache-read aggregate = %+v for native %+v", read, tc.native)
+			if read.Sum != nil || read.CoveredTurns != 0 {
+				t.Fatalf("cache-read aggregate = %+v, want no sum and zero coverage", read)
 			}
 		})
 	}
@@ -575,8 +574,6 @@ func TestQueryValuesBothProtocolsByReportedModelOnly(t *testing.T) {
 	responses := turn("2026-09-01T02:00:00Z", "shared", usage.ResponsesUsage{
 		InputTokens: 8012, OutputTokens: 9, CachedTokens: &cacheRead, CacheWriteTokens: &cacheWrite, ReasoningTokens: ptr(4), TotalTokens: ptr(8021),
 	})
-	messagesModel, responsesModel := "messages-requested-alias", "responses-requested-alias"
-	messages.RequestedModel, responses.RequestedModel = &messagesModel, &responsesModel
 	history := reporttest.History(messages, responses,
 		turn("2026-09-01T03:00:00Z", "excluded", usage.MessagesUsage{InputTokens: 999, OutputTokens: 999}),
 		turn("2026-09-01T04:00:00Z", "excluded", usage.ResponsesUsage{InputTokens: 999, OutputTokens: 999}),

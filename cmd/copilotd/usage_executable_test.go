@@ -30,7 +30,6 @@ import (
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 	"github.com/ningw42/copilotd/internal/usage/report"
 	"github.com/ningw42/copilotd/internal/usage/reporthttp"
-	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
 // This is an OS-process acceptance test, not a call to run or a renderer. The
@@ -39,27 +38,21 @@ import (
 func TestUsageExecutableAcceptance(t *testing.T) {
 	binary := usageAcceptanceBinary(t)
 	path := filepath.Join(t.TempDir(), "private", "usage.db")
-	store, err := sqlitestore.Open(path, logging.ForComponent(discardLogger(t), "internal/usage/sqlitestore"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	at := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	var turns []usage.Turn
 	number := func(n int64) *int64 { return &n }
 	for _, model := range []string{"Model", " model ", "模型"} {
 		for _, counts := range []usage.Usage{
 			usage.MessagesUsage{InputTokens: 12, OutputTokens: 9, CacheCreationInputTokens: number(2000), CacheReadInputTokens: number(6000), Ephemeral5mInputTokens: number(750), Ephemeral1hInputTokens: number(1250), ThinkingTokens: number(4)},
 			usage.ResponsesUsage{InputTokens: 8012, OutputTokens: 9, CacheWriteTokens: number(2000), CachedTokens: number(6000), ReasoningTokens: number(4), TotalTokens: number(8021)},
 		} {
-			store.Record(usage.Turn{At: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), Model: model, Transport: usage.TransportBuffered, Usage: counts})
+			turns = append(turns, usage.Turn{At: at, Model: model, Transport: usage.TransportBuffered, Usage: counts})
 		}
 	}
 	for _, cached := range []*int64{number(0), nil} {
-		store.Record(usage.Turn{At: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), Model: "partial", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1, CachedTokens: cached}})
+		turns = append(turns, usage.Turn{At: at, Model: "partial", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1, CachedTokens: cached}})
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if result := store.Close(ctx); !result.DriverCleanupCompleted || result.FinalFlushLosses != 0 {
-		t.Fatalf("history setup: %+v", result)
-	}
+	seedUsageHistory(t, path, turns...)
 	endpoint := startUsageExecutable(t, binary, path, true)
 	base := []string{"usage", "--endpoint", endpoint, "--timezone", "UTC", "--since", "2026-09-01", "--until", "2026-09-02"}
 	t.Run("compact", func(t *testing.T) {

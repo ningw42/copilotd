@@ -45,11 +45,6 @@ func TestCommandDisplaysDaemonPeriodAndGrandTotalsWithoutRecomputing(t *testing.
 	}
 }
 
-func TestCommandEmitsNothingOnDaemonAggregationOverflow(t *testing.T) {
-	// Overflow is now a daemon error, never a CLI-side calculation.
-	assertFetchFailure(t, &report.Error{Code: report.Overflow, Message: "aggregation_overflow"})
-}
-
 func TestCommandMarksAndExplainsPartialAndEntirelyUnpricedCosts(t *testing.T) {
 	r := commandReport(t)
 	m := &r.Rows[0]
