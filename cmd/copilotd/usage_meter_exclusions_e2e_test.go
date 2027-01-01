@@ -70,9 +70,6 @@ func TestServeLifecycleUsageMeterExcludesCountTokensAndCatalogs(t *testing.T) {
 		t.Errorf("count_tokens = %d %q, want unchanged estimate payload", resp.StatusCode, body)
 	}
 
-	// Count Tokens is an unmetered inference Endpoint; raw passthrough and
-	// Catalogs must not even construct a Chain.
-	logs.await(t, "msg=access", "request_id=excluded-count-tokens", "hook_overruns=0")
 	paths := []string{"/models", "/anthropic/v1/models", "/openai/v1/models", "/openai/v1/models?client_version=fixture"}
 	for _, path := range paths {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, harness.baseURL+path, nil)
@@ -130,7 +127,15 @@ func TestServeLifecycleUsageMeterExcludesCountTokensAndCatalogs(t *testing.T) {
 
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
-	access := phase4LogLinesContaining(logs.String(), "msg=access", "request_id=excluded-catalog")
+
+	// Count Tokens is an unmetered inference Endpoint; raw passthrough and
+	// Catalogs must not even construct a Chain.
+	snapshot := logs.String()
+	counts := phase4LogLinesContaining(snapshot, "msg=access", "request_id=excluded-count-tokens")
+	if len(counts) != 1 || !strings.Contains(counts[0], "hook_overruns=0") {
+		t.Errorf("want one Count Tokens access record with zero hook overruns, got %v", counts)
+	}
+	access := phase4LogLinesContaining(snapshot, "msg=access", "request_id=excluded-catalog")
 	if len(access) != len(paths) {
 		t.Fatalf("got %d catalog/raw access records, want %d", len(access), len(paths))
 	}

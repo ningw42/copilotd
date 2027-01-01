@@ -1,6 +1,7 @@
 package shim_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/ningw42/copilotd/internal/config"
@@ -38,13 +39,12 @@ func TestCanonicalRegistrationDefaults(t *testing.T) {
 // result still participates in construction; nop must not even do that.
 func TestCanonicalRegistrationMatrix(t *testing.T) {
 	registry := allShimsEnabled(nil, &memoryUsageSink{})
-	assertNoFactories(t, registry[0])
-	ctx := t.Context()
+	assertFactories(t, registry[0])
 	override, meter := registry[1], registry[2]
-	if override.Messages == nil || override.CountTokens == nil || override.ResponsesHTTP == nil ||
-		override.ResponsesWS == nil || override.ChatCompletions == nil || override.Interactions == nil {
-		t.Fatal("Model override must bind all six Endpoints")
-	}
+	assertFactories(t, override, "Messages", "CountTokens", "ResponsesHTTP", "ResponsesWS", "ChatCompletions", "Interactions")
+	assertFactories(t, meter, "Messages", "ResponsesHTTP", "ResponsesWS")
+
+	ctx := t.Context()
 	msg, http, ws := override.Messages(ctx), override.ResponsesHTTP(ctx), override.ResponsesWS(ctx)
 	if msg.RewriteRequestModel == nil || http.RewriteRequestModel == nil || ws.RewriteCreationModel == nil ||
 		override.CountTokens(ctx).RewriteRequestModel == nil || override.ChatCompletions(ctx).RewriteRequestModel == nil ||
@@ -55,10 +55,6 @@ func TestCanonicalRegistrationMatrix(t *testing.T) {
 		http.ObserveCompletion != nil || ws.ObserveCompletion != nil {
 		t.Error("Model override must not install observers")
 	}
-	if meter.Messages == nil || meter.ResponsesHTTP == nil || meter.ResponsesWS == nil ||
-		meter.CountTokens != nil || meter.ChatCompletions != nil || meter.Interactions != nil {
-		t.Fatal("Usage meter must bind only Messages and both Responses Endpoints")
-	}
 	msg, http, ws = meter.Messages(ctx), meter.ResponsesHTTP(ctx), meter.ResponsesWS(ctx)
 	if msg.RewriteRequestModel != nil || http.RewriteRequestModel != nil || ws.RewriteCreationModel != nil ||
 		msg.ObserveRequestedModel == nil || msg.ObserveCompletion == nil || http.ObserveRequestedModel == nil ||
@@ -67,11 +63,22 @@ func TestCanonicalRegistrationMatrix(t *testing.T) {
 	}
 }
 
-func assertNoFactories(t *testing.T, r shim.Registration) {
+func assertFactories(t *testing.T, r shim.Registration, want ...string) {
 	t.Helper()
-	if r.Messages != nil || r.CountTokens != nil || r.ResponsesHTTP != nil || r.ResponsesWS != nil ||
-		r.ChatCompletions != nil || r.Interactions != nil {
-		t.Errorf("%s unexpectedly installs a factory", r.Name)
+	for _, slot := range []struct {
+		name    string
+		present bool
+	}{
+		{"Messages", r.Messages != nil},
+		{"CountTokens", r.CountTokens != nil},
+		{"ResponsesHTTP", r.ResponsesHTTP != nil},
+		{"ResponsesWS", r.ResponsesWS != nil},
+		{"ChatCompletions", r.ChatCompletions != nil},
+		{"Interactions", r.Interactions != nil},
+	} {
+		if expected := slices.Contains(want, slot.name); slot.present != expected {
+			t.Fatalf("%s.%s factory present = %t, want %t", r.Name, slot.name, slot.present, expected)
+		}
 	}
 }
 
@@ -90,9 +97,9 @@ func TestCanonicalObserverParticipation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			registry := shimregistry.Canonical(config.ServeConfig{ShimNopEnabled: true, ShimUsageMeterEnabled: true}, tc.sink)
-			assertNoFactories(t, registry[0])
+			assertFactories(t, registry[0])
 			if tc.sink == nil {
-				assertNoFactories(t, registry[2])
+				assertFactories(t, registry[2])
 			}
 			for _, ep := range inferenceHTTPEndpoints {
 				chain := registry.BindHTTP(ep).NewChain(ctx)

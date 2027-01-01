@@ -98,6 +98,5 @@ and the [native verification inventory](scripts/verify-usage/main.go) in sync
 when moving tests or captures. A focused check before the full suite:
 
 ```sh
-nix develop -c go test ./internal/shim/... ./scripts/verify-usage -count=1
-nix develop -c go test ./cmd/copilotd -run 'Shim|ModelOverride|RequestedModel|UsageMeter|Meters|Phase3|GoogleInteractionsUnmetered' -count=1
+nix develop -c go test ./internal/shim/... ./cmd/copilotd ./scripts/verify-usage -count=1
 ```

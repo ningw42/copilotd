@@ -24,8 +24,9 @@ aliases: a new capability must not silently extend another binding.
 | Interactions HTTP | Request without top-level `agent` | — | — |
 
 Pass decoded model strings and owned, protocol-specific completion evidence,
-not payloads or transport handles. No arbitrary edits, HTTP rejection, Prelude
-changes, response replacement, holding, dropping, splitting, coalescing or finalization.
+not payloads or transport handles. Shims cannot reject HTTP requests, change
+response status or headers, or replace responses. They cannot make arbitrary
+edits, hold, drop, split, coalesce or finalize streams.
 Extend and test only the relevant contract and adapter before binding a new
 capability.
 

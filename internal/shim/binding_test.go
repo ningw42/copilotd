@@ -169,6 +169,21 @@ func TestEachHTTPBindingRunsOnlyItsOwnRewrite(t *testing.T) {
 	}
 }
 
+// The served daemon has just one rewriter. Exercise ordering of multiple
+// Interactions lookups at the Chain boundary, not via extra daemon features.
+func TestInteractionsRewriteInRegistrationOrder(t *testing.T) {
+	rewrite := func(name string) shim.Registration {
+		return shim.Registration{Name: name, Enabled: true, Interactions: func(context.Context) interactions.Hooks {
+			return interactions.Hooks{RewriteRequestModel: func(model string) (string, bool) { return model + "-" + name, true }}
+		}}
+	}
+	registry := shim.Registry{rewrite("outer"), rewrite("inner")}
+	chain := registry.BindHTTP(endpoint.GoogleInteractions()).NewChain(t.Context())
+	if got := chain.RunRequest([]byte(`{"model":"base"}`)); string(got) != `{"model":"base-outer-inner"}` {
+		t.Fatalf("upstream request = %s, want both rewrites in order", got)
+	}
+}
+
 func TestOrderedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
 	for _, outer := range []bool{true, false} {
 		var turns []usage.Turn

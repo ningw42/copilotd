@@ -17,7 +17,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -394,10 +393,14 @@ type serveInput struct {
 	Probes   *shimProbes
 }
 
-// Served tests can bracket the canonical registrations with typed probes
-// for ordering and fault injection, but cannot replace the registry.
+// Only the served test harness implements this private interface. Each
+// probe uses one ordinary typed registration, never a registry builder.
+type shimProbe interface {
+	testRegistration() shim.Registration
+}
+
 type shimProbes struct {
-	outer, inner shim.Registry
+	outer, inner shimProbe
 }
 
 // serveOutcome classifies how one serve lifecycle ended. The kinds tell tests
@@ -548,7 +551,12 @@ func runServeLifecycle(ctx context.Context, base *slog.Logger, input serveInput)
 	}
 	registry := shimregistry.Canonical(cfg, sink)
 	if probes := input.Probes; probes != nil {
-		registry = slices.Concat(probes.outer, registry, probes.inner)
+		if probes.outer != nil {
+			registry = append(shim.Registry{probes.outer.testRegistration()}, registry...)
+		}
+		if probes.inner != nil {
+			registry = append(registry, probes.inner.testRegistration())
+		}
 	}
 	logShimChain(logger, registry)
 	if ctx.Err() != nil {

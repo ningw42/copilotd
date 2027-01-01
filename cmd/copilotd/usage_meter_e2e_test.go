@@ -1358,7 +1358,7 @@ func holdBeforeUsageMeter(hold *usageMeterHold) *shimProbes {
 	after := observeCompletionProbe("after-meter", hold.responseID, func() {
 		hold.observedOnce.Do(func() { close(hold.observed) })
 	})
-	return &shimProbes{outer: shim.Registry{after}, inner: shim.Registry{before}}
+	return &shimProbes{outer: servedProbe(after), inner: servedProbe(before)}
 }
 
 func TestServeLifecycleStopsUsageAdmissionBeforeWarningForcedDrain(t *testing.T) {

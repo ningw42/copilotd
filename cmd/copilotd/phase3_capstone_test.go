@@ -320,10 +320,10 @@ func TestServedSSEObserverOverrun(t *testing.T) {
 		}
 	}()
 	// The watchdog reports the crossing before the observer returns.
-	logs.await(t, `msg="shim hook overrun"`, "shim=slow-observer", "hook=event_transform", "hook_state=in_flight", "surface=anthropic")
+	logs.await(t, `msg="shim hook overrun"`, "shim=test-slow-observer", "hook=event_transform", "hook_state=in_flight", "surface=anthropic")
 	unblock()
 	<-done
-	logs.await(t, `msg="shim hook overrun"`, "shim=slow-observer", "hook=event_transform", "hook_state=returned", "surface=anthropic")
+	logs.await(t, `msg="shim hook overrun"`, "shim=test-slow-observer", "hook=event_transform", "hook_state=returned", "surface=anthropic")
 	logs.await(t, "msg=access", "request_id=slow-sse", "outcome=clean", "frames=2", "hook_overruns=1")
 }
 

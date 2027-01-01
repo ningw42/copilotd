@@ -221,8 +221,8 @@ must be positive.
 
 ### `--max-buffered-response-bytes`
 
-Caps model-catalog responses and buffered inference responses; must be
-positive. Only the Usage meter enables inference buffering: non-SSE,
+Caps Catalog responses and buffered inference responses; must be positive.
+Only the Usage meter enables inference buffering: non-SSE,
 identity-encoded responses on Anthropic Messages and OpenAI Responses return
 `502` if over this limit, even if no Turn would qualify.
 

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,8 +10,6 @@ import (
 	"time"
 
 	"github.com/ningw42/copilotd/internal/config"
-	"github.com/ningw42/copilotd/internal/protocol/interactions"
-	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/usage/report"
 )
 
@@ -339,7 +336,7 @@ func TestGoogleInteractionsShims(t *testing.T) {
 		if r.Header.Values("X-Goog-Api-Key") != nil {
 			t.Error("client API key reached Copilot")
 		}
-		checkGoogleRequestBody(t, r, `{"model":"base-outer-inner"}`)
+		checkGoogleRequestBody(t, r, `{"model":"target"}`)
 		if r.Header.Get("Accept") == "text/event-stream" {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, terminal+trailer)
@@ -349,18 +346,11 @@ func TestGoogleInteractionsShims(t *testing.T) {
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	t.Cleanup(upstream.Close)
-	rewrite := func(name string) shim.Registration {
-		return shim.Registration{Name: "rewrite-" + name, Enabled: true, Interactions: func(context.Context) interactions.Hooks {
-			return interactions.Hooks{RewriteRequestModel: func(model string) (string, bool) { return model + "-" + name, true }}
-		}}
-	}
 	cfg := lifecycleConfig("fixture-oauth")
+	cfg.ShimModelOverrideEnabled = true
+	cfg.ModelOverrides = map[string]string{"base": "target", "target": "must-not-chain"}
 	logs := newUsageReportLogs()
-	base := startServedLifecycle(t, newPhase4Logger(t, logs), serveInput{
-		Config: cfg,
-		Edges:  exchangeServeEdges(newPhase4ExchangeStub(t, upstream.URL)),
-		Probes: &shimProbes{outer: shim.Registry{rewrite("outer")}, inner: shim.Registry{rewrite("inner")}},
-	})
+	base := startPhase4Lifecycle(t, cfg, newPhase4ExchangeStub(t, upstream.URL), newPhase4Logger(t, logs))
 	resp, body := doPhase4Request(t, nil, "POST", base+googleBeta, strings.NewReader(`{"model":"base"}`), func(r *http.Request) {
 		r.Header.Set("X-Goog-Api-Key", testAPIKey)
 	})

@@ -207,8 +207,15 @@ type lifecycleRun struct {
 	result serveResult
 }
 
+type servedProbe shim.Registration
+
+func (p servedProbe) testRegistration() shim.Registration {
+	p.Name = "test-" + p.Name
+	return shim.Registration(p)
+}
+
 func withOuterShim(registration shim.Registration) *shimProbes {
-	return &shimProbes{outer: shim.Registry{registration}}
+	return &shimProbes{outer: servedProbe(registration)}
 }
 
 // startServeLifecycle runs runServeLifecycle in the background. Cleanup
