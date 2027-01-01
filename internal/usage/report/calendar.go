@@ -90,7 +90,7 @@ func calendar(ctx context.Context, q *Query, now time.Time) ([]Bucket, time.Time
 		return nil, time.Time{}, time.Time{}, invalid("Selected calendar date does not exist in this timezone.")
 	}
 	// An operator's extreme TZif offset can push otherwise valid nominal
-	// dates beyond RFC3339's four-digit UTC year. Reject before any SQL.
+	// dates beyond RFC3339's four-digit UTC year. Reject before scanning history.
 	if lo.Year() > 9999 || hi.Year() > 9999 {
 		return nil, time.Time{}, time.Time{}, invalid("Timezone places the report window outside supported UTC years.")
 	}

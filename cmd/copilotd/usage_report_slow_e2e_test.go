@@ -20,6 +20,8 @@ import (
 	"github.com/ningw42/copilotd/internal/server"
 	"github.com/ningw42/copilotd/internal/usage/report"
 	"github.com/ningw42/copilotd/internal/usage/reporthttp"
+	"github.com/ningw42/copilotd/internal/usage/reporttest"
+	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
 // The logger is an observable completion boundary, not a report implementation
@@ -338,7 +340,7 @@ func TestUsageGracefulDrainFinishesReportAndInferenceBeforeWriterCutoff(t *testi
 	q := reportSelectionNow()
 	model := "live-openai"
 	q.Model = &model
-	persisted, err := report.New(h.cfg.UsageDBPath, mainTestPricingSource(t)).Query(context.Background(), q)
+	persisted, err := report.New(sqlitestore.NewReader(h.cfg.UsageDBPath), reporttest.EmptyPrices(t)).Query(context.Background(), q)
 	if err != nil || persisted.OpenAI.Total.Turns != 1 || *persisted.OpenAI.Total.Usage["input_tokens"].Sum != 8012 {
 		t.Fatalf("drain completion was not admitted and finalized: %+v %v", persisted, err)
 	}

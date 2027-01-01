@@ -1,0 +1,314 @@
+package sqlitestore_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"io"
+	"log/slog"
+	"math"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ningw42/copilotd/internal/logging"
+	"github.com/ningw42/copilotd/internal/usage"
+	"github.com/ningw42/copilotd/internal/usage/report"
+	"github.com/ningw42/copilotd/internal/usage/reporttest"
+	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
+)
+
+func stored(t *testing.T, turns ...usage.Turn) string {
+	t.Helper()
+	path, store := openStore(t, io.Discard)
+	for _, turn := range turns {
+		store.Record(turn)
+	}
+	if result := closeStore(t, store); !result.DriverCleanupCompleted || result.FinalFlushLosses != 0 || result.RuntimeWriteLosses != 0 || result.QueueFullDrops != 0 {
+		t.Fatalf("store fixture: %+v", result)
+	}
+	return path
+}
+
+func newReporter(t *testing.T, path string) *report.Reporter {
+	t.Helper()
+	return report.New(sqlitestore.NewReader(path), reporttest.EmptyPrices(t))
+}
+
+func selection() report.Query {
+	return report.Query{Surface: "openai", Period: "day", Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-03"}
+}
+func turn(date, model string, counts usage.Usage) usage.Turn {
+	at, err := time.Parse(time.RFC3339, date)
+	if err != nil {
+		panic(err)
+	}
+	return usage.Turn{At: at, Model: model, Transport: usage.TransportBuffered, Usage: counts}
+}
+
+func TestQueryCombinedHistoryPreservesAttributionAndCoverage(t *testing.T) {
+	first := turn("2026-09-01T00:00:00Z", "Claude", usage.AnthropicUsage{InputTokens: 12, OutputTokens: 9, CacheCreationInputTokens: ptr(2000), CacheReadInputTokens: ptr(6000), Ephemeral5mInputTokens: ptr(750), Ephemeral1hInputTokens: ptr(1250), ThinkingTokens: ptr(4)})
+	second := turn("2026-09-01T12:00:00Z", "Claude", usage.AnthropicUsage{InputTokens: 10, OutputTokens: 3})
+	requested1, requested2 := "alias-one", "alias-two"
+	first.RequestedModel, second.RequestedModel = &requested1, &requested2
+	first.CompletionID, second.CompletionID = "repeated", "repeated"
+	second.Transport = usage.TransportSSE
+	path := stored(t, first, second, turn("2026-09-02T00:00:00Z", "claude", usage.AnthropicUsage{CacheCreationInputTokens: ptr(0), CacheReadInputTokens: ptr(0)}))
+	// A later writer/process run contributes to the same database, not a
+	// reporter-owned cache or current-writer attribution scope.
+	writer, err := sqlitestore.Open(path, logging.ForComponent(slog.New(slog.NewTextHandler(io.Discard, nil)), "internal/usage/sqlitestore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.Record(turn("2026-09-01T00:00:00Z", "Claude", usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9}))
+	if result := writer.Close(context.Background()); !result.DriverCleanupCompleted || result.FinalFlushLosses != 0 {
+		t.Fatalf("second writer: %+v", result)
+	}
+	for _, surface := range []string{"", "all"} {
+		q := selection()
+		q.Surface = surface
+		got, err := newReporter(t, path).Query(context.Background(), q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Surface != "all" || got.Anthropic == nil || got.OpenAI == nil {
+			t.Fatalf("combined selection: %+v", got)
+		}
+		a, o := got.Anthropic, got.OpenAI
+		want := report.Total{Turns: 3, Cost: report.Cost{Unpriced: report.UnpricedCoverage{UnknownModel: 3}}, Usage: map[string]report.Metric{
+			"input_tokens": {Sum: ptr(22), ReportedTurns: 3}, "output_tokens": {Sum: ptr(12), ReportedTurns: 3},
+			"cache_creation_input_tokens": {Sum: ptr(2000), ReportedTurns: 2}, "cache_read_input_tokens": {Sum: ptr(6000), ReportedTurns: 2},
+			"ephemeral_5m_input_tokens": {Sum: ptr(750), ReportedTurns: 1}, "ephemeral_1h_input_tokens": {Sum: ptr(1250), ReportedTurns: 1}, "thinking_tokens": {Sum: ptr(4), ReportedTurns: 1},
+		}}
+		if !reflect.DeepEqual(a.Total, want) || len(a.Rows) != 2 || len(a.Models) != 2 || a.Models[0].Model != "Claude" || a.Models[1].Model != "claude" || a.Rows[1].BucketStart != "2026-09-02" {
+			t.Fatalf("attribution/total: %+v", a)
+		}
+		if a.Rows[0].Turns != 2 || a.Rows[0].Usage["cache_read_input_tokens"].ReportedTurns != 1 || *a.Rows[0].Usage["cache_read_input_tokens"].Sum != 6000 || !reflect.DeepEqual(a.Rows[0].Total, a.Models[0].Total) {
+			t.Fatalf("mixed coverage: %+v", a.Rows[0])
+		}
+		if a.Rows[1].Usage["cache_read_input_tokens"].ReportedTurns != 1 || *a.Rows[1].Usage["cache_read_input_tokens"].Sum != 0 || a.Rows[1].Usage["thinking_tokens"].Sum != nil || a.Rows[1].Usage["thinking_tokens"].ReportedTurns != 0 {
+			t.Fatalf("zero vs NULL: %+v", a.Rows[1])
+		}
+		if o.Total.Turns != 1 || *o.Total.Usage["input_tokens"].Sum != 8012 || *o.Total.Usage["output_tokens"].Sum != 9 || o.Models[0].Model != "Claude" {
+			t.Fatalf("native Surface identity: %+v", o)
+		}
+	}
+}
+
+func TestQueryCapsNativeLockWaitingByRemainingBudget(t *testing.T) {
+	path := stored(t)
+	db, err := sql.Open("sqlite", sqlitestore.LiteralFileURL(path).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(context.Background(), "PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE"); err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		_, err := conn.ExecContext(context.Background(), "ROLLBACK")
+		released <- err
+	}()
+	_, err = newReporter(t, path).Query(context.Background(), selection())
+	if releaseErr := <-released; releaseErr != nil {
+		t.Fatal(releaseErr)
+	}
+	if err != nil {
+		t.Fatalf("brief lock should fit native cap: %v", err)
+	}
+	if _, err = conn.ExecContext(context.Background(), "BEGIN EXCLUSIVE"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(context.Background(), "ROLLBACK")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err = newReporter(t, path).Query(ctx, selection())
+	elapsed := time.Since(started)
+	if err == nil || elapsed > 250*time.Millisecond {
+		t.Fatalf("contended read elapsed=%s err=%v", elapsed, err)
+	}
+	t.Logf("native contention with 15ms work remaining returned in %s: %v", elapsed, err)
+}
+
+func mutateHistory(t *testing.T, path, statement string, args ...any) {
+	t.Helper()
+	db, err := sql.Open("sqlite", sqlitestore.LiteralFileURL(path).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(statement, args...)
+	if err := errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQueryFailsWholeReportOnUnavailableOrExcessiveData(t *testing.T) {
+	cases := []struct {
+		name, sql string
+		surface   string
+		code      report.Code
+	}{
+		{name: "schema", sql: "PRAGMA user_version=99", code: report.Unavailable},
+		{name: "missing unselected table", sql: "DROP TABLE anthropic_turn", code: report.Unavailable},
+		{name: "missing service tier for Anthropic-only query", sql: "ALTER TABLE openai_turn DROP COLUMN service_tier", surface: "anthropic", code: report.Unavailable},
+		{name: "negative", sql: "UPDATE openai_turn SET input_tokens=-1", code: report.Unavailable},
+		{name: "invalid UTF8", sql: "UPDATE openai_turn SET model=CAST(x'ff' AS TEXT)", code: report.Unavailable},
+		{name: "huge model", sql: "UPDATE openai_turn SET model=printf('%.*c',1048577,'x')", code: report.TooLarge},
+		{name: "overflow", sql: "UPDATE openai_turn SET input_tokens=9223372036854775807", code: report.Overflow},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := stored(t, turn("2026-09-01T00:00:00Z", "x", usage.OpenAIUsage{InputTokens: 1}), turn("2026-09-01T00:00:00Z", "x", usage.OpenAIUsage{InputTokens: 1}))
+			mutateHistory(t, path, tc.sql)
+			for _, period := range []string{"day", "week", "month", "year"} {
+				for _, zone := range []string{"UTC", "Europe/Berlin"} {
+					q := selection()
+					q.Period, q.Timezone = period, zone
+					if tc.surface != "" {
+						q.Surface = tc.surface
+					}
+					got, err := newReporter(t, path).Query(context.Background(), q)
+					var failure *report.Error
+					if !errors.As(err, &failure) || failure.Code != tc.code || got.OpenAI != nil || got.Anthropic != nil {
+						t.Fatalf("%s/%s: report=%+v err=%v; want %s, no partial report", period, zone, got, err, tc.code)
+					}
+					if strings.Contains(err.Error(), path) || strings.Contains(err.Error(), "SELECT") {
+						t.Fatal("private diagnostic escaped")
+					}
+				}
+			}
+		})
+	}
+	path := filepath.Join(t.TempDir(), "missing", "usage.db")
+	_, err := newReporter(t, path).Query(context.Background(), selection())
+	var failure *report.Error
+	if !errors.As(err, &failure) || failure.Code != report.Unavailable {
+		t.Fatalf("missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+		t.Fatalf("created missing path: %v", err)
+	}
+	path = stored(t, turn("2026-09-01T00:00:00Z", "max", usage.OpenAIUsage{InputTokens: math.MaxInt64}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, err := newReporter(t, path).Query(ctx, selection())
+	if !errors.Is(err, context.Canceled) || got.OpenAI != nil {
+		t.Fatalf("canceled: %+v %v", got, err)
+	}
+}
+
+func TestQueryFailsAtomicallyForEitherSelectedNativeSection(t *testing.T) {
+	for _, tc := range []struct {
+		name, table, change string
+		code                report.Code
+	}{
+		{"Anthropic negative optional", "anthropic_turn", "thinking_tokens=-1", report.Unavailable},
+		{"Anthropic invalid UTF8", "anthropic_turn", "model=CAST(x'ff' AS TEXT)", report.Unavailable},
+		{"Anthropic oversized model", "anthropic_turn", "model=printf('%.*c',1048577,'x')", report.TooLarge},
+		{"Anthropic input overflow", "anthropic_turn", "input_tokens=9223372036854775807", report.Overflow},
+		{"Anthropic output overflow", "anthropic_turn", "output_tokens=9223372036854775807", report.Overflow},
+		{"Anthropic cache creation overflow", "anthropic_turn", "cache_creation_input_tokens=9223372036854775807", report.Overflow},
+		{"Anthropic cache read overflow", "anthropic_turn", "cache_read_input_tokens=9223372036854775807", report.Overflow},
+		{"Anthropic five-minute overflow", "anthropic_turn", "ephemeral_5m_input_tokens=9223372036854775807", report.Overflow},
+		{"Anthropic one-hour overflow", "anthropic_turn", "ephemeral_1h_input_tokens=9223372036854775807", report.Overflow},
+		{"Anthropic thinking overflow", "anthropic_turn", "thinking_tokens=9223372036854775807", report.Overflow},
+		{"OpenAI negative", "openai_turn", "input_tokens=-1", report.Unavailable},
+		{"OpenAI overflow", "openai_turn", "input_tokens=9223372036854775807", report.Overflow},
+		{"OpenAI oversized model", "openai_turn", "model=printf('%.*c',1048577,'x')", report.TooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := turn("2026-09-01T00:00:00Z", "a", usage.AnthropicUsage{InputTokens: 12, OutputTokens: 9})
+			o := turn("2026-09-01T00:00:00Z", "o", usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9})
+			path := stored(t, a, o, a, o)
+			mutateHistory(t, path, "UPDATE "+tc.table+" SET "+tc.change)
+			q := selection()
+			q.Surface = "all"
+			got, err := newReporter(t, path).Query(context.Background(), q)
+			var failure *report.Error
+			if !errors.As(err, &failure) || failure.Code != tc.code || !reflect.DeepEqual(got, report.Report{}) {
+				t.Fatalf("whole report must fail: %+v %v", got, err)
+			}
+			if strings.Contains(err.Error(), path) || strings.Contains(err.Error(), "UPDATE") {
+				t.Fatal("private error escaped")
+			}
+			q.Surface = "anthropic"
+			if tc.table == "anthropic_turn" {
+				q.Surface = "openai"
+			}
+			if _, err := newReporter(t, path).Query(context.Background(), q); err != nil {
+				t.Fatalf("unselected bad rows must not be examined: %v", err)
+			}
+		})
+	}
+}
+
+// Paired with reader_driver_characterization_test.go: Query exposes only the selected
+// identity and exact native totals; an unfiltered scan rejects, never omits it.
+func TestQueryExactFilterExcludesOversizedUnrelatedIdentity(t *testing.T) {
+	path := stored(t, turn("2026-09-01T12:00:00Z", "模型", usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9}))
+	db, err := sql.Open("sqlite", sqlitestore.LiteralFileURL(path).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`INSERT INTO openai_turn(at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens) VALUES(1788220800000,'','',0,printf('%.*c',1048577,'x'),'buffered',1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	q := selection()
+	model := "模型"
+	q.Model = &model
+	r, err := newReporter(t, path).Query(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Model == nil || *r.Model != model || len(r.OpenAI.Rows) != 1 || r.OpenAI.Rows[0].Model != model || len(r.OpenAI.Models) != 1 || r.OpenAI.Models[0].Model != model || r.OpenAI.Total.Turns != 1 || *r.OpenAI.Total.Usage["input_tokens"].Sum != 8012 {
+		t.Fatalf("filtered: %+v", r)
+	}
+	q.Model = nil
+	r, err = newReporter(t, path).Query(context.Background(), q)
+	var failure *report.Error
+	if !errors.As(err, &failure) || failure.Code != report.TooLarge || r.OpenAI != nil {
+		t.Fatalf("unfiltered: %+v %v", r, err)
+	}
+}
+
+func TestHistoryReaderPreservesCleanupAndVisitorFailures(t *testing.T) {
+	row := turn("2026-09-01T12:00:00Z", "m", usage.MessagesUsage{})
+	reader := sqlitestore.NewCleanupFailureForTest(stored(t, row))
+	stop := errors.New("stop aggregating")
+	err := reader.Scan(t.Context(), report.HistoryScan{EndMS: row.At.UnixMilli() + 1}, func(report.StoredTurn) error { return stop })
+	if !errors.Is(err, stop) || !errors.Is(err, report.ErrHistoryUnavailable) || strings.Contains(err.Error(), "private/path") {
+		t.Fatalf("visitor and cleanup failure: %v", err)
+	}
+}
+
+func TestHistoryReaderPreservesCleanupFailureOnCancellation(t *testing.T) {
+	row := turn("2026-09-01T12:00:00Z", "m", usage.MessagesUsage{})
+	reader := sqlitestore.NewCleanupFailureForTest(stored(t, row))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := reader.Scan(ctx, report.HistoryScan{EndMS: row.At.UnixMilli() + 1}, func(report.StoredTurn) error { cancel(); return nil })
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, report.ErrHistoryUnavailable) || strings.Contains(err.Error(), "private/path") {
+		t.Fatalf("cancellation and cleanup failure: %v", err)
+	}
+}
+
+func TestQueryRejectsReportWhenNativeCleanupFails(t *testing.T) {
+	reader := report.New(sqlitestore.NewCleanupFailureForTest(stored(t)), reporttest.EmptyPrices(t))
+	result, err := reader.Query(t.Context(), selection())
+	var failure *report.Error
+	if !errors.As(err, &failure) || failure.Code != report.Unavailable || result.OpenAI != nil {
+		t.Fatalf("cleanup error yielded report: %+v %v", result, err)
+	}
+}

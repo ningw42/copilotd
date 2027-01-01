@@ -1,6 +1,6 @@
 //go:build !windows
 
-package report_test
+package sqlitestore_test
 
 import (
 	"context"

@@ -16,10 +16,11 @@ import (
 	"github.com/ningw42/copilotd/internal/cache"
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 	"github.com/ningw42/copilotd/internal/usage/report"
+	"github.com/ningw42/copilotd/internal/usage/reporttest"
 )
 
 func TestQueryRejectsOversizedPricingProjectionWithoutWalkingEverySelectedKey(t *testing.T) {
-	path := stored(t)
+	history := reporttest.History()
 	small := cachedPricingSource(t, selectedPricingArtifact(8, 1_024))
 	largeArtifact := selectedPricingArtifact(2_000, 1_024)
 	if len(largeArtifact) > 8<<20 {
@@ -29,7 +30,7 @@ func TestQueryRejectsOversizedPricingProjectionWithoutWalkingEverySelectedKey(t 
 
 	queryAllocations := func(source pricing.Source) float64 {
 		t.Helper()
-		reader := report.NewReadLimitsForTest(path, source, report.MaxRows, report.MaxGroups, 0)
+		reader := report.NewReadLimitsForTest(history, source, report.MaxRows, report.MaxGroups, 0)
 		var got report.Report
 		var err error
 		allocations := testing.AllocsPerRun(3, func() {

@@ -544,7 +544,7 @@ func runServeLifecycle(ctx context.Context, base *slog.Logger, input serveInput)
 			return endUnserved(servePreBindFailure, openErr)
 		}
 		sink = usageStore
-		reportQuery = report.New(cfg.UsageDBPath, usagePricing).Query
+		reportQuery = report.New(sqlitestore.NewReader(cfg.UsageDBPath), usagePricing).Query
 		if ctx.Err() != nil {
 			return endUnserved(serveClean, nil)
 		}

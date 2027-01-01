@@ -1,4 +1,4 @@
-package report_test
+package sqlitestore_test
 
 import (
 	"context"
@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/usage"
@@ -20,7 +19,7 @@ func TestQueryBothNativeSectionsShareOneCommittedSnapshot(t *testing.T) {
 	var turns []usage.Turn
 	for range 256 {
 		turns = append(turns,
-			anthropicTurn("2026-09-01T00:00:00Z", "same-model", usage.AnthropicUsage{InputTokens: 12, OutputTokens: 9}),
+			turn("2026-09-01T00:00:00Z", "same-model", usage.AnthropicUsage{InputTokens: 12, OutputTokens: 9}),
 			turn("2026-09-01T00:00:00Z", "same-model", usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9}))
 	}
 	path := stored(t, turns...)
@@ -249,20 +248,4 @@ func utf16CurrentSchema(t *testing.T) string {
 		t.Fatalf("fixture encoding=%s version=%d, want UTF-16le version %d", encoding, version, sqlitestore.SchemaVersion())
 	}
 	return path
-}
-
-func TestQueryEmptyFutureBucketMetadata(t *testing.T) {
-	q := selection()
-	q.Since = "9998-12-31"
-	q.Until = "9999-01-01"
-	result, err := newReporter(t, stored(t)).Query(context.Background(), q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Buckets) != 1 || result.Buckets[0].InProgress || result.Buckets[0].RangePartial || result.Buckets[0].UntilDate != "9999-01-01" || result.OpenAI.Rows == nil || result.OpenAI.Models == nil {
-		t.Fatalf("future empty report: %+v", result)
-	}
-	if result.WindowEnd != time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC) {
-		t.Fatal("future date overflow")
-	}
 }

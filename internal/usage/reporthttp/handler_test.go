@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +16,7 @@ import (
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 	"github.com/ningw42/copilotd/internal/usage/report"
 	"github.com/ningw42/copilotd/internal/usage/reporthttp"
+	"github.com/ningw42/copilotd/internal/usage/reporttest"
 )
 
 type controlledWriter struct {
@@ -38,14 +38,15 @@ func (w *controlledWriter) Write(body []byte) (int, error) {
 	return w.ResponseRecorder.Write(body)
 }
 
-func TestHandlerInvalidModelUTF8IsAdmittedSemanticsBeforeSQL(t *testing.T) {
-	reader := report.New(filepath.Join(t.TempDir(), "missing", "usage.db"), nil)
+func TestHandlerInvalidModelUTF8IsAdmittedSemanticsBeforeScanningHistory(t *testing.T) {
+	reader := report.New(reporttest.UnexpectedHistory{T: t}, reporttest.EmptyPrices(t))
 	var calls atomic.Int32
 	entered, release := make(chan struct{}, 2), make(chan struct{})
 	handler := reporthttp.Handler(func(ctx context.Context, q report.Query) (report.Report, error) {
 		if calls.Add(1) <= 2 {
 			entered <- struct{}{}
 			<-release
+			return report.Report{}, report.ErrHistoryUnavailable // These requests only occupy the admission slots.
 		}
 		return reader.Query(ctx, q)
 	})
@@ -75,7 +76,7 @@ func TestHandlerInvalidModelUTF8IsAdmittedSemanticsBeforeSQL(t *testing.T) {
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, httptest.NewRequest("GET", reporthttp.Path+"?"+query, nil))
 		if rr.Code != 400 || !strings.Contains(rr.Body.String(), "invalid_query") {
-			t.Fatalf("semantic model validation before missing DB: %d %s", rr.Code, rr.Body.String())
+			t.Fatalf("semantic model validation before history scan: %d %s", rr.Code, rr.Body.String())
 		}
 	}
 	if calls.Load() != 4 {
