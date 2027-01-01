@@ -98,6 +98,9 @@ func assertCleanUsageReport(t *testing.T, report sqlitestore.Report) {
 
 func queryUsageCount(t *testing.T, db *sql.DB, protocol, predicate string, args ...any) int {
 	t.Helper()
+	if protocol != "messages" && protocol != "responses" {
+		t.Fatalf("unknown usage Protocol %q", protocol)
+	}
 	query := "SELECT count(*) FROM turn WHERE protocol=?"
 	args = append([]any{protocol}, args...)
 	if predicate != "" {

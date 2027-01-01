@@ -621,6 +621,7 @@ func mandatoryTests(goos string) []string {
 			"TestStoreMigrationRollbackAndCleanRetry", "TestStoreConcurrentV3OpenersMigrateOnce", "TestStoreAcquiredMigrationOutlivesContentionBudget",
 			"TestStoreCurrentSchemaIsProtocolNeutral", "TestStoreCreatesCurrentSchemaAndRoundTripsBothProtocols", "TestStoreRoundTripsNullableRequestedModelInBothProtocols",
 			"TestStoreRejectsUnencodableBatchBeforeLock", "TestStoreEncodeLossesIsolateInvalidTurns", "TestStoreFailedBatchIsLostAndWriterContinuesWithoutReplay", "TestStoreFullQueueDropsPromptlyWithoutSynchronousLogging",
+			"TestHistoryReaderRejectsIndexOnAnotherTable", "TestHistoryReaderEvidenceBoundary",
 			"TestHistoryReaderRejectsInvalidV4Rows", "TestHistoryReaderBoundsNativeTransfer", "TestPinnedDriverEvidenceCandidates",
 			"TestStorePendingMigrationFailureRollsBackAllChanges",
 		},

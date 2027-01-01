@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -73,13 +74,13 @@ type Store struct {
 
 	recordStarted        atomic.Uint64
 	queueFullDrops       atomic.Uint64
-	encodeLosses         atomic.Uint64
-	runtimeWriteLosses   atomic.Uint64
 	lateAfterCutoffDrops atomic.Uint64
-	committed            atomic.Uint64
 	cleanupSuccessful    atomic.Bool
 
 	outcomeMu                sync.Mutex
+	committed                uint64
+	encodeLosses             uint64
+	runtimeWriteLosses       uint64
 	outcomesSealed           bool
 	consecutiveWriteFailures uint64
 	failureStateVersion      uint64
@@ -299,7 +300,7 @@ func (s *Store) persist(ctx context.Context, batch []usage.Turn) (uint64, error)
 	if lost := len(batch) - len(rows); lost > 0 {
 		s.outcomeMu.Lock()
 		if !s.outcomesSealed {
-			s.encodeLosses.Add(uint64(lost))
+			s.encodeLosses += uint64(lost)
 		}
 		s.outcomeMu.Unlock()
 	}
@@ -358,7 +359,7 @@ func (s *Store) settleCommitted(count uint64) {
 	if s.outcomesSealed || count == 0 {
 		return
 	}
-	s.committed.Add(count)
+	s.committed += count
 	if s.consecutiveWriteFailures > 0 {
 		s.consecutiveWriteFailures = 0
 		s.lastWriteError = nil
@@ -372,7 +373,7 @@ func (s *Store) settleRuntimeFailure(count uint64, err error) {
 	if s.outcomesSealed {
 		return
 	}
-	s.runtimeWriteLosses.Add(count)
+	s.runtimeWriteLosses += count
 	s.noteWriteFailureLocked(err)
 }
 
@@ -390,9 +391,7 @@ func (s *Store) noteWriteFailureLocked(err error) {
 	s.failureStateVersion++
 }
 
-func (s *Store) failureState() liveFailureState {
-	s.outcomeMu.Lock()
-	defer s.outcomeMu.Unlock()
+func (s *Store) failureStateLocked() liveFailureState {
 	return liveFailureState{
 		active:     s.consecutiveWriteFailures > 0,
 		persistent: s.consecutiveWriteFailures > 1,
@@ -427,24 +426,26 @@ func waitForProducers(ctx context.Context, active *atomic.Int64) bool {
 }
 
 func (s *Store) runtimeSnapshot() (Report, liveFailureState) {
-	state := s.failureState()
+	s.outcomeMu.Lock()
+	defer s.outcomeMu.Unlock()
 	return Report{
 		QueueFullDrops:       s.queueFullDrops.Load(),
-		EncodeLosses:         s.encodeLosses.Load(),
-		RuntimeWriteLosses:   s.runtimeWriteLosses.Load(),
+		EncodeLosses:         s.encodeLosses,
+		RuntimeWriteLosses:   s.runtimeWriteLosses,
 		LateAfterCutoffDrops: s.lateAfterCutoffDrops.Load(),
-	}, state
+	}, s.failureStateLocked()
 }
 
 // settleFinalReport permanently seals writer outcomes, then classifies every
 // Record call observed through this snapshot exactly once. Calls whose prompt
 // outcome has not completed at the snapshot are conservatively unconfirmed.
-func (s *Store) settleFinalReport(cleanup bool) Report {
+func (s *Store) settleFinalReport(cleanup bool) (Report, liveFailureState) {
 	s.outcomeMu.Lock()
 	s.outcomesSealed = true
-	committed := s.committed.Load()
-	encodeLost := s.encodeLosses.Load()
-	runtimeLost := s.runtimeWriteLosses.Load()
+	committed := s.committed
+	encodeLost := s.encodeLosses
+	runtimeLost := s.runtimeWriteLosses
+	failure := s.failureStateLocked()
 	s.outcomeMu.Unlock()
 
 	// Record increments started before any rejection or enqueue. Writer outcomes
@@ -463,7 +464,7 @@ func (s *Store) settleFinalReport(cleanup bool) Report {
 		LateAfterCutoffDrops:   late,
 		FinalFlushLosses:       finalLost,
 		DriverCleanupCompleted: cleanup,
-	}
+	}, failure
 }
 
 func (s *Store) publishRuntimeLosses() {
@@ -527,9 +528,7 @@ func (s *Store) publishFinal() Report {
 		cleanupCompleted = s.cleanupSuccessful.Load()
 	default:
 	}
-	report := s.settleFinalReport(cleanupCompleted)
-
-	failure := s.failureState()
+	report, failure := s.settleFinalReport(cleanupCompleted)
 	level := slog.LevelInfo
 	if report.QueueFullDrops != 0 || report.EncodeLosses != 0 || report.RuntimeWriteLosses != 0 || report.LateAfterCutoffDrops != 0 || report.FinalFlushLosses != 0 {
 		level = slog.LevelWarn
@@ -559,10 +558,46 @@ func (s *Store) publishFinal() Report {
 	return report
 }
 
+// With committed frames left by a previous process, SQLite checkpoints on
+// the last writable close even after ROLLBACK. Keep a read-only connection
+// open across admission so a refused writer cannot be that last connection.
+// The pinned driver exposes PERSIST_WAL (which still checkpoints), not
+// SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE. The transient -shm can be rebuilt.
+func pinExistingWAL(ctx context.Context, path string, deadline time.Time) (*sql.DB, error) {
+	info, err := os.Stat(path + "-wal")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() == 0 {
+		return nil, nil
+	}
+	guard, err := sql.Open("sqlite", sqliteDSN(path, time.Until(deadline))+"&mode=ro")
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	var mode string
+	if err := guard.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
+		return nil, errors.Join(err, guard.Close())
+	}
+	return guard, nil
+}
+
 func admit(ctx context.Context, path string, openDB func(string, string) (*sql.DB, error)) (*sql.DB, *sql.Conn, error) {
 	deadline := time.Now().Add(startupBudget)
 	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
 		deadline = end
+	}
+	guard, err := pinExistingWAL(ctx, path, deadline)
+	if err != nil {
+		return nil, nil, fmt.Errorf("protect existing usage WAL: %w", err)
+	}
+	if guard != nil {
+		defer guard.Close()
 	}
 	var lastBusy error
 	for {
@@ -801,13 +836,12 @@ func validateWriterSchema(ctx context.Context, conn *sql.Conn) error {
 	}
 	var valid bool
 	err = conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='turn' AND sql=?)
-		AND EXISTS (SELECT 1 FROM pragma_index_list('turn') WHERE name='turn_at' AND partial=0)
 		AND NOT EXISTS (SELECT 1 FROM pragma_index_list('turn') WHERE "unique")`, strings.TrimSuffix(strings.TrimSpace(string(ddl)), ";")).Scan(&valid)
 	if err != nil {
 		return fmt.Errorf("validate usage schema: %w", err)
 	}
 	if !valid {
-		return errors.New("incompatible usage schema: expected STRICT turn with non-unique turn_at index")
+		return errors.New("incompatible usage schema: expected STRICT turn without unique indexes")
 	}
 	return checkTurnIndex(ctx, conn)
 }

@@ -87,9 +87,6 @@ func (e *turnEncoder) encode(turn unencodedTurn) (encodedTurn, error) {
 	if err != nil {
 		return row, err
 	}
-	if len(e.buf) > maxNativeBytes {
-		return row, errors.New("native usage exceeds storage limit")
-	}
 	row.protocol = turn.native.Protocol()
 	if !validTransport(row.protocol, fields.transport) {
 		return row, errors.New("invalid Protocol and Transport pair")

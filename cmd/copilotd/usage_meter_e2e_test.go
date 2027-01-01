@@ -618,9 +618,8 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
-	var attributedWebSocketRows int
-	if err := db.QueryRow(`SELECT count(*) FROM turn WHERE protocol='responses' AND transport='websocket' AND requested_model IS NOT NULL`).Scan(&attributedWebSocketRows); err != nil || attributedWebSocketRows != 0 {
-		t.Errorf("WebSocket requested-model rows = %d, %v; want zero", attributedWebSocketRows, err)
+	if rows := queryUsageCount(t, db, "responses", "transport='websocket' AND requested_model IS NOT NULL"); rows != 0 {
+		t.Errorf("WebSocket requested-model rows = %d; want zero", rows)
 	}
 	var httpRequestID, httpResponseID, httpModel, httpServiceTier, httpTransport string
 	var httpTurnIndex int
@@ -967,11 +966,7 @@ func TestServeLifecycleRetainsOpenAIWebSocketUsageObservedBeforeDownstreamWriteF
 
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
-	var count int
-	if err := db.QueryRow(`SELECT count(*) FROM turn WHERE protocol='responses' AND request_id = 'websocket-downstream-write-failure' AND completion_id = 'resp-before-write-failure' AND transport = 'websocket'`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 1 {
+	if count := queryUsageCount(t, db, "responses", `request_id = 'websocket-downstream-write-failure' AND completion_id = 'resp-before-write-failure' AND transport = 'websocket'`); count != 1 {
 		t.Errorf("retained rows = %d, want completion observed before failed downstream write", count)
 	}
 	logText := logs.String()
@@ -1518,11 +1513,7 @@ func TestServeLifecycleDeliversCleanOpenAINoncompletionTerminalsWithoutUsageRows
 
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
-	var rows int
-	if err := db.QueryRow("SELECT count(*) FROM turn WHERE protocol='responses'").Scan(&rows); err != nil {
-		t.Fatalf("query OpenAI usage row count: %v", err)
-	}
-	if rows != 0 {
+	if rows := queryUsageCount(t, db, "responses", ""); rows != 0 {
 		t.Errorf("OpenAI usage rows = %d, want none for clean noncompletion terminals", rows)
 	}
 	logText := logs.String()
@@ -1583,11 +1574,7 @@ func TestServeLifecycleDisconnectBeforeOpenAICompletionProducesNoUsageRow(t *tes
 
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
-	var rows int
-	if err := db.QueryRow("SELECT count(*) FROM turn WHERE protocol='responses'").Scan(&rows); err != nil {
-		t.Fatalf("query OpenAI usage row count: %v", err)
-	}
-	if rows != 0 {
+	if rows := queryUsageCount(t, db, "responses", ""); rows != 0 {
 		t.Errorf("OpenAI usage rows = %d, want none before completion was observed", rows)
 	}
 	logText := logs.String()
@@ -1788,11 +1775,7 @@ func TestServeLifecycleAnthropicMalformedErrorAndPrematureStreamsProduceNoUsageR
 	}
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
-	var rows int
-	if err := db.QueryRow("SELECT count(*) FROM turn WHERE protocol='messages'").Scan(&rows); err != nil {
-		t.Fatal(err)
-	}
-	if rows != 0 {
+	if rows := queryUsageCount(t, db, "messages", ""); rows != 0 {
 		t.Errorf("Anthropic usage rows = %d, want none for malformed, error, or premature streams", rows)
 	}
 	logText := logs.String()
@@ -1862,11 +1845,7 @@ func checkInterruptedAnthropicStream(t *testing.T, duringShutdown bool) {
 	}
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
-	var rows int
-	if err := db.QueryRow("SELECT count(*) FROM turn WHERE protocol='messages'").Scan(&rows); err != nil {
-		t.Fatal(err)
-	}
-	if rows != 0 {
+	if rows := queryUsageCount(t, db, "messages", ""); rows != 0 {
 		t.Errorf("Anthropic usage rows = %d, want none before message_stop observation", rows)
 	}
 	logText := logs.String()

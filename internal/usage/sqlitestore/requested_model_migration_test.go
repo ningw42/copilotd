@@ -238,32 +238,68 @@ func TestStorePendingMigrationFailureRollsBackAllChanges(t *testing.T) {
 
 func TestStoreRefusesUnsupportedVersionsWithoutChangingFile(t *testing.T) {
 	for _, version := range []int{-1, 5} {
-		t.Run(fmt.Sprint(version), func(t *testing.T) {
-			path, db := legacyHistory(t, 3, 10)
-			if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version=%d", version)); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			before, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			store, err := sqlitestore.Open(path, testStoreLogger(io.Discard))
-			if err == nil {
-				closeStore(t, store)
-				t.Fatal("unexpected upgrade")
-			}
-			if !strings.Contains(err.Error(), fmt.Sprintf("version %d", version)) {
-				t.Fatal(err)
-			}
-			after, err := os.ReadFile(path)
-			if err != nil || !bytes.Equal(before, after) {
-				t.Fatalf("changed file on refusal: %v", err)
-			}
-		})
+		for _, mode := range []string{"delete", "wal-closed", "wal-reader", "wal-recovery"} {
+			t.Run(fmt.Sprintf("%d/%s", version, mode), func(t *testing.T) {
+				path, db := legacyHistory(t, 3, 10)
+				if mode != "delete" {
+					if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version=%d", version)); err != nil {
+					t.Fatal(err)
+				}
+				switch mode {
+				case "wal-reader":
+					reader := openExternal(t, sqlitestore.LiteralFileURL(path).String()+"?mode=ro")
+					if _, err := reader.Exec("BEGIN; SELECT * FROM openai_turn"); err != nil {
+						t.Fatal(err)
+					}
+				case "wal-recovery":
+					// Copy a quiescent committed main/WAL pair, omitting the transient
+					// shared-memory index just as after an unclean exit.
+					clone := path + ".copy"
+					for _, suffix := range []string{"", "-wal"} {
+						if err := os.WriteFile(clone+suffix, readFixture(t, path+suffix), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					path = clone
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				before := readFixture(t, path)
+				var wal []byte
+				if mode == "wal-reader" || mode == "wal-recovery" {
+					wal = readFixture(t, path+"-wal")
+				}
+				store, err := sqlitestore.Open(path, testStoreLogger(io.Discard))
+				if err == nil {
+					closeStore(t, store)
+					t.Fatal("unexpected upgrade")
+				}
+				if !strings.Contains(err.Error(), fmt.Sprintf("version %d", version)) {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(before, readFixture(t, path)) {
+					t.Error("changed main file on refusal")
+				}
+				if wal != nil && !bytes.Equal(wal, readFixture(t, path+"-wal")) {
+					t.Error("changed WAL on refusal")
+				}
+			})
+		}
 	}
+}
+
+func readFixture(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) == 0 {
+		t.Fatalf("read %s: %d bytes, %v", path, len(b), err)
+	}
+	return b
 }
 
 func TestStoreRejectsNonUTF8BeforeLegacyCopy(t *testing.T) {

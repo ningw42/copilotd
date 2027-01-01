@@ -21,7 +21,7 @@ import (
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
-func stored(t *testing.T, turns ...usage.Turn) string {
+func stored(t testing.TB, turns ...usage.Turn) string {
 	t.Helper()
 	path, store := openStore(t, io.Discard)
 	for _, turn := range turns {

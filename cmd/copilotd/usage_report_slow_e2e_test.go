@@ -359,18 +359,11 @@ func TestUsageForcedDrainCancelsRealSQLiteReadAndInference(t *testing.T) {
 		cfg.ShutdownTimeout = 20 * time.Millisecond
 	}, nil)
 	writer := openReportWriter(t, h.cfg.UsageDBPath)
-	// Keep the real SQLite read in flight until interrupted, regardless of
-	// how late the checkpoint observer runs. Only this fixture's view is
-	// special: UNION ALL streams the same row in constant space and EXISTS
-	// never finds a 1. No progress hook or replacement report handler.
-	if _, err := writer.Exec(`
-			INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage)
-			VALUES('responses',1788220800000,'','',0,'scan-in-flight','buffered','{"input_tokens":1,"output_tokens":2}');
-			ALTER TABLE turn RENAME TO recorded_turn;
-			CREATE VIEW turn AS SELECT * FROM recorded_turn WHERE EXISTS (
-				WITH RECURSIVE waiting(n) AS (VALUES(0) UNION ALL SELECT n FROM waiting)
-				SELECT 1 FROM waiting WHERE n=1
-			)`); err != nil {
+	// Use enough real indexed history to overlap the checkpoint probe and
+	// shutdown budget. An unindexed view is not a valid reader fixture.
+	if _, err := writer.Exec(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000)
+		INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage)
+		SELECT 'responses',1788220800000,'','',0,'scan-in-flight','buffered','{"input_tokens":1,"output_tokens":2}' FROM n`); err != nil {
 		t.Fatal(err)
 	}
 	req, _ := http.NewRequest("POST", h.baseURL+"/openai/v1/responses", strings.NewReader(`{"stream":true}`))
@@ -411,7 +404,7 @@ func TestUsageForcedDrainCancelsRealSQLiteReadAndInference(t *testing.T) {
 			t.Fatal("never observed a real pinned read snapshot")
 		case <-probe.C:
 		}
-		if _, err := writer.Exec(`INSERT INTO recorded_turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage) VALUES('messages',0,'','',0,'outside-selection','buffered','{"input_tokens":0,"output_tokens":0}')`); err != nil {
+		if _, err := writer.Exec(`INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage) VALUES('messages',0,'','',0,'outside-selection','buffered','{"input_tokens":0,"output_tokens":0}')`); err != nil {
 			t.Fatal(err)
 		}
 		var busy, pages, checkpointed int

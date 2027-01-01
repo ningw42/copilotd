@@ -152,8 +152,8 @@ func probeHistory(ctx context.Context, conn *sql.Conn) error {
 func checkTurnIndex(ctx context.Context, conn *sql.Conn) error {
 	var valid bool
 	if err := conn.QueryRowContext(ctx, `SELECT count(*)=1 AND min(name)='at_ms' AND min(coll)='BINARY'
-		AND EXISTS (SELECT 1 FROM sqlite_schema s, pragma_index_list(s.tbl_name) i
-			WHERE s.name='turn_at' AND i.name=s.name AND i.partial=0 AND i."unique"=0)
+		AND EXISTS (SELECT 1 FROM pragma_index_list('turn')
+			WHERE name='turn_at' AND partial=0 AND "unique"=0)
 		FROM pragma_index_xinfo('turn_at') WHERE key=1`).Scan(&valid); err != nil {
 		return err
 	}
@@ -182,7 +182,7 @@ func historyQuery(scan report.HistoryScan) (string, []any) {
 		octet_length(model), CASE WHEN typeof(model)='text' AND octet_length(model)<=? THEN model END,
 		octet_length(native_usage), CASE WHEN typeof(native_usage)='text' AND octet_length(native_usage)<=? THEN native_usage END,
 		CASE WHEN format_version=1 AND typeof(evidence)='text' AND octet_length(evidence)<=? THEN evidence END
-		FROM turn WHERE at_ms>=? AND at_ms<?`
+		FROM turn INDEXED BY turn_at WHERE at_ms>=? AND at_ms<?`
 	args := []any{maxProtocolBytes, report.MaxTransportBytes, report.MaxModelBytes, maxNativeBytes, report.MaxEvidenceBytes, scan.StartMS, scan.EndMS}
 	if scan.Protocol != "" {
 		query += " AND protocol=?"

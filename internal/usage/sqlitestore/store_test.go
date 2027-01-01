@@ -30,7 +30,7 @@ func testStoreLogger(output io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(output, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
-func openStore(t *testing.T, output io.Writer) (string, *sqlitestore.Store) {
+func openStore(t testing.TB, output io.Writer) (string, *sqlitestore.Store) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "private", "usage.db")
 	store, err := sqlitestore.Open(path, testStoreLogger(output))
@@ -40,7 +40,7 @@ func openStore(t *testing.T, output io.Writer) (string, *sqlitestore.Store) {
 	return path, store
 }
 
-func closeStore(t *testing.T, store *sqlitestore.Store) sqlitestore.Report {
+func closeStore(t testing.TB, store *sqlitestore.Store) sqlitestore.Report {
 	t.Helper()
 	store.StopAdmission()
 	ctx, cancel := context.WithTimeout(context.Background(), fixtureStoreCloseTimeout)
@@ -134,39 +134,16 @@ func TestStoreCurrentSchemaIsProtocolNeutral(t *testing.T) {
 	}
 	db := openExternal(t, path)
 
-	type column struct {
-		name, typ string
-		notNull   int
-		hidden    int
+	columns := externalRows(t, db, `SELECT name,type,"notnull",hidden FROM pragma_table_xinfo('turn') ORDER BY cid`)
+	want := [][]any{
+		{"id", "INTEGER", int64(0), int64(0)}, {"at_ms", "INTEGER", int64(1), int64(0)}, {"at_utc", "TEXT", int64(0), int64(2)},
+		{"protocol", "TEXT", int64(1), int64(0)}, {"format_version", "INTEGER", int64(1), int64(0)}, {"transport", "TEXT", int64(1), int64(0)},
+		{"request_id", "TEXT", int64(1), int64(0)}, {"completion_id", "TEXT", int64(1), int64(0)}, {"turn_index", "INTEGER", int64(1), int64(0)},
+		{"model", "TEXT", int64(1), int64(0)}, {"requested_model", "TEXT", int64(0), int64(0)}, {"native_usage", "TEXT", int64(1), int64(0)}, {"evidence", "TEXT", int64(0), int64(0)},
 	}
-	assertColumns := func(table string, want []column) {
-		t.Helper()
-		rows, err := db.Query("PRAGMA table_xinfo(" + table + ")")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer rows.Close()
-		var got []column
-		for rows.Next() {
-			var cid, pk int
-			var name, typ string
-			var notNull, hidden int
-			var defaultValue any
-			if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk, &hidden); err != nil {
-				t.Fatal(err)
-			}
-			got = append(got, column{name: name, typ: typ, notNull: notNull, hidden: hidden})
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("%s columns = %#v, want %#v", table, got, want)
-		}
+	if !reflect.DeepEqual(columns, want) {
+		t.Fatalf("turn columns = %v, want %v", columns, want)
 	}
-	assertColumns("turn", []column{
-		{"id", "INTEGER", 0, 0}, {"at_ms", "INTEGER", 1, 0}, {"at_utc", "TEXT", 0, 2},
-		{"protocol", "TEXT", 1, 0}, {"format_version", "INTEGER", 1, 0}, {"transport", "TEXT", 1, 0},
-		{"request_id", "TEXT", 1, 0}, {"completion_id", "TEXT", 1, 0}, {"turn_index", "INTEGER", 1, 0},
-		{"model", "TEXT", 1, 0}, {"requested_model", "TEXT", 0, 0}, {"native_usage", "TEXT", 1, 0}, {"evidence", "TEXT", 0, 0},
-	})
 	if got := externalRows(t, db, "SELECT type,name FROM sqlite_schema ORDER BY name"); !reflect.DeepEqual(got, [][]any{{"table", "turn"}, {"index", "turn_at"}}) {
 		t.Fatalf("unexpected schema objects %v", got)
 	}

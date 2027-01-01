@@ -21,7 +21,7 @@ import (
 // boundaries on this connection only; never add failpoints to production.
 type migrationConnector struct {
 	driver.Connector
-	before func(driver.ExecerContext, string, []driver.NamedValue) error
+	before func(driver.ExecerContext, string) error
 }
 
 func (m migrationConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -39,20 +39,20 @@ type migrationConn struct {
 
 func (m migrationConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	conn := m.Conn.(driver.ExecerContext)
-	if err := m.before(conn, q, args); err != nil {
+	if err := m.before(conn, q); err != nil {
 		return nil, err
 	}
 	return conn.ExecContext(ctx, q, args)
 }
 
 func (m migrationConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
-	if err := m.before(m.Conn.(driver.ExecerContext), q, args); err != nil {
+	if err := m.before(m.Conn.(driver.ExecerContext), q); err != nil {
 		return nil, err
 	}
 	return m.Conn.(driver.QueryerContext).QueryContext(ctx, q, args)
 }
 
-func openIntercepted(ctx context.Context, path string, before func(driver.ExecerContext, string, []driver.NamedValue) error) (*sqlitestore.Store, error) {
+func openIntercepted(ctx context.Context, path string, before func(driver.ExecerContext, string) error) (*sqlitestore.Store, error) {
 	open := func(_, dsn string) (*sql.DB, error) {
 		connector, err := sqlite.NewConnector(dsn)
 		if err != nil {
@@ -100,7 +100,7 @@ func TestStoreMigrationRollbackAndCleanRetry(t *testing.T) {
 			defer cancel()
 			inserts := 0
 			injected := false
-			store, err := openIntercepted(ctx, path, func(conn driver.ExecerContext, q string, _ []driver.NamedValue) error {
+			store, err := openIntercepted(ctx, path, func(conn driver.ExecerContext, q string) error {
 				if injected {
 					return nil
 				}
@@ -153,7 +153,7 @@ func TestStoreConcurrentV3OpenersMigrateOnce(t *testing.T) {
 	for range 2 {
 		go func() {
 			<-start
-			store, err := openIntercepted(t.Context(), path, func(_ driver.ExecerContext, q string, _ []driver.NamedValue) error {
+			store, err := openIntercepted(t.Context(), path, func(_ driver.ExecerContext, q string) error {
 				if strings.Contains(q, "CREATE TABLE turn (") {
 					migrations.Add(1)
 				}
@@ -183,7 +183,7 @@ func TestStoreAcquiredMigrationOutlivesContentionBudget(t *testing.T) {
 	t.Parallel()
 	path, db := legacyHistory(t, 3, 2)
 	paused := false
-	store, err := openIntercepted(t.Context(), path, func(_ driver.ExecerContext, q string, _ []driver.NamedValue) error {
+	store, err := openIntercepted(t.Context(), path, func(_ driver.ExecerContext, q string) error {
 		if !paused && strings.HasPrefix(q, "INSERT INTO turn") {
 			paused = true
 			time.Sleep(5100 * time.Millisecond)

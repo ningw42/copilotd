@@ -139,9 +139,8 @@ func TestServeLifecycleRequestedModelFourHTTPPathsAndRequestIsolation(t *testing
 			if len(lines) != 1 || !strings.Contains(lines[0], `enabled_shims="[nop model-override usage-meter]"`) {
 				t.Errorf("want one canonical startup record, got %v", lines)
 			}
-			var count int
-			if err := db.QueryRow("SELECT count(*) FROM turn WHERE protocol=?", fixture.protocol).Scan(&count); err != nil || count != len(cases)*2*fixture.copies {
-				t.Fatalf("row count = %d, %v, want %d", count, err, len(cases)*2*fixture.copies)
+			if count := queryUsageCount(t, db, fixture.protocol, ""); count != len(cases)*2*fixture.copies {
+				t.Fatalf("row count = %d, want %d", count, len(cases)*2*fixture.copies)
 			}
 			for i := range len(cases) * 2 {
 				for ordinal := range fixture.copies {

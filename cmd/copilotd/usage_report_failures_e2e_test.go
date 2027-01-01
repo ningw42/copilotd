@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/ningw42/copilotd/internal/config"
+	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
@@ -88,7 +89,7 @@ func TestUsageRefusesInvalidV4SchemaAtStartup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "private", "usage.db")
 			prepareUsageReportHistory(t, path, tc.encoding, tc.alter)
-			if store, err := sqlitestore.Open(path, discardLogger(t)); err == nil {
+			if store, err := sqlitestore.Open(path, logging.ForComponent(discardLogger(t), "internal/usage/sqlitestore")); err == nil {
 				store.Close(t.Context())
 				t.Fatal("opened incompatible history")
 			}

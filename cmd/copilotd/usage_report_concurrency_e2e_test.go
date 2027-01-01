@@ -77,6 +77,9 @@ func TestUsageReportsOverlapNativeInferenceAndAnotherCommittedWriter(t *testing.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	writeDone := make(chan error, 1)
+	const updateInputs = `UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',
+			CASE protocol WHEN 'messages' THEN ? WHEN 'responses' THEN ? END)
+			WHERE protocol IN ('messages','responses') AND model='other-writer'`
 	var commits atomic.Int64
 	go func() {
 		for ctx.Err() == nil {
@@ -84,18 +87,7 @@ func TestUsageReportsOverlapNativeInferenceAndAnotherCommittedWriter(t *testing.
 			if commits.Load()%2 == 0 {
 				a, o = 24, 16024
 			}
-			tx, err := writer.Begin()
-			if err == nil {
-				_, err = tx.Exec("UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',?) WHERE protocol='messages' AND model='other-writer'", a)
-				if err == nil {
-					_, err = tx.Exec("UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',?) WHERE protocol='responses' AND model='other-writer'", o)
-				}
-				if err == nil {
-					err = tx.Commit()
-				} else {
-					_ = tx.Rollback()
-				}
-			}
+			_, err := writer.Exec(updateInputs, a, o)
 			if err != nil {
 				writeDone <- err
 				return
@@ -178,7 +170,7 @@ func TestUsageReportsOverlapNativeInferenceAndAnotherCommittedWriter(t *testing.
 		t.Fatal(err)
 	}
 	joined = true
-	if _, err := writer.Exec("BEGIN IMMEDIATE; UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',12) WHERE protocol='messages' AND model='other-writer'; UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',8012) WHERE protocol='responses' AND model='other-writer'; COMMIT"); err != nil {
+	if _, err := writer.Exec(updateInputs, 12, 8012); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.After(4 * time.Second)

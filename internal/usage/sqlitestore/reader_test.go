@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/report"
@@ -33,35 +32,19 @@ func TestHistoryReaderContract(t *testing.T) {
 	})
 	for name, open := range map[string]openHistory{
 		"sqlite": func(t *testing.T, turns ...usage.Turn) report.HistoryReader {
-			// Damage otherwise valid persisted rows; the writer now rejects
-			// negative counts and invalid UTF-8 before opening a transaction.
-			clean := append([]usage.Turn(nil), turns...)
-			for i, row := range clean {
-				if !utf8.ValidString(row.Model) {
-					clean[i].Model = "valid"
-				}
-				if u, ok := row.Usage.(usage.MessagesUsage); ok && u.ThinkingTokens != nil && *u.ThinkingTokens < 0 {
-					clean[i].Usage = usage.MessagesUsage{}
-				}
-			}
-			path := stored(t, clean...)
-			for i, row := range turns {
-				if row.Model != clean[i].Model {
-					mutateHistory(t, path, "UPDATE turn SET model=? WHERE id=?", row.Model, i+1)
-				}
-				if !reflect.DeepEqual(row.Usage, clean[i].Usage) {
-					mutateHistory(t, path, "UPDATE turn SET native_usage=json_set(native_usage,'$.thinking_tokens',-1) WHERE id=?", i+1)
-				}
-			}
-			return sqlitestore.NewReader(path)
+			return sqlitestore.NewReader(stored(t, turns...))
 		},
 		"memory": func(_ *testing.T, turns ...usage.Turn) report.HistoryReader { return reporttest.History(turns...) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Run("stream", func(t *testing.T) { checkHistoryStream(t, open) })
-			t.Run("errors", func(t *testing.T) { checkHistoryErrors(t, open) })
+			reader := open(t)
+			huge := strings.Repeat("m", report.MaxModelBytes+1)
+			rejectScan(t, reader, report.HistoryScan{StartMS: 10, EndMS: 13, Protocol: "unknown"}, report.ErrHistoryUnavailable)
+			rejectScan(t, reader, report.HistoryScan{StartMS: 10, EndMS: 13, Model: &huge}, report.ErrRowTooLarge)
 		})
 	}
+	t.Run("damaged rows", checkHistoryErrors)
 }
 
 func checkHistoryStream(t *testing.T, open openHistory) {
@@ -131,54 +114,103 @@ func checkHistoryStream(t *testing.T, open openHistory) {
 	}
 }
 
-func checkHistoryErrors(t *testing.T, open openHistory) {
-	reader := open(t)
-	scan := report.HistoryScan{StartMS: 10, EndMS: 13}
-	reject := func(t *testing.T, reader report.HistoryReader, scan report.HistoryScan, want error) {
-		t.Helper()
-		err := reader.Scan(t.Context(), scan, func(report.StoredTurn) error { t.Fatal("visited invalid row"); return nil })
-		if !errors.Is(err, want) {
-			t.Fatalf("scan error = %v, want %v", err, want)
-		}
+func rejectScan(t *testing.T, reader report.HistoryReader, scan report.HistoryScan, want error) {
+	t.Helper()
+	err := reader.Scan(t.Context(), scan, func(report.StoredTurn) error { t.Fatal("visited invalid row"); return nil })
+	if !errors.Is(err, want) {
+		t.Fatalf("scan error = %v, want %v", err, want)
 	}
-	huge := strings.Repeat("m", report.MaxModelBytes+1)
-	reject(t, reader, report.HistoryScan{StartMS: 10, EndMS: 13, Protocol: "unknown"}, report.ErrHistoryUnavailable)
-	reject(t, reader, report.HistoryScan{StartMS: 10, EndMS: 13, Model: &huge}, report.ErrRowTooLarge)
+}
+
+func checkHistoryErrors(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		model string
-		count int64
-		want  error
-		code  report.Code
+		name, model string
+		count       int64
+		want        error
+		code        report.Code
 	}{
-		{"oversized", huge, 0, report.ErrRowTooLarge, report.TooLarge},
+		{"oversized", strings.Repeat("m", report.MaxModelBytes+1), 0, report.ErrRowTooLarge, report.TooLarge},
 		{"invalid UTF-8", "\xff", 0, report.ErrHistoryUnavailable, report.Unavailable},
 		{"negative count", "m", -1, report.ErrHistoryUnavailable, report.Unavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bad := usage.Turn{At: time.UnixMilli(11), Transport: usage.TransportSSE, Model: tc.model, Usage: usage.MessagesUsage{ThinkingTokens: ptr(tc.count)}}
 			first := usage.Turn{At: time.UnixMilli(10), Transport: usage.TransportBuffered, Model: "valid", Usage: usage.ResponsesUsage{}}
-			limited := scan
-			limited.MaxRows = 1
-			var failure *report.Error
-			err := open(t, first, bad).Scan(t.Context(), limited, func(report.StoredTurn) error { return nil })
-			if !errors.As(err, &failure) || failure.Code != report.TooLarge {
-				t.Fatalf("over-budget row: %v", err)
-			}
-			reader := open(t, bad)
-			reject(t, reader, scan, tc.want)
-			other := "unrelated"
-			filtered := scan
-			filtered.Model = &other
-			if err := reader.Scan(t.Context(), filtered, func(report.StoredTurn) error { t.Fatal("visited unrelated row"); return nil }); err != nil {
-				t.Fatalf("unselected bad row invalidated scan: %v", err)
-			}
-			q := report.Query{Since: "1970-01-01", Until: "1970-01-02", Timezone: "UTC"}
-			got, err := report.New(reader, reporttest.EmptyPrices(t)).Query(t.Context(), q)
-			if !errors.As(err, &failure) || failure.Code != tc.code || !reflect.DeepEqual(got, report.Report{}) {
-				t.Fatalf("Query = %+v, %v; want no report and %s", got, err, tc.code)
+			bad := usage.Turn{At: time.UnixMilli(11), Transport: usage.TransportSSE, Usage: usage.MessagesUsage{}}
+			path := stored(t, first, bad)
+			mutateHistory(t, path, "UPDATE turn SET model=?,native_usage=json_set(native_usage,'$.thinking_tokens',?) WHERE at_ms=11", tc.model, tc.count)
+			bad.Model = tc.model
+			bad.Usage = usage.MessagesUsage{ThinkingTokens: ptr(tc.count)}
+			for name, reader := range map[string]report.HistoryReader{"sqlite": sqlitestore.NewReader(path), "memory": reporttest.History(first, bad)} {
+				t.Run(name, func(t *testing.T) {
+					scan := report.HistoryScan{StartMS: 10, EndMS: 13}
+					limited := scan
+					limited.MaxRows = 1
+					var failure *report.Error
+					err := reader.Scan(t.Context(), limited, func(report.StoredTurn) error { return nil })
+					if !errors.As(err, &failure) || failure.Code != report.TooLarge {
+						t.Fatalf("over-budget row: %v", err)
+					}
+					scan.StartMS = 11
+					rejectScan(t, reader, scan, tc.want)
+					other := "unrelated"
+					filtered := scan
+					filtered.Model = &other
+					if err := reader.Scan(t.Context(), filtered, func(report.StoredTurn) error { t.Fatal("visited unrelated row"); return nil }); err != nil {
+						t.Fatalf("unselected bad row invalidated scan: %v", err)
+					}
+					q := report.Query{Since: "1970-01-01", Until: "1970-01-02", Timezone: "UTC"}
+					got, err := report.New(reader, reporttest.EmptyPrices(t)).Query(t.Context(), q)
+					if !errors.As(err, &failure) || failure.Code != tc.code || !reflect.DeepEqual(got, report.Report{}) {
+						t.Fatalf("Query = %+v, %v; want no report and %s", got, err, tc.code)
+					}
+				})
 			}
 		})
+	}
+}
+
+func TestHistoryReaderEvidenceBoundary(t *testing.T) {
+	// Responses v1 has 19 bytes of envelope including quotes. A NUL takes
+	// six bytes when escaped, so raw tier length alone cannot model the guard.
+	for _, tc := range []struct {
+		name, tier string
+		keep       bool
+	}{
+		{"at limit", strings.Repeat("x", 45), true},
+		{"past limit", strings.Repeat("x", 46), false},
+		{"escaped at limit", strings.Repeat("x", 39) + "\x00", true},
+		{"escaped past limit", strings.Repeat("x", 40) + "\x00", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := usage.Turn{At: time.UnixMilli(1), Transport: usage.TransportSSE, Usage: usage.ResponsesUsage{}, Evidence: usage.Evidence{ServiceTier: &tc.tier}}
+			for name, reader := range map[string]report.HistoryReader{"sqlite": sqlitestore.NewReader(stored(t, row)), "memory": reporttest.History(row)} {
+				var got []usage.Evidence
+				err := reader.Scan(t.Context(), report.HistoryScan{EndMS: 2}, func(turn report.StoredTurn) error { got = append(got, turn.Evidence); return nil })
+				var want usage.Evidence
+				if tc.keep {
+					want = row.Evidence
+				}
+				if err != nil || !reflect.DeepEqual(got, []usage.Evidence{want}) {
+					t.Errorf("%s evidence=%v err=%v, want %v", name, got, err, want)
+				}
+			}
+		})
+	}
+	row := usage.Turn{At: time.UnixMilli(1), Transport: usage.TransportSSE, Usage: usage.ResponsesUsage{}}
+	path := stored(t, row)
+	row.Evidence.ServiceTier = textPtr("\xff")
+	mutateHistory(t, path, "PRAGMA ignore_check_constraints=ON; UPDATE turn SET evidence=?", `{"service_tier":"`+*row.Evidence.ServiceTier+`"}`)
+	for _, reader := range []report.HistoryReader{sqlitestore.NewReader(path), reporttest.History(row)} {
+		rejectScan(t, reader, report.HistoryScan{EndMS: 2}, report.ErrHistoryUnavailable)
+	}
+}
+
+func TestHistoryReaderRejectsIndexOnAnotherTable(t *testing.T) {
+	path := stored(t, usage.Turn{At: time.UnixMilli(1), Transport: usage.TransportSSE, Usage: usage.MessagesUsage{}})
+	mutateHistory(t, path, `DROP INDEX turn_at; CREATE TABLE other(at_ms INTEGER); CREATE INDEX turn_at ON other(at_ms)`)
+	err := sqlitestore.NewReader(path).Scan(t.Context(), report.HistoryScan{EndMS: 2}, func(report.StoredTurn) error { t.Fatal("visited unindexed history"); return nil })
+	if !errors.Is(err, report.ErrHistoryUnavailable) {
+		t.Fatalf("Scan=%v, want unavailable", err)
 	}
 }
 

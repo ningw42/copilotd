@@ -62,6 +62,11 @@ func TestHistoryReaderBoundsModelTransfer(t *testing.T) {
 	}
 }
 
+const looseHistory = `ALTER TABLE turn RENAME TO stored_turn;
+	CREATE TABLE turn AS SELECT * FROM stored_turn;
+	DROP TABLE stored_turn;
+	CREATE INDEX turn_at ON turn(at_ms);`
+
 func TestHistoryReaderRejectsInvalidTransport(t *testing.T) {
 	row := turn("2026-09-01T12:00:00Z", "kept", usage.ResponsesUsage{})
 	path := stored(t, row)
@@ -73,18 +78,10 @@ func TestHistoryReaderRejectsInvalidTransport(t *testing.T) {
 			t.Fatalf("invalid transport error = %v", err)
 		}
 	}
-	// A view can present malformed values the STRICT table won't accept.
-	db := openExternal(t, sqlitestore.LiteralFileURL(path).String())
-	if _, err := db.Exec(`ALTER TABLE turn RENAME TO stored_turn;
-		CREATE VIEW turn AS SELECT id,at_ms,at_utc,protocol,format_version,CAST(transport AS BLOB) AS transport,
-		request_id,completion_id,turn_index,model,requested_model,native_usage,evidence FROM stored_turn`); err != nil {
-		t.Fatal(err)
-	}
+	// A non-STRICT copy can present BLOBs while retaining the required index.
+	mutateHistory(t, path, looseHistory+"UPDATE turn SET transport=CAST(transport AS BLOB)")
 	check(sqlitestore.NewReader(path))
-	if _, err := db.Exec(`DROP VIEW turn; ALTER TABLE stored_turn RENAME TO turn;
-		PRAGMA ignore_check_constraints=ON; UPDATE turn SET transport=printf('%.*c',65,'t')`); err != nil {
-		t.Fatal(err)
-	}
+	mutateHistory(t, path, "UPDATE turn SET transport=printf('%.*c',65,'t')")
 	check(sqlitestore.NewReader(path))
 	row.Transport = usage.Transport(strings.Repeat("t", 65))
 	check(reporttest.History(row))
@@ -162,19 +159,8 @@ func TestQueryIgnoresNonTextOpenAIServiceTierCandidate(t *testing.T) {
 	storedTurn := turn("2026-09-01T12:00:00Z", "gpt-typed", usage.OpenAIUsage{InputTokens: 50, OutputTokens: 10, CachedTokens: ptr(0), CacheWriteTokens: ptr(0)})
 	storedTurn.Evidence.ServiceTier = &tier
 	path := stored(t, storedTurn)
-	db, err := sql.Open("sqlite", sqlitestore.LiteralFileURL(path).String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	// Synthetic unexpected metadata: the writer's STRICT table cannot store a
-	// BLOB tier. A view over that real v4 history presents one without changing
-	// native values or inventing a reader hook. sql.NullString would accept its
-	// bytes as "priority", so losing the production typeof guard misprices it.
-	if _, err := db.Exec(`ALTER TABLE turn RENAME TO stored_turn;
-		CREATE VIEW turn AS SELECT id,at_ms,at_utc,protocol,format_version,transport,request_id,completion_id,turn_index,model,requested_model,native_usage,CAST(evidence AS BLOB) AS evidence FROM stored_turn`); err != nil {
-		t.Fatal(err)
-	}
+	// Without the typeof guard, sql.NullString would accept a BLOB as priority.
+	mutateHistory(t, path, looseHistory+"UPDATE turn SET evidence=CAST(evidence AS BLOB)")
 	reader := report.New(sqlitestore.NewReader(path), source)
 	got, err := reader.Query(context.Background(), selection())
 	if err != nil {

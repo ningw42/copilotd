@@ -46,18 +46,9 @@ func TestQueryBothNativeSectionsShareOneCommittedSnapshot(t *testing.T) {
 			}
 			// Stop between transactions rather than canceling a SQL operation:
 			// this fixture observes the same writer connection's pragmas below.
-			tx, err := writer.Begin()
-			if err == nil {
-				_, err = tx.Exec("UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',?) WHERE protocol='messages'", a)
-				if err == nil {
-					_, err = tx.Exec("UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',?) WHERE protocol='responses'", o)
-				}
-				if err == nil {
-					err = tx.Commit()
-				} else {
-					_ = tx.Rollback()
-				}
-			}
+			_, err := writer.Exec(`UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',
+			CASE protocol WHEN 'messages' THEN ? WHEN 'responses' THEN ? END)
+			WHERE protocol IN ('messages','responses')`, a, o)
 			if err != nil {
 				writeErr = err
 				if revision == 0 {
