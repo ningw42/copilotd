@@ -45,15 +45,12 @@ func TestTariffCalculatesOpenAIFromReportedFastTier(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			contribution, err := valueNative(tariff, usage.ResponsesUsage{
+			contribution := valueNative(t, tariff, usage.ResponsesUsage{
 				InputTokens:      tc.input,
 				OutputTokens:     10,
 				CachedTokens:     &zero,
 				CacheWriteTokens: &zero,
 			}, tc.tier)
-			if err != nil {
-				t.Fatalf("Tariff.Value() error = %v", err)
-			}
 			assertContribution(t, contribution, tc.wantAmount, "")
 		})
 	}
@@ -99,10 +96,7 @@ func TestTariffDistinguishesAbsentAndUnpricedFastDeclarations(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			tariff := tariffFromModel(t, tc.model)
-			contribution, err := valueNative(tariff, native, tc.tier)
-			if err != nil {
-				t.Fatalf("Tariff.Value() error = %v", err)
-			}
+			contribution := valueNative(t, tariff, native, tc.tier)
 			assertContribution(t, contribution, tc.wantAmount, tc.wantReason)
 		})
 	}
@@ -140,10 +134,7 @@ func TestTariffRecognizesOnlyFixedASCIIServiceTierAliases(t *testing.T) {
 			tariff := tariffFromModel(t, `{"id":"model","cost":{"input":1,"output":2},"experimental":{"modes":{"accelerated":{"provider":{"body":{"service_tier":"`+wireTier+`"}},"cost":{"input":2,"output":4}}}}}`)
 			for _, tc := range tests {
 				t.Run(tc.name, func(t *testing.T) {
-					contribution, err := valueNative(tariff, native, tc.tier)
-					if err != nil {
-						t.Fatalf("Tariff.Value() error = %v", err)
-					}
+					contribution := valueNative(t, tariff, native, tc.tier)
 					assertContribution(t, contribution, tc.wantAmount, "")
 				})
 			}
@@ -288,15 +279,12 @@ func TestTariffDerivesExactFastContextRatesPerCategory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tariff := tariffFromModel(t, tc.model)
 			cached, cacheWrite := tc.cached, tc.cacheWrite
-			contribution, err := valueNative(tariff, usage.ResponsesUsage{
+			contribution := valueNative(t, tariff, usage.ResponsesUsage{
 				InputTokens:      tc.input,
 				OutputTokens:     tc.output,
 				CachedTokens:     &cached,
 				CacheWriteTokens: &cacheWrite,
 			}, &priority)
-			if err != nil {
-				t.Fatalf("Tariff.Value() error = %v", err)
-			}
 			assertContribution(t, contribution, tc.wantAmount, tc.wantReason)
 		})
 	}
@@ -337,10 +325,7 @@ func TestTariffSelectsDerivedFastRatesAtStrictGreatestContextThreshold(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tariff := tariffFromModel(t, tc.model)
-			contribution, err := valueNative(tariff, usage.ResponsesUsage{InputTokens: tc.input, CachedTokens: &zero, CacheWriteTokens: &zero}, &priority)
-			if err != nil {
-				t.Fatal(err)
-			}
+			contribution := valueNative(t, tariff, usage.ResponsesUsage{InputTokens: tc.input, CachedTokens: &zero, CacheWriteTokens: &zero}, &priority)
 			assertContribution(t, contribution, tc.wantAmount, "")
 		})
 	}
@@ -376,14 +361,6 @@ func TestTariffMatchesAuditedFastContextMatrices(t *testing.T) {
 				cost += `,"tiers":[{` + tc.context + `,"tier":{"type":"context","size":272000}}]`
 			}
 			tariff := tariffFromModel(t, `{"id":"model","cost":{`+cost+`},"experimental":{"modes":{"fast":{"cost":{`+tc.fast+`}}}}}`)
-			calculate := func(native usage.ResponsesUsage, tier *string) pricing.Contribution {
-				t.Helper()
-				contribution, err := valueNative(tariff, native, tier)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return contribution
-			}
 			for _, mode := range []struct {
 				name string
 				tier *string
@@ -405,11 +382,11 @@ func TestTariffMatchesAuditedFastContextMatrices(t *testing.T) {
 							if category.want == "" {
 								reason = pricing.ExclusionMissingRate
 							}
-							assertContribution(t, calculate(category.native, mode.tier), category.want, reason)
+							assertContribution(t, valueNative(t, tariff, category.native, mode.tier), category.want, reason)
 						})
 					}
 					// An absent cache-write rate is unnecessary for known-zero writes.
-					assertContribution(t, calculate(usage.ResponsesUsage{CachedTokens: &zero, CacheWriteTokens: &zero}, mode.tier), "0", "")
+					assertContribution(t, valueNative(t, tariff, usage.ResponsesUsage{CachedTokens: &zero, CacheWriteTokens: &zero}, mode.tier), "0", "")
 				})
 			}
 			if tc.context == "" {
@@ -420,20 +397,20 @@ func TestTariffMatchesAuditedFastContextMatrices(t *testing.T) {
 					normal, fast string
 				}{{271999, "0.20399925", "0.4079985"}, {272000, "0.204", "0.408"}, {272001, "0.20400075", "0.4080015"}} {
 					native := usage.ResponsesUsage{InputTokens: boundary.input, CachedTokens: &zero, CacheWriteTokens: &zero}
-					assertContribution(t, calculate(native, nil), boundary.normal, "")
-					assertContribution(t, calculate(native, &priority), boundary.fast, "")
+					assertContribution(t, valueNative(t, tariff, native, nil), boundary.normal, "")
+					assertContribution(t, valueNative(t, tariff, native, &priority), boundary.fast, "")
 				}
 				return
 			}
 			t.Run("Fast-context", func(t *testing.T) {
-				assertContribution(t, calculate(usage.ResponsesUsage{InputTokens: million, CachedTokens: &zero, CacheWriteTokens: &zero}, &priority), tc.input, "")
-				assertContribution(t, calculate(usage.ResponsesUsage{InputTokens: million, CachedTokens: &million, CacheWriteTokens: &zero}, &priority), tc.read, "")
-				assertContribution(t, calculate(usage.ResponsesUsage{InputTokens: million, OutputTokens: million, CachedTokens: &million, CacheWriteTokens: &zero}, &priority), tc.readAndOutput, "")
+				assertContribution(t, valueNative(t, tariff, usage.ResponsesUsage{InputTokens: million, CachedTokens: &zero, CacheWriteTokens: &zero}, &priority), tc.input, "")
+				assertContribution(t, valueNative(t, tariff, usage.ResponsesUsage{InputTokens: million, CachedTokens: &million, CacheWriteTokens: &zero}, &priority), tc.read, "")
+				assertContribution(t, valueNative(t, tariff, usage.ResponsesUsage{InputTokens: million, OutputTokens: million, CachedTokens: &million, CacheWriteTokens: &zero}, &priority), tc.readAndOutput, "")
 				writeReason := pricing.ExclusionReason("")
 				if tc.write == "" {
 					writeReason = pricing.ExclusionMissingRate
 				}
-				assertContribution(t, calculate(usage.ResponsesUsage{InputTokens: million, CachedTokens: &zero, CacheWriteTokens: &million}, &priority), tc.write, writeReason)
+				assertContribution(t, valueNative(t, tariff, usage.ResponsesUsage{InputTokens: million, CachedTokens: &zero, CacheWriteTokens: &million}, &priority), tc.write, writeReason)
 			})
 		})
 	}
@@ -455,10 +432,7 @@ func TestTariffUsesFastBaseWhenContextDerivationIsUnavailable(t *testing.T) {
 		{name: "above threshold uses unavailable derivation", input: 101, wantReason: pricing.ExclusionMissingRate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			contribution, err := valueNative(tariff, usage.ResponsesUsage{InputTokens: tc.input, CachedTokens: &zero, CacheWriteTokens: &zero}, &priority)
-			if err != nil {
-				t.Fatal(err)
-			}
+			contribution := valueNative(t, tariff, usage.ResponsesUsage{InputTokens: tc.input, CachedTokens: &zero, CacheWriteTokens: &zero}, &priority)
 			assertContribution(t, contribution, tc.wantAmount, tc.wantReason)
 		})
 	}
@@ -486,10 +460,7 @@ func TestTariffAppliesContextSelectionPrecedenceToFastRates(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tariff := tariffFromModel(t, tc.model)
-			contribution, err := valueNative(tariff, usage.ResponsesUsage{InputTokens: -1}, &priority)
-			if err != nil {
-				t.Fatal(err)
-			}
+			contribution := valueNative(t, tariff, usage.ResponsesUsage{InputTokens: -1}, &priority)
 			assertContribution(t, contribution, "", tc.wantReason)
 		})
 	}

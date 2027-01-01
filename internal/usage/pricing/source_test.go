@@ -388,10 +388,7 @@ func TestCachedSourceReplacesDeletedAndUnpricedFastDeclarationsAuthoritatively(t
 		if !ok {
 			t.Fatalf("revision %d has no tariff", index)
 		}
-		contribution, err := valueNative(tariff, native, &priority)
-		if err != nil {
-			t.Fatal(err)
-		}
+		contribution := valueNative(t, tariff, native, &priority)
 		if contribution.Amount.String() != want.amount || contribution.Reason != want.reason {
 			t.Fatalf("revision %d contribution = {amount:%s reason:%q}, want {%s %q}", index, contribution.Amount.String(), contribution.Reason, want.amount, want.reason)
 		}

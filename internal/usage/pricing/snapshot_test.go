@@ -251,7 +251,7 @@ func TestSnapshotFastTariffsRemainImmutableForConcurrentCallers(t *testing.T) {
 	*normal.Output = replacement
 
 	zero := int64(0)
-	priority := "priority"
+	evidence := usage.Evidence{ServiceTier: new("priority")}
 	native := usage.ResponsesUsage{InputTokens: 150, OutputTokens: 10, CachedTokens: &zero, CacheWriteTokens: &zero}
 	const callers = 32
 	var wait sync.WaitGroup
@@ -265,7 +265,7 @@ func TestSnapshotFastTariffsRemainImmutableForConcurrentCallers(t *testing.T) {
 				failures <- "missing tariff"
 				return
 			}
-			contribution, err := valueNative(gotTariff, native, &priority)
+			contribution, err := gotTariff.Value(usage.Account(native, evidence), evidence)
 			if err != nil || contribution.Reason != "" || contribution.Amount.String() != "0.00066" {
 				failures <- fmt.Sprintf("amount=%s reason=%q error=%v", contribution.Amount.String(), contribution.Reason, err)
 			}

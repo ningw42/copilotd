@@ -56,11 +56,7 @@ type Tariff struct {
 // Rates selects the greatest context threshold strictly below completeInput,
 // or the base vector when no threshold matches. The returned vector is detached.
 func (t Tariff) Rates(completeInput uint64) Rates {
-	return detachedRates(t.rates(completeInput))
-}
-
-func (t Tariff) rates(completeInput uint64) Rates {
-	return t.normal.rates(completeInput)
+	return detachedRates(t.normal.rates(completeInput))
 }
 
 func (s rateSchedule) rates(completeInput uint64) Rates {

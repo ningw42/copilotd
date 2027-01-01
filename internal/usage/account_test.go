@@ -25,6 +25,48 @@ func TestAccountMessagesKeepsOrdinaryInputWithoutCompleteEvidence(t *testing.T) 
 	}
 }
 
+func TestAccountMessagesIgnoresCacheTTLSubdivisions(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		creation              *int64
+		complete              *int64
+		missing, inconsistent bool
+	}{
+		{"positive", pointer(2000), pointer(8012), false, false},
+		{"zero", pointer(0), pointer(6012), false, false},
+		{"missing", nil, nil, true, false},
+		{"negative", pointer(-1), nil, false, true},
+	} {
+		want := usage.Accounting{
+			OrdinaryInput: pointer(12), Output: 9, CacheRead: pointer(6000), CacheWrite: tc.creation,
+			CompleteInputInt64: tc.complete, MissingUsage: tc.missing, InconsistentUsage: tc.inconsistent,
+		}
+		if tc.complete != nil {
+			want.CompleteInput = new(uint64(*tc.complete))
+		}
+		for _, ttl := range []struct {
+			name                 string
+			fiveMinutes, oneHour *int64
+		}{
+			{"absent", nil, nil},
+			{"matching positive aggregate", pointer(750), pointer(1250)},
+			{"partial", pointer(750), nil},
+			{"excessive", pointer(3000), pointer(4000)},
+			{"negative", pointer(-1), pointer(-1)},
+		} {
+			t.Run(tc.name+"/"+ttl.name, func(t *testing.T) {
+				native := usage.MessagesUsage{
+					InputTokens: 12, OutputTokens: 9, CacheReadInputTokens: pointer(6000), CacheCreationInputTokens: tc.creation,
+					Ephemeral5mInputTokens: ttl.fiveMinutes, Ephemeral1hInputTokens: ttl.oneHour,
+				}
+				if got := usage.Account(native, usage.Evidence{}); !reflect.DeepEqual(got, want) {
+					t.Fatalf("accounting = %+v, want %+v", got, want)
+				}
+			})
+		}
+	}
+}
+
 func TestAccountMessagesDistinguishesReportAndContextOverflow(t *testing.T) {
 	native := usage.MessagesUsage{InputTokens: math.MaxInt64, CacheReadInputTokens: pointer(math.MaxInt64), CacheCreationInputTokens: pointer(1)}
 	got := usage.Account(native, usage.Evidence{})

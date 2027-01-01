@@ -59,6 +59,8 @@ func (v *Valuer) Value(ctx context.Context, reportedModel string, a usage.Accoun
 	}
 	selected, ok := v.memo[reportedModel]
 	if !ok {
+		// Normalizing a large Reported model can take several passes over
+		// its bytes. Check cancellation again before retaining the result.
 		selected.match = v.matcher.Resolve(reportedModel)
 		if err := ctx.Err(); err != nil {
 			return Contribution{}, modelmatch.Resolution{}, err

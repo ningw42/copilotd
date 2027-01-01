@@ -36,9 +36,14 @@ func assertContribution(t *testing.T, contribution pricing.Contribution, wantAmo
 	}
 }
 
-func valueNative(tariff pricing.Tariff, native usage.Usage, tier *string) (pricing.Contribution, error) {
+func valueNative(t *testing.T, tariff pricing.Tariff, native usage.Usage, tier *string) pricing.Contribution {
+	t.Helper()
 	evidence := usage.Evidence{ServiceTier: tier}
-	return tariff.Value(usage.Account(native, evidence), evidence)
+	contribution, err := tariff.Value(usage.Account(native, evidence), evidence)
+	if err != nil {
+		t.Fatalf("Tariff.Value() error = %v", err)
+	}
+	return contribution
 }
 
 func TestTariffValuesResponsesWithCompleteInputContext(t *testing.T) {
@@ -59,16 +64,13 @@ func TestTariffValuesResponsesWithCompleteInputContext(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			contribution, err := valueNative(tariff, usage.ResponsesUsage{
+			contribution := valueNative(t, tariff, usage.ResponsesUsage{
 				InputTokens:      tc.input,
 				CachedTokens:     &zero,
 				CacheWriteTokens: &zero,
 				ReasoningTokens:  &ignored,
 				TotalTokens:      &ignored,
 			}, nil)
-			if err != nil {
-				t.Fatalf("Tariff.Value() error = %v", err)
-			}
 			assertContribution(t, contribution, tc.wantAmount, "")
 		})
 	}
@@ -81,10 +83,7 @@ func TestTariffUsesOnlyChargeableCounts(t *testing.T) {
 			usage.MessagesUsage{InputTokens: 60, OutputTokens: 20, CacheReadInputTokens: new(int64(30)), CacheCreationInputTokens: new(int64(10)), ThinkingTokens: detail},
 			usage.ResponsesUsage{InputTokens: 100, OutputTokens: 20, CachedTokens: new(int64(30)), CacheWriteTokens: new(int64(10)), ReasoningTokens: detail, TotalTokens: detail},
 		} {
-			got, err := valueNative(tariff, native, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			got := valueNative(t, tariff, native, nil)
 			assertContribution(t, got, "0.000325", "")
 		}
 	}
@@ -125,10 +124,7 @@ func TestTariffRequiresOneCompleteRateVectorAndConsistentUsage(t *testing.T) {
 				usage.ResponsesUsage{InputTokens: tc.input, OutputTokens: tc.output, CachedTokens: tc.read, CacheWriteTokens: tc.write},
 			} {
 				t.Run(string(native.Protocol()), func(t *testing.T) {
-					got, err := valueNative(tariff, native, nil)
-					if err != nil {
-						t.Fatal(err)
-					}
+					got := valueNative(t, tariff, native, nil)
 					assertContribution(t, got, tc.amount, tc.reason)
 				})
 			}
@@ -153,10 +149,7 @@ func TestTariffExactDecimalBounds(t *testing.T) {
 		{"999999999999999999.999999999999999999", responses, "18446744073709551613999999999999.999981553255926290448386"},
 	} {
 		tariff := tariffFromCost(t, `{"input":`+tc.rate+`,"output":`+tc.rate+`,"cache_read":`+tc.rate+`,"cache_write":`+tc.rate+`}`)
-		got, err := valueNative(tariff, tc.native, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		got := valueNative(t, tariff, tc.native, nil)
 		assertContribution(t, got, tc.want, "")
 	}
 }

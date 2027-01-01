@@ -46,7 +46,8 @@ func testValuer(t *testing.T) *pricing.Valuer {
 		"anthropic":{"id":"anthropic","models":{"shared":{"id":"shared"}}},
 		"google":{"id":"google","models":{}},
 		"xai":{"id":"xai","models":{
-			"grok":{"id":"grok","cost":{"input":4,"output":7,"cache_read":1},
+			"grok":{"id":"grok","cost":{"input":4,"output":7,"cache_read":1,
+				"tiers":[{"tier":{"type":"context","size":110},"input":8,"output":14,"cache_read":2}]},
 				"experimental":{"modes":{"fast":{"cost":{"input":90,"output":90,"cache_read":90}}}}}
 		}}
 	}`))
@@ -70,6 +71,8 @@ func TestValuerUsesOriginalProviderAndPerTurnContextForResponses(t *testing.T) {
 	}{
 		// 90 ordinary + 20 cached + 10 output, not 110 ordinary.
 		{"grok", "xai", 110, new("priority"), "0.00045"},
+		// Above 110: 100 ordinary at 8, 20 cached at 2, 10 output at 14.
+		{"grok", "xai", 120, new("priority"), "0.00098"},
 		{"gpt-fast", "openai", 110, nil, "0.00034"},
 		{"gpt", "openai", 100, new("FAST"), "0.00022"},
 		{"gpt", "openai", 110, new("PrIoRiTy"), "0.00068"},
