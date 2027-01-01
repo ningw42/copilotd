@@ -194,7 +194,8 @@ func TestDailyOpenAIUsageCommandThroughProductionListener(t *testing.T) {
 		t.Fatalf("report access count=%d", len(access))
 	}
 	for _, line := range access {
-		if !strings.Contains(line, "level=INFO") || !strings.Contains(line, "inbound=/usage/v1/report") || strings.Contains(line, "surface=") || strings.Contains(line, "timezone=") {
+		if !strings.Contains(line, "level=INFO") || !strings.Contains(line, "inbound=/usage/v1/report") ||
+			strings.Contains(line, "surface=") || strings.Contains(line, "timezone=") || strings.Contains(line, "hook_overruns=") {
 			t.Fatalf("report access scope: %s", line)
 		}
 	}

@@ -53,9 +53,9 @@ type usageMeterServeHarness struct {
 
 // An optional real listener lets slow-client fixtures bound kernel send buffers
 // without replacing the production HTTP handler, encoder or connection writes.
-func startUsageMeterServeHarness(t *testing.T, upstreamURL string, base *slog.Logger, configure func(*config.ServeConfig), decorate func(shim.Registry) shim.Registry, listeners ...net.Listener) *usageMeterServeHarness {
+func startUsageMeterServeHarness(t *testing.T, upstreamURL string, base *slog.Logger, configure func(*config.ServeConfig), probes *shimProbes, listeners ...net.Listener) *usageMeterServeHarness {
 	t.Helper()
-	return startUsageMeterServeHarnessWithEdges(t, upstreamURL, base, configure, decorate, nil, listeners...)
+	return startUsageMeterServeHarnessWithEdges(t, upstreamURL, base, configure, probes, nil, listeners...)
 }
 
 // usageMeterSyntheticPricing values the recorded gpt-5.6-sol completions below
@@ -103,9 +103,8 @@ func usagePricingVersion(artifact string) string {
 // startUsageMeterServeHarnessWithEdges starts the production lifecycle with the
 // harness defaults. The GitHub exchange always reaches the harness's own stub,
 // which mints a Copilot token whose API base is upstreamURL; every other edge
-// refuses requests unless edges points it at a test stub. decorate is passed
-// through the lifecycle's registry hook.
-func startUsageMeterServeHarnessWithEdges(t *testing.T, upstreamURL string, base *slog.Logger, configure func(*config.ServeConfig), decorate func(shim.Registry) shim.Registry, edges func(*serveEdges), listeners ...net.Listener) *usageMeterServeHarness {
+// refuses requests unless edges points it at a test stub.
+func startUsageMeterServeHarnessWithEdges(t *testing.T, upstreamURL string, base *slog.Logger, configure func(*config.ServeConfig), probes *shimProbes, edges func(*serveEdges), listeners ...net.Listener) *usageMeterServeHarness {
 	t.Helper()
 	cfg := e2eConfig("gho-usage-meter-serve-harness")
 	// Ordinary fixture finalization uses the production shutdown budget. Tests
@@ -138,15 +137,7 @@ func startUsageMeterServeHarnessWithEdges(t *testing.T, upstreamURL string, base
 		Config:   cfg,
 		Edges:    serveEdges,
 		Listener: ln,
-		DecorateRegistry: func(registry shim.Registry) shim.Registry {
-			if name := registry[len(registry)-1].Name; name != "usage-meter" {
-				t.Errorf("last registration = %q, want usage-meter innermost", name)
-			}
-			if decorate != nil {
-				return decorate(registry)
-			}
-			return registry
-		},
+		Probes:   probes,
 	})
 	harness.run.awaitHealthy(t, harness.baseURL)
 	return harness
@@ -1357,19 +1348,17 @@ func (h *usageMeterHold) pause() {
 	<-h.release
 }
 
-func holdAfterUsageMeter(hold *usageMeterHold) func(shim.Registry) shim.Registry {
+func holdAfterUsageMeter(hold *usageMeterHold) *shimProbes {
 	return withOuterShim(observeCompletionProbe("after-meter", hold.responseID, hold.pause))
 }
 
 // Two completion probes bracket the real meter in reverse (server) order.
-func holdBeforeUsageMeter(hold *usageMeterHold) func(shim.Registry) shim.Registry {
-	return func(registry shim.Registry) shim.Registry {
-		before := observeCompletionProbe("before-meter", hold.responseID, hold.pause)
-		after := observeCompletionProbe("after-meter", hold.responseID, func() {
-			hold.observedOnce.Do(func() { close(hold.observed) })
-		})
-		return append(append(shim.Registry{after}, registry...), before)
-	}
+func holdBeforeUsageMeter(hold *usageMeterHold) *shimProbes {
+	before := observeCompletionProbe("before-meter", hold.responseID, hold.pause)
+	after := observeCompletionProbe("after-meter", hold.responseID, func() {
+		hold.observedOnce.Do(func() { close(hold.observed) })
+	})
+	return &shimProbes{outer: shim.Registry{after}, inner: shim.Registry{before}}
 }
 
 func TestServeLifecycleStopsUsageAdmissionBeforeWarningForcedDrain(t *testing.T) {

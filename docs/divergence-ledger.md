@@ -20,7 +20,10 @@ and logs, never by adding a payload field.
 - [Codex entries](adr/0005-codex-catalog-reemits-pinned-modelinfo.md): alias
   slug, reviewer override and live context limits, independently enabled.
 - [Model override](adr/0020-request-only-model-overrides.md): the outbound
-  request's model value only.
+  HTTP request or client Text `response.create` Message's model value only.
+  No response restoration. The [retired item-ID stabilizer](https://github.com/ningw42/copilotd/pull/322)
+  is not an exception: SSE and WebSocket item IDs pass through even when they
+  change within a Turn.
 
 ## Omission — upstream content not relayed
 

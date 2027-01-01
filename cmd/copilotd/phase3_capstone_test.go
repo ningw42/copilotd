@@ -30,20 +30,12 @@ const (
 const phase3CopilotToken = "copilot-lifecycle-token"
 
 // startPhase3Lifecycle serves cfg through the production lifecycle against
-// upstreamURL, with discovery disabled. decorate, when non-nil, adds the test's
-// Shim registrations to the configured ones through the registry hook.
-func startPhase3Lifecycle(t *testing.T, cfg config.ServeConfig, upstreamURL string, logger *slog.Logger, decorate func(shim.Registry) shim.Registry) string {
+// upstreamURL, with discovery disabled.
+func startPhase3Lifecycle(t *testing.T, cfg config.ServeConfig, upstreamURL string, logger *slog.Logger, probes *shimProbes) string {
 	t.Helper()
 	cfg.ImpersonationRefreshInterval = 0
 	github := lifecycleExchangeStub(t, upstreamURL, make(chan http.Header, 1))
-	return startServedLifecycle(t, logger, serveInput{Config: cfg, Edges: exchangeServeEdges(github), DecorateRegistry: decorate})
-}
-
-// withOuterShim places registration outside every configured registration.
-func withOuterShim(registration shim.Registration) func(shim.Registry) shim.Registry {
-	return func(registry shim.Registry) shim.Registry {
-		return append(shim.Registry{registration}, registry...)
-	}
+	return startServedLifecycle(t, logger, serveInput{Config: cfg, Edges: exchangeServeEdges(github), Probes: probes})
 }
 
 type phase3BufferedTranscript struct {
@@ -54,7 +46,7 @@ type phase3BufferedTranscript struct {
 	responseBody string
 }
 
-func runPhase3Buffered(t *testing.T, cfg config.ServeConfig, decorate func(shim.Registry) shim.Registry) phase3BufferedTranscript {
+func runPhase3Buffered(t *testing.T, cfg config.ServeConfig, probes *shimProbes) phase3BufferedTranscript {
 	t.Helper()
 	requestBodies := make(chan string, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +59,7 @@ func runPhase3Buffered(t *testing.T, cfg config.ServeConfig, decorate func(shim.
 	}))
 	t.Cleanup(upstream.Close)
 
-	base := startPhase3Lifecycle(t, cfg, upstream.URL, discardLogger(t), decorate)
+	base := startPhase3Lifecycle(t, cfg, upstream.URL, discardLogger(t), probes)
 	req, err := http.NewRequest(http.MethodPost, base+"/anthropic/v1/messages?beta=verbatim", http.NoBody)
 	if err != nil {
 		t.Fatalf("build buffered request: %v", err)
@@ -117,7 +109,7 @@ type phase3StreamTranscript struct {
 	responseBody string
 }
 
-func runPhase3Stream(t *testing.T, cfg config.ServeConfig, decorate func(shim.Registry) shim.Registry) phase3StreamTranscript {
+func runPhase3Stream(t *testing.T, cfg config.ServeConfig, probes *shimProbes) phase3StreamTranscript {
 	t.Helper()
 	requestBodies := make(chan string, 1)
 	releaseTerminal := make(chan struct{})
@@ -142,7 +134,7 @@ func runPhase3Stream(t *testing.T, cfg config.ServeConfig, decorate func(shim.Re
 	}))
 	t.Cleanup(upstream.Close)
 
-	base := startPhase3Lifecycle(t, cfg, upstream.URL, discardLogger(t), decorate)
+	base := startPhase3Lifecycle(t, cfg, upstream.URL, discardLogger(t), probes)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/anthropic/v1/messages", strings.NewReader(`{"stream":true,"opaque":"request-bytes"}`))
@@ -186,7 +178,7 @@ func TestPhase3EnabledNopMatchesEmptyChainBufferedEndToEnd(t *testing.T) {
 	empty := runPhase3Buffered(t, emptyCfg, nil)
 	enabledNop := runPhase3Buffered(t, enabledCfg, nil)
 	if enabledNop != empty {
-		t.Fatalf("enabled canonical NopShim transcript = %#v, want empty-chain transcript %#v", enabledNop, empty)
+		t.Fatalf("enabled nop transcript = %#v, want empty-chain transcript %#v", enabledNop, empty)
 	}
 	want := phase3BufferedTranscript{
 		requestBody:  phase3RequestBody,
@@ -238,7 +230,7 @@ func TestPhase3EnabledNopMatchesEmptyChainStreamingEndToEnd(t *testing.T) {
 	empty := runPhase3Stream(t, emptyCfg, nil)
 	enabledNop := runPhase3Stream(t, enabledCfg, nil)
 	if enabledNop != empty {
-		t.Fatalf("enabled canonical NopShim transcript = %#v, want empty-chain transcript %#v", enabledNop, empty)
+		t.Fatalf("enabled nop transcript = %#v, want empty-chain transcript %#v", enabledNop, empty)
 	}
 	assertPhase3Stream(t, enabledNop)
 }

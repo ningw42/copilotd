@@ -62,11 +62,9 @@ func newMonitoredTestForwarder(provider identity.Provider, transport http.RoundT
 }
 
 func modelOverrideRegistry() shim.Registry {
-	registry := shimregistry.Canonical(nil, map[string]string{"A": "longer-target"})
-	for i := range registry {
-		registry[i].Enabled = registry[i].Name == "model-override"
-	}
-	return registry
+	return shimregistry.Canonical(config.ServeConfig{
+		ShimModelOverrideEnabled: true, ModelOverrides: map[string]string{"A": "longer-target"},
+	}, nil)
 }
 
 func TestForwardModelReplacementPreservesQueryAndHeaderPolicy(t *testing.T) {
@@ -351,8 +349,7 @@ func (r *commitObservingRecorder) WriteHeader(status int) {
 
 func TestForwardWithoutBufferedHookCommitsBeforeReadingVerbatimBody(t *testing.T) {
 	const upstream = `{"opaque":true}`
-	nop := shimregistry.Canonical(nil, nil)
-	nop[0].Enabled = true
+	nop := shimregistry.Canonical(config.ServeConfig{ShimNopEnabled: true}, nil)
 	for _, tc := range []struct {
 		name     string
 		registry shim.Registry
@@ -673,8 +670,7 @@ func TestForwardEnabledNopIsByteExactWithEmptyChainOnBothPaths(t *testing.T) {
 			}
 
 			empty := run(nil)
-			nopRegistry := shimregistry.Canonical(nil, nil)
-			nopRegistry[0].Enabled = true
+			nopRegistry := shimregistry.Canonical(config.ServeConfig{ShimNopEnabled: true}, nil)
 			nop := run(nopRegistry)
 
 			if nop.Code != empty.Code || !bytes.Equal(nop.Body.Bytes(), empty.Body.Bytes()) || !reflect.DeepEqual(nop.Header(), empty.Header()) {
@@ -714,7 +710,7 @@ func TestForwardPreservesUpstreamSSEFrames(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	f := newTestForwarder(readyStub(upstream.URL), 5*time.Second, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, shimregistry.Canonical(nil, nil))
+	f := newTestForwarder(readyStub(upstream.URL), 5*time.Second, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, shimregistry.Canonical(config.ServeConfig{}, nil))
 	for _, tc := range []struct {
 		name   string
 		ep     endpoint.HTTPForward

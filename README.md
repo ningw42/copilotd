@@ -52,9 +52,9 @@ See [client setup](CONFIGURATION.md#client-setup) for per-surface notes.
 
 - **Raw passthrough first.** Preserve payloads, unknown fields, and upstream
   errors without cross-family translation ([ADR-0023](docs/adr/0023-forward-without-translation.md)).
-- **Opt-in shims without fabrication.** Shims never call Copilot or invent
-  upstream data; intentional wire departures belong in the
-  [divergence ledger](docs/divergence-ledger.md).
+- **Opt-in [Shims](docs/adr/0021-protocol-specific-shim-contracts.md).** Shims
+  can substitute a request model or observe usage, never rewrite responses,
+  call Copilot or invent upstream data. See the [divergence ledger](docs/divergence-ledger.md).
 - **Minimal local state.** No external database or companion service. Only the
   local GitHub OAuth token file (unless injected) and, when enabled, a private
   local SQLite usage database persist on disk; Copilot tokens and refreshed
@@ -89,4 +89,15 @@ nix develop -c go test ./...
 nix develop -c go test -race ./... -count=1
 nix fmt
 nix flake check
+```
+
+For Shim changes, check the [typed bindings](internal/shim/binding_test.go)
+and production imports as well as wire behavior. The served tests use local
+upstreams. Keep [fixture provenance](internal/shim/testdata/usage/README.md)
+and the [native verification inventory](scripts/verify-usage/main.go) in sync
+when moving tests or captures. A focused check before the full suite:
+
+```sh
+nix develop -c go test ./internal/shim/... ./scripts/verify-usage -count=1
+nix develop -c go test ./cmd/copilotd -run 'Shim|ModelOverride|RequestedModel|UsageMeter|Meters|Phase3|GoogleInteractionsUnmetered' -count=1
 ```

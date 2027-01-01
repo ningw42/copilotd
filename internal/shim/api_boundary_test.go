@@ -55,7 +55,12 @@ func forbiddenShimImport(file, name string) bool {
 		return path.Dir(file) != "../../cmd/copilotd"
 	}
 	if strings.HasPrefix(file, "../modeloverride/") {
-		return name != "context" && !strings.HasPrefix(name, internalPath+"protocol/")
+		switch name {
+		case "context", internalPath + "protocol/messages", internalPath + "protocol/counttokens",
+			internalPath + "protocol/responses", internalPath + "protocol/chatcompletions", internalPath + "protocol/interactions":
+			return false
+		}
+		return true
 	}
 	if strings.HasPrefix(file, "../usagemeter/") {
 		// Only the protocol contracts and the meter's policy dependencies.
@@ -67,13 +72,9 @@ func forbiddenShimImport(file, name string) bool {
 		return true
 	}
 	if strings.HasPrefix(file, "../protocol/") {
-		// Protocol contracts consume semantic values, never features, wire
-		// helpers, or the Forwarders. The wire package is under shim/.
-		dep, _, _ := strings.Cut(strings.TrimPrefix(name, internalPath), "/")
-		switch dep {
-		case "shim", "forward", "wsforward":
-			return true
-		}
+		// The only shared dependency of the contracts is native usage evidence.
+		// Do not expose a codec or transport through a protocol package.
+		return name != internalPath+"usage"
 	}
 	return false
 }

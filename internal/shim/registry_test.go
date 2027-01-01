@@ -3,112 +3,109 @@ package shim_test
 import (
 	"testing"
 
+	"github.com/ningw42/copilotd/internal/config"
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/shimregistry"
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
-func TestCanonicalRegistryNamesAreNonEmptyAndUnique(t *testing.T) {
-	seen := make(map[string]struct{})
-	for i, registration := range shimregistry.Canonical(nil, nil) {
-		if registration.Name == "" {
-			t.Errorf("shimregistry.Canonical()[%d] has an empty name", i)
+var inferenceHTTPEndpoints = []endpoint.HTTPForward{
+	endpoint.AnthropicMessages(), endpoint.AnthropicCountTokens(), endpoint.OpenAIResponsesHTTP(),
+	endpoint.OpenAIChatCompletions(), endpoint.GoogleInteractions(),
+}
+
+func allShimsEnabled(rules map[string]string, sink usage.Sink) shim.Registry {
+	return shimregistry.Canonical(config.ServeConfig{
+		ShimNopEnabled: true, ShimModelOverrideEnabled: true, ShimUsageMeterEnabled: true,
+		ModelOverrides: rules,
+	}, sink)
+}
+
+func TestCanonicalRegistrationDefaults(t *testing.T) {
+	registry := shimregistry.Canonical(config.ServeConfig{}, &memoryUsageSink{})
+	if len(registry) != 3 {
+		t.Fatalf("got %d registrations, want 3", len(registry))
+	}
+	for i, name := range []string{"nop", "model-override", "usage-meter"} {
+		if row := registry[i]; row.Name != name || row.Enabled {
+			t.Fatalf("registration %d = %+v, want disabled %s", i, row, name)
 		}
-		if _, duplicate := seen[registration.Name]; duplicate {
-			t.Errorf("shimregistry.Canonical()[%d] repeats name %q", i, registration.Name)
-		}
-		seen[registration.Name] = struct{}{}
 	}
 }
 
-func TestCanonicalRegistryShipsDisabledNop(t *testing.T) {
-	registry := shimregistry.Canonical(nil, nil)
-	if len(registry) < 1 || registry[0].Name != "nop" || registry[0].Enabled {
-		t.Fatalf("shimregistry.Canonical()[0] = %+v, want disabled nop first", registry)
-	}
-	registry[0].Enabled = true
+// Check the enabled bindings, including absent factories. An empty hook
+// result still participates in construction; nop must not even do that.
+func TestCanonicalRegistrationMatrix(t *testing.T) {
+	registry := allShimsEnabled(nil, &memoryUsageSink{})
+	assertNoFactories(t, registry[0])
 	ctx := t.Context()
-	for _, plan := range []shim.Plan{registry.BindHTTP(endpoint.AnthropicMessages()), registry.BindWS(endpoint.OpenAIResponsesWS())} {
-		assertNoTransportHooks(t, plan.NewChain(ctx))
+	override, meter := registry[1], registry[2]
+	if override.Messages == nil || override.CountTokens == nil || override.ResponsesHTTP == nil ||
+		override.ResponsesWS == nil || override.ChatCompletions == nil || override.Interactions == nil {
+		t.Fatal("Model override must bind all six Endpoints")
+	}
+	msg, http, ws := override.Messages(ctx), override.ResponsesHTTP(ctx), override.ResponsesWS(ctx)
+	if msg.RewriteRequestModel == nil || http.RewriteRequestModel == nil || ws.RewriteCreationModel == nil ||
+		override.CountTokens(ctx).RewriteRequestModel == nil || override.ChatCompletions(ctx).RewriteRequestModel == nil ||
+		override.Interactions(ctx).RewriteRequestModel == nil {
+		t.Error("Model override must participate even with empty rules")
+	}
+	if msg.ObserveRequestedModel != nil || msg.ObserveCompletion != nil || http.ObserveRequestedModel != nil ||
+		http.ObserveCompletion != nil || ws.ObserveCompletion != nil {
+		t.Error("Model override must not install observers")
+	}
+	if meter.Messages == nil || meter.ResponsesHTTP == nil || meter.ResponsesWS == nil ||
+		meter.CountTokens != nil || meter.ChatCompletions != nil || meter.Interactions != nil {
+		t.Fatal("Usage meter must bind only Messages and both Responses Endpoints")
+	}
+	msg, http, ws = meter.Messages(ctx), meter.ResponsesHTTP(ctx), meter.ResponsesWS(ctx)
+	if msg.RewriteRequestModel != nil || http.RewriteRequestModel != nil || ws.RewriteCreationModel != nil ||
+		msg.ObserveRequestedModel == nil || msg.ObserveCompletion == nil || http.ObserveRequestedModel == nil ||
+		http.ObserveCompletion == nil || ws.ObserveCompletion == nil {
+		t.Error("Usage meter must observe HTTP Requested models and completed usage only")
 	}
 }
 
-func TestCanonicalRegistryKeepsUsageMeterExactLastWithOpenAIStreamingHooksActive(t *testing.T) {
-	withoutSink := shimregistry.Canonical(nil, nil)
-	if len(withoutSink) == 0 || withoutSink[len(withoutSink)-1].Name != "usage-meter" || withoutSink[len(withoutSink)-1].Enabled {
-		t.Fatalf("shimregistry.Canonical(nil, nil) = %+v, want disabled usage-meter last", withoutSink)
-	}
-	sink := recordFunc(func(usage.Turn) {})
-	withSink := shimregistry.Canonical(sink, nil)
-	registration := withSink[len(withSink)-1]
-	if registration.Name != "usage-meter" || registration.Enabled {
-		t.Fatalf("usage registration = %+v", registration)
-	}
-	ctx := t.Context()
-	for hasSink, registry := range map[bool]shim.Registry{false: withoutSink, true: withSink} {
-		registry[len(registry)-1].Enabled = true
-		for _, ep := range []endpoint.HTTPForward{endpoint.AnthropicMessages(), endpoint.OpenAIResponsesHTTP(), endpoint.AnthropicCountTokens(), endpoint.OpenAIChatCompletions(), endpoint.GoogleInteractions()} {
-			chain := registry.BindHTTP(ep).NewChain(ctx)
-			want := hasSink && (ep == endpoint.AnthropicMessages() || ep == endpoint.OpenAIResponsesHTTP())
-			if chain.HasBufferedObserver() != want || (chain.StreamAdapter(ctx, nil) != nil) != want || chain.WSServerAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil {
-				t.Errorf("%s: want buffered and SSE only = %v", ep.Upstream(), want)
-			}
-		}
-		chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
-		if chain.HasBufferedObserver() || chain.StreamAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil || (chain.WSServerAdapter(ctx, nil) != nil) != hasSink {
-			t.Errorf("WebSocket: want server hook only = %v", hasSink)
-		}
+func assertNoFactories(t *testing.T, r shim.Registration) {
+	t.Helper()
+	if r.Messages != nil || r.CountTokens != nil || r.ResponsesHTTP != nil || r.ResponsesWS != nil ||
+		r.ChatCompletions != nil || r.Interactions != nil {
+		t.Errorf("%s unexpectedly installs a factory", r.Name)
 	}
 }
 
 func enabledUsageMeterRegistry(sink usage.Sink) shim.Registry {
-	registry := shimregistry.Canonical(sink, nil)
-	for i := range registry {
-		registry[i].Enabled = registry[i].Name == "usage-meter"
-	}
-	return registry
+	return shimregistry.Canonical(config.ServeConfig{ShimUsageMeterEnabled: true}, sink)
 }
 
-func TestUsageMeterBindsOnlyThroughObserverSlots(t *testing.T) {
-	registry := enabledUsageMeterRegistry(&memoryUsageSink{})
-	registration := &registry[len(registry)-1]
+func TestCanonicalObserverParticipation(t *testing.T) {
 	ctx := t.Context()
-	if registration.Messages == nil {
-		t.Fatal("Usage meter has no typed Messages factory")
-	}
-	msg := registration.Messages(ctx)
-	if msg.RewriteRequestModel != nil || msg.ObserveRequestedModel == nil || msg.ObserveCompletion == nil {
-		t.Error("Messages meter must observe only Requested model and completed usage")
-	}
-	if registration.ResponsesHTTP == nil {
-		t.Fatal("Usage meter has no typed Responses HTTP factory")
-	}
-	http := registration.ResponsesHTTP(ctx)
-	if http.RewriteRequestModel != nil || http.ObserveRequestedModel == nil || http.ObserveCompletion == nil {
-		t.Error("Responses HTTP meter must observe only Requested model and completed usage")
-	}
-	if registration.ResponsesWS == nil {
-		t.Fatal("Usage meter has no typed Responses WebSocket factory")
-	}
-	ws := registration.ResponsesWS(ctx)
-	if ws.RewriteCreationModel != nil || ws.ObserveCompletion == nil {
-		t.Error("Responses WebSocket meter must observe only completed usage")
-	}
-
-	// Removing the typed slots must not uncover a second, legacy meter.
-	registration.Messages = nil
-	registration.ResponsesHTTP = nil
-	registration.ResponsesWS = nil
-	for _, ep := range []endpoint.HTTPForward{endpoint.AnthropicMessages(), endpoint.OpenAIResponsesHTTP()} {
-		request := registry.BindHTTP(ep).NewChain(ctx)
-		if request.HasBufferedObserver() || request.StreamAdapter(ctx, nil) != nil {
-			t.Errorf("%s: observations still active without typed factory", ep.Upstream())
-		}
-	}
-	session := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
-	if session.WSClientAdapter(ctx, nil) != nil || session.WSServerAdapter(ctx, nil) != nil {
-		t.Error("Responses WebSocket hooks still active without typed factory")
+	for _, tc := range []struct {
+		name string
+		sink usage.Sink
+	}{
+		{"no sink", nil},
+		{"with sink", &memoryUsageSink{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := shimregistry.Canonical(config.ServeConfig{ShimNopEnabled: true, ShimUsageMeterEnabled: true}, tc.sink)
+			assertNoFactories(t, registry[0])
+			if tc.sink == nil {
+				assertNoFactories(t, registry[2])
+			}
+			for _, ep := range inferenceHTTPEndpoints {
+				chain := registry.BindHTTP(ep).NewChain(ctx)
+				want := tc.sink != nil && (ep == endpoint.AnthropicMessages() || ep == endpoint.OpenAIResponsesHTTP())
+				if chain.HasBufferedObserver() != want || (chain.StreamAdapter(ctx, nil) != nil) != want || chain.WSServerAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil {
+					t.Errorf("%s: want buffered and SSE only = %v", ep.Upstream(), want)
+				}
+			}
+			chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
+			if chain.HasBufferedObserver() || chain.StreamAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil || (chain.WSServerAdapter(ctx, nil) != nil) != (tc.sink != nil) {
+				t.Errorf("WebSocket: want server hook only = %v", tc.sink != nil)
+			}
+		})
 	}
 }
 
@@ -127,10 +124,7 @@ func TestCanonicalShimsPreserveResponsesItemIDsAndMeterNativeUsage(t *testing.T)
 			ctx := t.Context()
 			var turns []usage.Turn
 			sink := recordFunc(func(turn usage.Turn) { turns = append(turns, turn) })
-			registry := shimregistry.Canonical(sink, nil)
-			for i := range registry {
-				registry[i].Enabled = true
-			}
+			registry := allShimsEnabled(nil, sink)
 			switch transport {
 			case usage.TransportSSE:
 				stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, nil)

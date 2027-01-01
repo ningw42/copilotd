@@ -25,6 +25,7 @@ import (
 	"github.com/ningw42/copilotd/internal/impersonation"
 	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/server"
+	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
@@ -204,6 +205,10 @@ type lifecycleRun struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	result serveResult
+}
+
+func withOuterShim(registration shim.Registration) *shimProbes {
+	return &shimProbes{outer: shim.Registry{registration}}
 }
 
 // startServeLifecycle runs runServeLifecycle in the background. Cleanup

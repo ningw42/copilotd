@@ -359,9 +359,7 @@ func TestGoogleInteractionsShims(t *testing.T) {
 	base := startServedLifecycle(t, newPhase4Logger(t, logs), serveInput{
 		Config: cfg,
 		Edges:  exchangeServeEdges(newPhase4ExchangeStub(t, upstream.URL)),
-		DecorateRegistry: func(registry shim.Registry) shim.Registry {
-			return append(registry, rewrite("outer"), rewrite("inner"))
-		},
+		Probes: &shimProbes{outer: shim.Registry{rewrite("outer")}, inner: shim.Registry{rewrite("inner")}},
 	})
 	resp, body := doPhase4Request(t, nil, "POST", base+googleBeta, strings.NewReader(`{"model":"base"}`), func(r *http.Request) {
 		r.Header.Set("X-Goog-Api-Key", testAPIKey)

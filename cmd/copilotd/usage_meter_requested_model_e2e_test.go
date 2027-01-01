@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"io"
@@ -11,16 +10,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ningw42/copilotd/internal/protocol/messages"
-	"github.com/ningw42/copilotd/internal/protocol/responses"
-	"github.com/ningw42/copilotd/internal/shim"
+	"github.com/ningw42/copilotd/internal/config"
 )
-
-// This test-only earlier Shim makes the original client selection observably
-// different from the exact payload sent upstream. The meter must see the latter.
-func requestedModelRewrite(model string) (string, bool) {
-	return "gpt-5.6-sol-fast", model == "client-before-shim"
-}
 
 func TestServeLifecycleRequestedModelFourHTTPPathsAndRequestIsolation(t *testing.T) {
 	for _, fixture := range []struct {
@@ -103,16 +94,12 @@ func TestServeLifecycleRequestedModelFourHTTPPathsAndRequestIsolation(t *testing
 				_, _ = io.WriteString(w, fixture.responseFor(id))
 			}))
 			t.Cleanup(upstream.Close)
-			probe := shim.Registration{
-				Name: "test-request-rewrite", Enabled: true,
-				Messages: func(context.Context) messages.Hooks {
-					return messages.Hooks{RewriteRequestModel: requestedModelRewrite}
-				},
-				ResponsesHTTP: func(context.Context) responses.HTTPHooks {
-					return responses.HTTPHooks{RewriteRequestModel: requestedModelRewrite}
-				},
-			}
-			harness := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), nil, withOuterShim(probe))
+			logs := newUsageReportLogs()
+			harness := startUsageMeterServeHarness(t, upstream.URL, newPhase4Logger(t, logs), func(cfg *config.ServeConfig) {
+				cfg.ShimNopEnabled = true
+				cfg.ShimModelOverrideEnabled = true
+				cfg.ModelOverrides = map[string]string{"client-before-shim": "gpt-5.6-sol-fast"}
+			}, nil)
 			// Concurrent keep-alive dials can leave unused new connections in
 			// net/http's pool past the harness's short shutdown deadline. Give
 			// each fixture request its own connection; keep drain bounds intact.
@@ -148,6 +135,10 @@ func TestServeLifecycleRequestedModelFourHTTPPathsAndRequestIsolation(t *testing
 			concurrent.Wait()
 			db, report := externalUsageDB(t, harness)
 			assertCleanUsageReport(t, report)
+			lines := phase4LogLinesContaining(logs.String(), "enabled_shims=")
+			if len(lines) != 1 || !strings.Contains(lines[0], `enabled_shims="[nop model-override usage-meter]"`) {
+				t.Errorf("want one canonical startup record, got %v", lines)
+			}
 			var count int
 			if err := db.QueryRow("SELECT count(*) FROM " + fixture.table).Scan(&count); err != nil || count != len(cases)*2*fixture.copies {
 				t.Fatalf("row count = %d, %v, want %d", count, err, len(cases)*2*fixture.copies)

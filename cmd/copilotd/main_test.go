@@ -18,6 +18,7 @@ import (
 	"github.com/ningw42/copilotd/internal/config"
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/logging"
+	"github.com/ningw42/copilotd/internal/shimregistry"
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 )
@@ -42,7 +43,7 @@ type discardUsageSink struct{}
 
 func (*discardUsageSink) Record(usage.Turn) {}
 
-func TestConfiguredShimRegistryFoldsTogglesAndLogsEnabledOrder(t *testing.T) {
+func TestCanonicalShimRegistryFoldsTogglesAndLogsEnabledOrder(t *testing.T) {
 	tests := []struct {
 		name            string
 		nopEnabled      bool
@@ -60,7 +61,7 @@ func TestConfiguredShimRegistryFoldsTogglesAndLogsEnabledOrder(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			registry := configuredShimRegistry(config.ServeConfig{
+			registry := shimregistry.Canonical(config.ServeConfig{
 				ShimNopEnabled:           tc.nopEnabled,
 				ShimModelOverrideEnabled: tc.overrideEnabled,
 				ShimUsageMeterEnabled:    tc.meterEnabled,
@@ -81,7 +82,7 @@ func TestConfiguredShimRegistryFoldsTogglesAndLogsEnabledOrder(t *testing.T) {
 	}
 }
 
-func TestConfiguredShimRegistrySuppliesModelOverrides(t *testing.T) {
+func TestCanonicalShimRegistrySuppliesModelOverrides(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		enabled bool
@@ -91,7 +92,7 @@ func TestConfiguredShimRegistrySuppliesModelOverrides(t *testing.T) {
 		{name: "disabled with configured rules", want: `{"model":"gpt-5.6-sol"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			registry := configuredShimRegistry(config.ServeConfig{
+			registry := shimregistry.Canonical(config.ServeConfig{
 				ShimModelOverrideEnabled: tc.enabled,
 				ModelOverrides:           map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast"},
 			}, nil)

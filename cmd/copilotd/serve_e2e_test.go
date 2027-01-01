@@ -238,7 +238,7 @@ func TestServedEmptyAndNopWebSocketPassthroughAndSummary(t *testing.T) {
 	}
 }
 
-func TestServeLifecycleUsesSuppliedShimRegistryForHTTPAndWebSocket(t *testing.T) {
+func TestServeLifecycleConstructsShimOncePerHTTPRequestAndEstablishedWebSocket(t *testing.T) {
 	upstream := shimEchoUpstream(t)
 	var httpInstances, wsInstances atomic.Int64
 	rewrite := func(transport string, instance int64) func(string) (string, bool) {
@@ -248,7 +248,7 @@ func TestServeLifecycleUsesSuppliedShimRegistryForHTTPAndWebSocket(t *testing.T)
 			return fmt.Sprintf("%s-%d-%d-%s", transport, instance, n, model), true
 		}
 	}
-	registry := shim.Registry{{Name: "supplied", Enabled: true,
+	probe := shim.Registration{Name: "probe", Enabled: true,
 		ResponsesHTTP: func(context.Context) responses.HTTPHooks {
 			return responses.HTTPHooks{RewriteRequestModel: rewrite("http", httpInstances.Add(1))}
 		},
@@ -256,11 +256,11 @@ func TestServeLifecycleUsesSuppliedShimRegistryForHTTPAndWebSocket(t *testing.T)
 			id, _ := logging.RequestIDFrom(ctx)
 			return responses.WSHooks{RewriteCreationModel: rewrite(id, wsInstances.Add(1))}
 		},
-	}}
-	cfg := lifecycleConfig("gho-supplied-registry")
+	}
+	cfg := lifecycleConfig("gho-shim-lifetime")
 	cfg.WebSocketHandshakeTimeout = 5 * time.Second
 	logs := newUsageReportLogs()
-	base := startPhase3Lifecycle(t, cfg, upstream, newPhase4Logger(t, logs), func(shim.Registry) shim.Registry { return registry })
+	base := startPhase3Lifecycle(t, cfg, upstream, newPhase4Logger(t, logs), withOuterShim(probe))
 	check := func(path, want string) {
 		t.Helper()
 		resp, body := post(t, base+path, `{"model":"gpt"}`)

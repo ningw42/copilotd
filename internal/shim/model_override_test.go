@@ -2,49 +2,33 @@ package shim_test
 
 import (
 	"context"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/ningw42/copilotd/internal/config"
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/shimregistry"
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
-// enableOnly enables exactly the named canonical registrations, as the
-// composition root does from configuration.
-func enableOnly(t *testing.T, registry shim.Registry, names ...string) shim.Registry {
-	t.Helper()
-	for i := range registry {
-		registry[i].Enabled = slices.Contains(names, registry[i].Name)
-	}
-	for _, name := range names {
-		if !slices.ContainsFunc(registry, func(r shim.Registration) bool { return r.Name == name }) {
-			t.Fatalf("shimregistry.Canonical has no %s registration", name)
-		}
-	}
-	return registry
+func enabledModelOverrideRegistry(rules map[string]string) shim.Registry {
+	return shimregistry.Canonical(config.ServeConfig{ShimModelOverrideEnabled: true, ModelOverrides: rules}, nil)
 }
 
 // overrideHTTPBody runs one inbound HTTP request body through the enabled
 // Model override on ep and returns the upstream-bound body.
 func overrideHTTPBody(t *testing.T, rules map[string]string, ep endpoint.HTTPForward, body string) string {
 	t.Helper()
-	chain := enableOnly(t, shimregistry.Canonical(nil, rules), "model-override").BindHTTP(ep).NewChain(t.Context())
+	chain := enabledModelOverrideRegistry(rules).BindHTTP(ep).NewChain(t.Context())
 	return string(chain.RunRequest([]byte(body)))
-}
-
-var modelOverrideHTTPEndpoints = []endpoint.HTTPForward{
-	endpoint.AnthropicMessages(), endpoint.AnthropicCountTokens(), endpoint.OpenAIResponsesHTTP(),
-	endpoint.OpenAIChatCompletions(), endpoint.GoogleInteractions(),
 }
 
 // assertOverride checks the shared matching and passthrough contract on every HTTP Endpoint.
 func assertOverride(t *testing.T, rules map[string]string, body, want string) {
 	t.Helper()
-	for _, ep := range modelOverrideHTTPEndpoints {
+	for _, ep := range inferenceHTTPEndpoints {
 		if got := overrideHTTPBody(t, rules, ep, body); got != want {
 			t.Errorf("%s: upstream body for %q =\n  %q\nwant\n  %q", ep.Upstream(), body, got, want)
 		}
@@ -186,7 +170,7 @@ func TestModelOverrideDeclinesUninterpretableRequestsByPassthrough(t *testing.T)
 
 func overrideWSClient(t *testing.T, rules map[string]string, monitor *shim.Monitor) *shim.WSClientAdapter {
 	t.Helper()
-	registry := enableOnly(t, shimregistry.Canonical(nil, rules), "model-override")
+	registry := enabledModelOverrideRegistry(rules)
 	chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(t.Context())
 	client := chain.WSClientAdapter(t.Context(), monitor)
 	if client == nil {
@@ -228,26 +212,10 @@ func TestModelOverrideRewritesEachResponseCreateTextMessageIndependently(t *test
 	}
 }
 
-func TestModelOverrideRegistrationIsDisabledAndScopedToInferenceRequests(t *testing.T) {
-	registry := shimregistry.Canonical(nil, map[string]string{"A": "B"})
-	index := slices.IndexFunc(registry, func(r shim.Registration) bool { return r.Name == "model-override" })
-	if index < 0 {
-		t.Fatal("shimregistry.Canonical has no model-override registration")
-	}
-	override := registry[index]
-	if override.Enabled {
-		t.Error("model-override is enabled by default, want opt-in")
-	}
-	if override.Messages == nil || override.CountTokens == nil || override.ResponsesHTTP == nil ||
-		override.ResponsesWS == nil || override.ChatCompletions == nil || override.Interactions == nil {
-		t.Error("model-override must explicitly bind all six typed factories")
-	}
-	if meter := slices.IndexFunc(registry, func(r shim.Registration) bool { return r.Name == "usage-meter" }); meter <= index {
-		t.Errorf("usage-meter at %d, want after model-override at %d so it observes the substituted model", meter, index)
-	}
-	registry[index].Enabled = true
+func TestModelOverrideInstallsOnlyRequestAndClientHooks(t *testing.T) {
+	registry := enabledModelOverrideRegistry(map[string]string{"A": "B"})
 	ctx := t.Context()
-	for _, ep := range modelOverrideHTTPEndpoints {
+	for _, ep := range inferenceHTTPEndpoints {
 		chain := registry.BindHTTP(ep).NewChain(ctx)
 		assertNoTransportHooks(t, chain)
 	}
@@ -270,7 +238,7 @@ func TestModelOverrideGoogleInteractionsPreservesSignedReplay(t *testing.T) {
 	const body = replay + `"A"` + tail
 	const want = replay + `"longer-target"` + tail
 	ep := endpoint.GoogleInteractions()
-	chain := enableOnly(t, shimregistry.Canonical(nil, map[string]string{"A": "longer-target"}), "model-override").BindHTTP(ep).NewChain(t.Context())
+	chain := enabledModelOverrideRegistry(map[string]string{"A": "longer-target"}).BindHTTP(ep).NewChain(t.Context())
 	input := []byte(body)
 	got := chain.RunRequest(input)
 	if string(got) != want || string(input) != body {
@@ -300,7 +268,7 @@ func TestModelOverrideGoogleInteractionsAgent(t *testing.T) {
 	if got := overrideHTTPBody(t, rules, endpoint.GoogleInteractions(), `{"model":"A"`+rest); got != `{"model":"B"`+rest {
 		t.Errorf("nested agent or differently cased Agent blocked substitution: %s", got)
 	}
-	for _, ep := range modelOverrideHTTPEndpoints {
+	for _, ep := range inferenceHTTPEndpoints {
 		if ep == endpoint.GoogleInteractions() {
 			continue
 		}
@@ -312,11 +280,12 @@ func TestModelOverrideGoogleInteractionsAgent(t *testing.T) {
 
 func TestModelOverrideChangesNoTrafficWhenDisabledOrEmpty(t *testing.T) {
 	body := `{"model":"A"}`
-	disabled := shimregistry.Canonical(nil, map[string]string{"A": "B"}).BindHTTP(endpoint.AnthropicMessages()).NewChain(context.Background())
+	registry := shimregistry.Canonical(config.ServeConfig{ModelOverrides: map[string]string{"A": "B"}}, nil)
+	disabled := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(context.Background())
 	if got := disabled.RunRequest([]byte(body)); string(got) != body {
 		t.Errorf("disabled override request = %q, want unchanged", got)
 	}
-	ws := shimregistry.Canonical(nil, map[string]string{"A": "B"}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(t.Context())
+	ws := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(t.Context())
 	if ws.WSClientAdapter(t.Context(), nil) != nil {
 		t.Error("disabled override installed a client Message adapter")
 	}
@@ -338,7 +307,10 @@ func TestModelOverrideRunsBeforeUsageMeterSoRequestedModelIsSubstituted(t *testi
 	ctx := context.Background()
 	var turns []usage.Turn
 	sink := recordFunc(func(turn usage.Turn) { turns = append(turns, turn) })
-	registry := enableOnly(t, shimregistry.Canonical(sink, map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast"}), "model-override", "usage-meter")
+	registry := shimregistry.Canonical(config.ServeConfig{
+		ShimModelOverrideEnabled: true, ShimUsageMeterEnabled: true,
+		ModelOverrides: map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast"},
+	}, sink)
 	chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	if got := chain.RunRequest([]byte(`{"model":"gpt-5.6-sol","service_tier":"priority"}`)); string(got) != `{"model":"gpt-5.6-sol-fast","service_tier":"priority"}` {
 		t.Fatalf("RunRequest() = %q, want substituted model and preserved service_tier intent", got)
@@ -352,7 +324,7 @@ func TestModelOverrideRunsBeforeUsageMeterSoRequestedModelIsSubstituted(t *testi
 }
 
 func TestModelOverrideCarriesNoStateAcrossConcurrentRequests(t *testing.T) {
-	registry := enableOnly(t, shimregistry.Canonical(nil, map[string]string{"A": "B", "C": "D"}), "model-override")
+	registry := enabledModelOverrideRegistry(map[string]string{"A": "B", "C": "D"})
 	cases := []struct{ body, want string }{
 		{`{"model":"A"}`, `{"model":"B"}`},
 		{`{"model":"C"}`, `{"model":"D"}`},
@@ -361,7 +333,7 @@ func TestModelOverrideCarriesNoStateAcrossConcurrentRequests(t *testing.T) {
 	}
 	ctx := t.Context()
 	var wg sync.WaitGroup
-	for _, ep := range modelOverrideHTTPEndpoints {
+	for _, ep := range inferenceHTTPEndpoints {
 		for _, tc := range cases {
 			wg.Go(func() {
 				chain := registry.BindHTTP(ep).NewChain(ctx)
