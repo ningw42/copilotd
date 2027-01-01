@@ -25,9 +25,9 @@ func TestStoreSchemaConformsToDeclaredNativeCounts(t *testing.T) {
 		t.Fatalf("Close report = %+v", report)
 	}
 	db := openExternal(t, path)
-	assertDeclaredCountColumns(t, db, sqlitestore.AnthropicTable, usage.AnthropicProjection(),
+	assertDeclaredCountColumns(t, db, sqlitestore.AnthropicTable, usage.MessagesProjection(),
 		"id", "at_ms", "at_utc", "request_id", "message_id", "turn_index", "model", "transport", "requested_model")
-	assertDeclaredCountColumns(t, db, sqlitestore.OpenAITable, usage.OpenAIProjection(),
+	assertDeclaredCountColumns(t, db, sqlitestore.OpenAITable, usage.ResponsesProjection(),
 		"id", "at_ms", "at_utc", "request_id", "response_id", "turn_index", "model", "transport", "requested_model", "service_tier")
 }
 

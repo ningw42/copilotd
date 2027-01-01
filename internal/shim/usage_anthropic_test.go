@@ -71,12 +71,12 @@ func TestAnthropicUsageMeterAccumulatesGeneratedSSEUsage(t *testing.T) {
 				t.Fatalf("recorded Turns = %+v, want one generated completion", turns)
 			}
 			turn := turns[0]
-			if turn.RequestID != "anthropic-sse-correlation" || turn.ResponseID != test.messageID ||
+			if turn.RequestID != "anthropic-sse-correlation" || turn.CompletionID != test.messageID ||
 				turn.Model != "claude-synthetic" || turn.Transport != usage.TransportSSE || turn.TurnIndex != 0 ||
-				turn.OpenAIServiceTier != nil {
+				turn.Evidence.ServiceTier != nil {
 				t.Errorf("Turn envelope = %+v", turn)
 			}
-			native := turn.Usage.(usage.AnthropicUsage)
+			native := turn.Usage.(usage.MessagesUsage)
 			if native.InputTokens != test.input || native.OutputTokens != test.output ||
 				pointerValue(native.CacheCreationInputTokens) != test.cacheCreation ||
 				pointerValue(native.CacheReadInputTokens) != test.cacheRead ||
@@ -122,7 +122,7 @@ func TestAnthropicUsageMeterLastNumericReportWinsAndNullPreservesEveryCount(t *t
 	if len(turns) != 1 {
 		t.Fatalf("recorded Turns = %+v", turns)
 	}
-	native := turns[0].Usage.(usage.AnthropicUsage)
+	native := turns[0].Usage.(usage.MessagesUsage)
 	if native.InputTokens != 12 || native.OutputTokens != 9 ||
 		pointerValue(native.CacheCreationInputTokens) != 2000 || pointerValue(native.CacheReadInputTokens) != 6000 ||
 		pointerValue(native.Ephemeral5mInputTokens) != 750 || pointerValue(native.Ephemeral1hInputTokens) != 1250 ||
@@ -157,10 +157,10 @@ func TestAnthropicUsageMeterUsesJoinedDataAndAdvisoryFallbackWithoutDecodingIrre
 		t.Fatalf("fallback-classified frames = %+v", observed)
 	}
 	turns := sink.snapshot()
-	if len(turns) != 1 || turns[0].RequestID != "" || turns[0].ResponseID != "msg-framing" || turns[0].Transport != usage.TransportSSE {
+	if len(turns) != 1 || turns[0].RequestID != "" || turns[0].CompletionID != "msg-framing" || turns[0].Transport != usage.TransportSSE {
 		t.Fatalf("framed stream Turns = %+v", turns)
 	}
-	native := turns[0].Usage.(usage.AnthropicUsage)
+	native := turns[0].Usage.(usage.MessagesUsage)
 	if native.InputTokens != 0 || native.OutputTokens != 0 {
 		t.Errorf("framed stream usage = %+v", native)
 	}
@@ -228,7 +228,7 @@ func TestAnthropicUsageMeterClearsCandidatesAndKeepsSubmittedSnapshotsImmutable(
 	}
 	before := time.Now()
 	observeFrames(adapter, first...)
-	firstSnapshot := sink.snapshot()[0].Usage.(usage.AnthropicUsage)
+	firstSnapshot := sink.snapshot()[0].Usage.(usage.MessagesUsage)
 	second := []sse.Frame{
 		shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"reused","model":"second-model","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens_details":{"thinking_tokens":0}}}}`),
 		shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`),
@@ -242,7 +242,7 @@ func TestAnthropicUsageMeterClearsCandidatesAndKeepsSubmittedSnapshotsImmutable(
 	}
 	for index, turn := range turns {
 		if turn.At.Before(before) || turn.At.After(after) || turn.RequestID != "captured-anthropic-request" ||
-			turn.ResponseID != "reused" || turn.Transport != usage.TransportSSE || turn.TurnIndex != index {
+			turn.CompletionID != "reused" || turn.Transport != usage.TransportSSE || turn.TurnIndex != index {
 			t.Errorf("Turn %d envelope = %+v", index, turn)
 		}
 	}
@@ -255,7 +255,7 @@ func TestAnthropicUsageMeterClearsCandidatesAndKeepsSubmittedSnapshotsImmutable(
 		pointerValue(firstSnapshot.ThinkingTokens) != 4 {
 		t.Errorf("first submitted snapshot changed after reset/reuse: %+v", firstSnapshot)
 	}
-	zero := turns[1].Usage.(usage.AnthropicUsage)
+	zero := turns[1].Usage.(usage.MessagesUsage)
 	if zero.InputTokens != 0 || zero.OutputTokens != 0 || zero.CacheCreationInputTokens == nil ||
 		zero.CacheReadInputTokens == nil || zero.Ephemeral5mInputTokens == nil ||
 		zero.Ephemeral1hInputTokens == nil || zero.ThinkingTokens == nil {
@@ -270,7 +270,7 @@ func TestAnthropicUsageMeterSubmittedPointersRemainImmutableDuringLaterSSEUpdate
 		shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"retained","model":"reported","usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":6},"output_tokens_details":{"thinking_tokens":7}}}}`),
 		shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`),
 	)
-	retained := sink.snapshot()[0].Usage.(usage.AnthropicUsage)
+	retained := sink.snapshot()[0].Usage.(usage.MessagesUsage)
 	stopReaders := make(chan struct{})
 	mismatch := make(chan struct{}, 1)
 	var readers sync.WaitGroup
@@ -315,7 +315,7 @@ func TestAnthropicUsageMeterAdvancesSSEOrdinalWhenSinkDrops(t *testing.T) {
 	observeFrames(adapter, validAnthropicSSECompletion(t, "dropped")...)
 	observeFrames(adapter, validAnthropicSSECompletion(t, "kept")...)
 	turns := sink.kept.snapshot()
-	if sink.calls != 2 || len(turns) != 1 || turns[0].ResponseID != "kept" ||
+	if sink.calls != 2 || len(turns) != 1 || turns[0].CompletionID != "kept" ||
 		turns[0].TurnIndex != 1 || turns[0].Transport != usage.TransportSSE {
 		t.Fatalf("dropped/retained submissions = calls:%d Turns:%+v", sink.calls, turns)
 	}
@@ -339,13 +339,13 @@ func TestAnthropicUsageMeterRecordsGeneratedBufferedMessageWithoutChangingBody(t
 	turn := turns[0]
 	after := time.Now()
 	if turn.At.Before(before) || turn.At.After(after) || turn.RequestID != "anthropic-inbound-correlation" ||
-		turn.ResponseID != "msg_redacted_synthetic_buffered" || turn.Model != "claude-synthetic" ||
-		turn.Transport != usage.TransportBuffered || turn.TurnIndex != 0 || turn.OpenAIServiceTier != nil {
+		turn.CompletionID != "msg_redacted_synthetic_buffered" || turn.Model != "claude-synthetic" ||
+		turn.Transport != usage.TransportBuffered || turn.TurnIndex != 0 || turn.Evidence.ServiceTier != nil {
 		t.Errorf("Turn envelope = %+v", turn)
 	}
-	native, ok := turn.Usage.(usage.AnthropicUsage)
+	native, ok := turn.Usage.(usage.MessagesUsage)
 	if !ok {
-		t.Fatalf("Usage = %T, want usage.AnthropicUsage", turn.Usage)
+		t.Fatalf("Usage = %T, want usage.MessagesUsage", turn.Usage)
 	}
 	if native.InputTokens != 12 || native.OutputTokens != 9 ||
 		pointerValue(native.CacheCreationInputTokens) != 2000 || pointerValue(native.CacheReadInputTokens) != 6000 ||
@@ -372,23 +372,23 @@ func TestAnthropicUsageMeterPreservesNullZeroAndImmutableSnapshotsForReusedIDs(t
 		t.Fatalf("recorded Turns = %d, want 3", len(turns))
 	}
 	for i, turn := range turns {
-		if turn.RequestID != "" || turn.ResponseID != "msg-reused" || turn.TurnIndex != i {
+		if turn.RequestID != "" || turn.CompletionID != "msg-reused" || turn.TurnIndex != i {
 			t.Errorf("Turn %d envelope = %+v", i, turn)
 		}
 	}
-	first := turns[0].Usage.(usage.AnthropicUsage)
+	first := turns[0].Usage.(usage.MessagesUsage)
 	if pointerValue(first.CacheCreationInputTokens) != 3 || pointerValue(first.CacheReadInputTokens) != 4 ||
 		pointerValue(first.Ephemeral5mInputTokens) != 5 || pointerValue(first.Ephemeral1hInputTokens) != 6 ||
 		pointerValue(first.ThinkingTokens) != 7 {
 		t.Errorf("first immutable snapshot changed after later records: %+v", first)
 	}
-	zero := turns[1].Usage.(usage.AnthropicUsage)
+	zero := turns[1].Usage.(usage.MessagesUsage)
 	if zero.InputTokens != 0 || zero.OutputTokens != 0 || zero.CacheCreationInputTokens == nil ||
 		zero.CacheReadInputTokens == nil || zero.Ephemeral5mInputTokens == nil ||
 		zero.Ephemeral1hInputTokens == nil || zero.ThinkingTokens == nil {
 		t.Errorf("reported zeros = %+v, want required zeros and non-nil optional pointers", zero)
 	}
-	missing := turns[2].Usage.(usage.AnthropicUsage)
+	missing := turns[2].Usage.(usage.MessagesUsage)
 	if missing.CacheCreationInputTokens != nil || missing.CacheReadInputTokens != nil ||
 		missing.Ephemeral5mInputTokens != nil || missing.Ephemeral1hInputTokens != nil || missing.ThinkingTokens != nil {
 		t.Errorf("missing/null optionals = %+v, want nil", missing)
@@ -447,7 +447,7 @@ func TestAnthropicUsageMeterAcceptsUnknownStopReasonAndFutureFieldsWithoutArithm
 	if len(turns) != 1 {
 		t.Fatalf("native report with future fields recorded %d Turns, want 1", len(turns))
 	}
-	native := turns[0].Usage.(usage.AnthropicUsage)
+	native := turns[0].Usage.(usage.MessagesUsage)
 	if native.InputTokens != 1 || native.OutputTokens != 2 || pointerValue(native.CacheCreationInputTokens) != 3 ||
 		pointerValue(native.CacheReadInputTokens) != 8 || pointerValue(native.Ephemeral5mInputTokens) != 9 ||
 		pointerValue(native.Ephemeral1hInputTokens) != 10 || pointerValue(native.ThinkingTokens) != 7 {
@@ -464,7 +464,7 @@ func TestAnthropicUsageMeterInvalidCandidateDoesNotPoisonTheNextBody(t *testing.
 	observeBufferedUnchanged(t, chain, invalid)
 	observeBufferedUnchanged(t, chain, valid)
 	turns := sink.snapshot()
-	if len(turns) != 1 || turns[0].ResponseID != "good" || turns[0].TurnIndex != 0 {
+	if len(turns) != 1 || turns[0].CompletionID != "good" || turns[0].TurnIndex != 0 {
 		t.Fatalf("recorded Turns = %+v, want only the later valid candidate at ordinal zero", turns)
 	}
 }
@@ -494,7 +494,7 @@ func TestAnthropicUsageMeterAdvancesSubmissionOrdinalWhenSinkDrops(t *testing.T)
 	if s := sink.calls; s != 2 {
 		t.Fatalf("Sink.Record calls = %d, want 2", s)
 	}
-	if len(turns) != 1 || turns[0].ResponseID != "kept" || turns[0].TurnIndex != 1 {
+	if len(turns) != 1 || turns[0].CompletionID != "kept" || turns[0].TurnIndex != 1 {
 		t.Fatalf("retained Turns = %+v, want second submission at ordinal one", turns)
 	}
 }

@@ -64,7 +64,7 @@ func responseCompletion(raw []byte, transport usage.Transport) (responses.Comple
 	if !ok {
 		return responses.Completion{}, false
 	}
-	native, ok := decodeNativeUsage(usage.OpenAIProjection(), usageObject)
+	native, ok := decodeNativeUsage(usage.ResponsesProjection(), usageObject)
 	if !ok {
 		return responses.Completion{}, false
 	}

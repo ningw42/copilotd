@@ -119,7 +119,7 @@ func TestStoreProcessHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.Record(usage.Turn{
-		At: time.UnixMilli(1), ResponseID: id, Model: "m", Transport: usage.TransportBuffered,
+		At: time.UnixMilli(1), CompletionID: id, Model: "m", Transport: usage.TransportBuffered,
 		Usage: usage.OpenAIUsage{InputTokens: 2, OutputTokens: 3},
 	})
 	if report := closeStore(t, store); report != (sqlitestore.Report{DriverCleanupCompleted: true}) {

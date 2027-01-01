@@ -103,11 +103,11 @@ func newFinalBatchStore(t *testing.T) (string, *Store) {
 
 func finalBatchTurn(index int, transport usage.Transport) usage.Turn {
 	return usage.Turn{
-		At:         time.UnixMilli(int64(index + 1)),
-		ResponseID: fmt.Sprintf("final-%03d", index),
-		Model:      "m",
-		Transport:  transport,
-		Usage:      usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1},
+		At:           time.UnixMilli(int64(index + 1)),
+		CompletionID: fmt.Sprintf("final-%03d", index),
+		Model:        "m",
+		Transport:    transport,
+		Usage:        usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1},
 	}
 }
 

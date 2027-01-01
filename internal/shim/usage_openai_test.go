@@ -86,18 +86,18 @@ func TestOpenAIUsageMeterRecordsSSECompletionFromCapture(t *testing.T) {
 		t.Fatalf("recorded Turns = %d, want 1", len(turns))
 	}
 	turn := turns[0]
-	if turn.OpenAIServiceTier != nil {
-		t.Errorf("recorded fixture OpenAIServiceTier = %q, want unavailable", *turn.OpenAIServiceTier)
+	if turn.Evidence.ServiceTier != nil {
+		t.Errorf("recorded fixture ServiceTier = %q, want unavailable", *turn.Evidence.ServiceTier)
 	}
 	after := time.Now()
 	if turn.At.Before(before) || turn.At.After(after) || turn.RequestID != "sse-inbound-correlation" ||
-		turn.ResponseID != "resp_redacted_recorded_sse" || turn.Model != "gpt-5.6-sol" ||
+		turn.CompletionID != "resp_redacted_recorded_sse" || turn.Model != "gpt-5.6-sol" ||
 		turn.Transport != usage.TransportSSE || turn.TurnIndex != 0 {
 		t.Errorf("Turn envelope = %+v", turn)
 	}
-	native, ok := turn.Usage.(usage.OpenAIUsage)
+	native, ok := turn.Usage.(usage.ResponsesUsage)
 	if !ok {
-		t.Fatalf("Usage = %T, want usage.OpenAIUsage", turn.Usage)
+		t.Fatalf("Usage = %T, want usage.ResponsesUsage", turn.Usage)
 	}
 	if native.InputTokens != 12 || native.OutputTokens != 20 || pointerValue(native.CachedTokens) != 0 ||
 		pointerValue(native.CacheWriteTokens) != 0 || pointerValue(native.ReasoningTokens) != 12 ||
@@ -111,11 +111,11 @@ func TestOpenAIUsageMeterJoinsRepeatedCRLFDataFields(t *testing.T) {
 	adapter := enabledOpenAIUsageStream(context.Background(), sink)
 	adapter(shim.ReadSSEFrame(t, "event: response.completed\r\ndata: {\"type\":\"response.completed\",\r\ndata:\t\"response\":{\"id\":\"resp-multiline\",\"model\":\"reported-model\",\"status\":\"completed\",\r\ndata: \"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}\r\n\r\n"))
 	turns := sink.snapshot()
-	if len(turns) != 1 || turns[0].ResponseID != "resp-multiline" || turns[0].Model != "reported-model" ||
+	if len(turns) != 1 || turns[0].CompletionID != "resp-multiline" || turns[0].Model != "reported-model" ||
 		turns[0].Transport != usage.TransportSSE || turns[0].TurnIndex != 0 {
 		t.Fatalf("recorded Turns = %+v", turns)
 	}
-	native := turns[0].Usage.(usage.OpenAIUsage)
+	native := turns[0].Usage.(usage.ResponsesUsage)
 	if native.InputTokens != 3 || native.OutputTokens != 4 {
 		t.Errorf("native usage = %+v", native)
 	}
@@ -183,10 +183,10 @@ func TestOpenAIUsageMeterKeepsSSECompletionsSelfContainedAcrossInterleavingAndDu
 	wantCounts := [][2]int64{{7, 8}, {1, 2}, {70, 80}}
 	wantTiers := []*string{stringPointer("priority"), nil, stringPointer("flex")}
 	for i, turn := range turns {
-		native := turn.Usage.(usage.OpenAIUsage)
-		if turn.RequestID != "captured-once" || turn.ResponseID != wantIDs[i] || turn.Model != wantModels[i] ||
+		native := turn.Usage.(usage.ResponsesUsage)
+		if turn.RequestID != "captured-once" || turn.CompletionID != wantIDs[i] || turn.Model != wantModels[i] ||
 			turn.Transport != usage.TransportSSE || turn.TurnIndex != i ||
-			!reflect.DeepEqual(turn.OpenAIServiceTier, wantTiers[i]) ||
+			!reflect.DeepEqual(turn.Evidence.ServiceTier, wantTiers[i]) ||
 			native.InputTokens != wantCounts[i][0] || native.OutputTokens != wantCounts[i][1] {
 			t.Errorf("Turn %d = %+v usage=%+v", i, turn, native)
 		}
@@ -205,7 +205,7 @@ func TestOpenAIUsageMeterAdvancesDuplicateSSESubmissionOrdinalWhenSinkDrops(t *t
 	if sink.calls != 2 {
 		t.Fatalf("Sink.Record calls = %d, want one per duplicate", sink.calls)
 	}
-	if len(turns) != 1 || turns[0].ResponseID != "resp-duplicate" || turns[0].TurnIndex != 1 || turns[0].Transport != usage.TransportSSE {
+	if len(turns) != 1 || turns[0].CompletionID != "resp-duplicate" || turns[0].TurnIndex != 1 || turns[0].Transport != usage.TransportSSE {
 		t.Fatalf("retained Turns = %+v, want second duplicate submission at ordinal one", turns)
 	}
 }
@@ -230,17 +230,17 @@ func TestOpenAIUsageMeterRecordsRecordedWebSocketCompletionWithoutChangingMessag
 	}
 	after := time.Now()
 	for index, turn := range turns {
-		if turn.OpenAIServiceTier != nil {
-			t.Errorf("Turn %d recorded fixture OpenAIServiceTier = %q, want unavailable", index, *turn.OpenAIServiceTier)
+		if turn.Evidence.ServiceTier != nil {
+			t.Errorf("Turn %d recorded fixture ServiceTier = %q, want unavailable", index, *turn.Evidence.ServiceTier)
 		}
 		if turn.At.Before(before) || turn.At.After(after) || turn.RequestID != "websocket-handshake-correlation" ||
-			turn.ResponseID != "resp_redacted_recorded_websocket" || turn.Model != "gpt-5.6-sol" ||
+			turn.CompletionID != "resp_redacted_recorded_websocket" || turn.Model != "gpt-5.6-sol" ||
 			turn.Transport != usage.TransportWebSocket || turn.TurnIndex != index {
 			t.Errorf("Turn %d envelope = %+v", index, turn)
 		}
-		native, ok := turn.Usage.(usage.OpenAIUsage)
+		native, ok := turn.Usage.(usage.ResponsesUsage)
 		if !ok {
-			t.Fatalf("Turn %d Usage = %T, want usage.OpenAIUsage", index, turn.Usage)
+			t.Fatalf("Turn %d Usage = %T, want usage.ResponsesUsage", index, turn.Usage)
 		}
 		if native.InputTokens != 12 || native.OutputTokens != 20 || pointerValue(native.CachedTokens) != 0 ||
 			pointerValue(native.CacheWriteTokens) != 0 || pointerValue(native.ReasoningTokens) != 12 ||
@@ -282,19 +282,19 @@ func TestOpenAIUsageMeterKeepsWebSocketCompletionsSelfContainedAcrossInvalidAndT
 	wantCounts := [][2]int64{{0, 0}, {7, 8}, {70, 80}}
 	wantTiers := []*string{stringPointer("priority"), nil, stringPointer("fast")}
 	for index, turn := range turns {
-		native := turn.Usage.(usage.OpenAIUsage)
-		if turn.RequestID != "" || turn.ResponseID != wantIDs[index] || turn.Model != wantModels[index] ||
+		native := turn.Usage.(usage.ResponsesUsage)
+		if turn.RequestID != "" || turn.CompletionID != wantIDs[index] || turn.Model != wantModels[index] ||
 			turn.Transport != usage.TransportWebSocket || turn.TurnIndex != index ||
-			!reflect.DeepEqual(turn.OpenAIServiceTier, wantTiers[index]) ||
+			!reflect.DeepEqual(turn.Evidence.ServiceTier, wantTiers[index]) ||
 			native.InputTokens != wantCounts[index][0] || native.OutputTokens != wantCounts[index][1] {
 			t.Errorf("Turn %d = %+v usage=%+v", index, turn, native)
 		}
 	}
-	missing := turns[0].Usage.(usage.OpenAIUsage)
+	missing := turns[0].Usage.(usage.ResponsesUsage)
 	if missing.CachedTokens != nil || missing.CacheWriteTokens != nil || missing.ReasoningTokens != nil || missing.TotalTokens != nil {
 		t.Errorf("omitted/null optional counts = %+v, want nil", missing)
 	}
-	reportedZero := turns[1].Usage.(usage.OpenAIUsage)
+	reportedZero := turns[1].Usage.(usage.ResponsesUsage)
 	if reportedZero.CachedTokens == nil || reportedZero.CacheWriteTokens == nil || reportedZero.ReasoningTokens == nil || reportedZero.TotalTokens == nil {
 		t.Errorf("reported zero optional counts = %+v, want non-nil pointers", reportedZero)
 	}
@@ -313,7 +313,7 @@ func TestOpenAIUsageMeterAdvancesDuplicateWebSocketSubmissionOrdinalWhenSinkDrop
 	if sink.calls != 2 {
 		t.Fatalf("Sink.Record calls = %d, want one per qualifying duplicate", sink.calls)
 	}
-	if len(turns) != 1 || turns[0].ResponseID != "resp-duplicate" || turns[0].TurnIndex != 1 || turns[0].Transport != usage.TransportWebSocket {
+	if len(turns) != 1 || turns[0].CompletionID != "resp-duplicate" || turns[0].TurnIndex != 1 || turns[0].Transport != usage.TransportWebSocket {
 		t.Fatalf("retained Turns = %+v, want second duplicate submission at ordinal one", turns)
 	}
 }
@@ -336,7 +336,7 @@ func TestOpenAIUsageMeterHandlesSustainedWebSocketTurnsWithoutHistoryDependence(
 	for range completions {
 		observeWSMessage(t, adapter, payload)
 	}
-	if sink.calls != completions || sink.last.ResponseID != "resp-repeated" || sink.last.TurnIndex != completions-1 || sink.last.Transport != usage.TransportWebSocket {
+	if sink.calls != completions || sink.last.CompletionID != "resp-repeated" || sink.last.TurnIndex != completions-1 || sink.last.Transport != usage.TransportWebSocket {
 		t.Fatalf("sustained submissions = calls:%d last:%+v", sink.calls, sink.last)
 	}
 }
@@ -357,17 +357,17 @@ func TestOpenAIUsageMeterRecordsRecordedBufferedCompletionWithoutChangingBody(t 
 		t.Fatalf("recorded Turns = %d, want 1", len(turns))
 	}
 	turn := turns[0]
-	if turn.OpenAIServiceTier != nil {
-		t.Errorf("recorded fixture OpenAIServiceTier = %q, want unavailable", *turn.OpenAIServiceTier)
+	if turn.Evidence.ServiceTier != nil {
+		t.Errorf("recorded fixture ServiceTier = %q, want unavailable", *turn.Evidence.ServiceTier)
 	}
 	after := time.Now()
-	if turn.At.Before(before) || turn.At.After(after) || turn.RequestID != "inbound-correlation" || turn.ResponseID != "resp_redacted_recorded_buffered" ||
+	if turn.At.Before(before) || turn.At.After(after) || turn.RequestID != "inbound-correlation" || turn.CompletionID != "resp_redacted_recorded_buffered" ||
 		turn.Model != "gpt-5.6-sol" || turn.Transport != usage.TransportBuffered || turn.TurnIndex != 0 {
 		t.Errorf("Turn envelope = %+v", turn)
 	}
-	native, ok := turn.Usage.(usage.OpenAIUsage)
+	native, ok := turn.Usage.(usage.ResponsesUsage)
 	if !ok {
-		t.Fatalf("Usage = %T, want usage.OpenAIUsage", turn.Usage)
+		t.Fatalf("Usage = %T, want usage.ResponsesUsage", turn.Usage)
 	}
 	if native.InputTokens != 12 || native.OutputTokens != 6 || pointerValue(native.CachedTokens) != 0 ||
 		pointerValue(native.CacheWriteTokens) != 0 || pointerValue(native.ReasoningTokens) != 0 ||
@@ -385,11 +385,11 @@ func TestOpenAIUsageMeterPreservesMissingOptionalCountsAndReportedZero(t *testin
 	if turns[0].RequestID != "" {
 		t.Fatalf("unexpected request correlation: %q", turns[0].RequestID)
 	}
-	missing := turns[0].Usage.(usage.OpenAIUsage)
+	missing := turns[0].Usage.(usage.ResponsesUsage)
 	if missing.CachedTokens != nil || missing.CacheWriteTokens != nil || missing.ReasoningTokens != nil || missing.TotalTokens != nil {
 		t.Errorf("missing/null optionals = %+v, want nil", missing)
 	}
-	reported := turns[1].Usage.(usage.OpenAIUsage)
+	reported := turns[1].Usage.(usage.ResponsesUsage)
 	if reported.CachedTokens == nil || reported.CacheWriteTokens == nil || reported.ReasoningTokens == nil || reported.TotalTokens == nil {
 		t.Errorf("reported zeros = %+v, want non-nil pointers", reported)
 	}
@@ -483,10 +483,10 @@ func TestOpenAIUsageMeterServiceTierEvidenceMatrixAcrossTransports(t *testing.T)
 			for _, transport := range syntheticOpenAITransportCases() {
 				t.Run(transport.name, func(t *testing.T) {
 					turn := observeSyntheticOpenAICompletions(t, transport, 1, response)[0]
-					if !reflect.DeepEqual(turn.OpenAIServiceTier, tc.want) {
-						t.Errorf("OpenAIServiceTier = %v, want %v", turn.OpenAIServiceTier, tc.want)
+					if !reflect.DeepEqual(turn.Evidence.ServiceTier, tc.want) {
+						t.Errorf("ServiceTier = %v, want %v", turn.Evidence.ServiceTier, tc.want)
 					}
-					native := turn.Usage.(usage.OpenAIUsage)
+					native := turn.Usage.(usage.ResponsesUsage)
 					if native.InputTokens != 1 || native.OutputTokens != 2 {
 						t.Errorf("malformed optional evidence changed native usage: %+v", native)
 					}
@@ -505,7 +505,7 @@ func TestOpenAIUsageMeterIgnoresEarlierEventTierEvidence(t *testing.T) {
 		adapter(shim.SSEEvent(t, "response.created", `{"type":"response.created","response":{"service_tier":"priority"}}`))
 		adapter(shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"resp-tier","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`))
 		turns := sink.snapshot()
-		if len(turns) != 1 || turns[0].OpenAIServiceTier != nil {
+		if len(turns) != 1 || turns[0].Evidence.ServiceTier != nil {
 			t.Fatalf("Turns = %+v, want completion-local unavailable tier", turns)
 		}
 	})
@@ -516,7 +516,7 @@ func TestOpenAIUsageMeterIgnoresEarlierEventTierEvidence(t *testing.T) {
 		observeWSMessage(t, adapter, []byte(`{"type":"response.created","response":{"service_tier":"priority"}}`))
 		observeWSMessage(t, adapter, syntheticOpenAICompletedEvent(syntheticOpenAIResponse(nil)))
 		turns := sink.snapshot()
-		if len(turns) != 1 || turns[0].OpenAIServiceTier != nil {
+		if len(turns) != 1 || turns[0].Evidence.ServiceTier != nil {
 			t.Fatalf("Turns = %+v, want completion-local unavailable tier", turns)
 		}
 	})
@@ -531,8 +531,8 @@ func TestOpenAIUsageMeterOwnsTierEvidenceAcrossInputReuseAndLaterCompletions(t *
 	for _, transport := range syntheticOpenAITransportCases() {
 		t.Run(transport.name, func(t *testing.T) {
 			turns := observeSyntheticOpenAICompletions(t, transport, 2, first, second)
-			if len(turns) != 2 || turns[0].OpenAIServiceTier == nil || *turns[0].OpenAIServiceTier != "priority" ||
-				turns[1].OpenAIServiceTier != nil || turns[0].TurnIndex != 0 || turns[1].TurnIndex != 1 {
+			if len(turns) != 2 || turns[0].Evidence.ServiceTier == nil || *turns[0].Evidence.ServiceTier != "priority" ||
+				turns[1].Evidence.ServiceTier != nil || turns[0].TurnIndex != 0 || turns[1].TurnIndex != 1 {
 				t.Fatalf("immutable completion evidence = %+v", turns)
 			}
 		})

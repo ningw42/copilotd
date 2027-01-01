@@ -34,7 +34,7 @@ func TestUsageMeterObservesRequestedModelWithoutChangingRequestOrReportedModel(t
 	observeBufferedUnchanged(t, chain, response)
 	turns := sink.snapshot()
 	if len(turns) != 1 || turns[0].RequestedModel == nil || *turns[0].RequestedModel != "gpt-5.6-sol-fast" ||
-		turns[0].Model != "gpt-5.6-sol" || turns[0].OpenAIServiceTier == nil || *turns[0].OpenAIServiceTier != "default" {
+		turns[0].Model != "gpt-5.6-sol" || turns[0].Evidence.ServiceTier == nil || *turns[0].Evidence.ServiceTier != "default" {
 		t.Fatalf("Turns = %+v, want distinct request intent and authoritative response evidence", turns)
 	}
 }
@@ -50,7 +50,7 @@ func TestUsageMeterNeverInfersOpenAIServiceTierFromRequestIntent(t *testing.T) {
 	observeBufferedUnchanged(t, chain, response)
 	turns := sink.snapshot()
 	if len(turns) != 1 || turns[0].RequestedModel == nil || *turns[0].RequestedModel != "gpt-5.6-sol-fast" ||
-		turns[0].OpenAIServiceTier != nil {
+		turns[0].Evidence.ServiceTier != nil {
 		t.Fatalf("Turns = %+v, want Requested model but unavailable service-tier evidence", turns)
 	}
 }
@@ -80,7 +80,7 @@ func TestUsageMeterOpenAISSEUsesResponseTierWithoutRequestFallback(t *testing.T)
 	}
 	for index, turn := range turns {
 		if turn.RequestedModel == nil || *turn.RequestedModel != "gpt-5.6-sol-fast" || turn.Model != "reported" ||
-			turn.Transport != usage.TransportSSE || turn.TurnIndex != index || !reflect.DeepEqual(turn.OpenAIServiceTier, wantTiers[index]) {
+			turn.Transport != usage.TransportSSE || turn.TurnIndex != index || !reflect.DeepEqual(turn.Evidence.ServiceTier, wantTiers[index]) {
 			t.Errorf("Turn %d = %+v, want response-authoritative SSE evidence", index, turn)
 		}
 	}

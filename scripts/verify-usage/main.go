@@ -572,7 +572,13 @@ func nativeNotApplicable(goos string) map[string]string {
 func mandatoryTests(goos string) []string {
 	var required []string
 	groups := map[string][]string{
+		"internal/usage": {
+			"TestAccountMessagesKeepsOrdinaryInputWithoutCompleteEvidence", "TestAccountMessagesDistinguishesReportAndContextOverflow",
+			"TestAccountResponsesKeepsCompleteInputWithoutOrdinaryInput", "TestAccountResponsesRejectsImpossibleCacheSubsets",
+		},
 		"internal/usage/pricing": {
+			"TestCaptureChargesSnapshotAndMatcherTogether", "TestValuerUsesOriginalProviderAndPerTurnContextForResponses",
+			"TestValuerExcludesWholeTurnByFirstApplicableReason", "TestTariffExactDecimalBounds",
 			"TestCachedSourceServesValidatedEmbeddedFloorWhenRefreshIsPinned", "TestCachedSourceRefreshReplacesTheWholeSnapshotWithoutCredentials",
 			"TestCachedSourceRejectsMalformedRefreshAndHoldsLastGood", "TestRemoteRefreshRefusesRedirectsAndBoundsDecodedBodies",
 		},
@@ -584,7 +590,7 @@ func mandatoryTests(goos string) []string {
 			"TestQueryBothNativeSectionsShareOneCommittedSnapshot", "TestQueryReadsCommittedHistoryWithoutFlushingOrRetainingWriter", "TestQueryRejectsReportWhenNativeCleanupFails",
 			"TestQueryRepricesAndRematchesEachCapturedSourceRevision", "TestQueryUsesOneCapturedPricingRevisionAcrossBothSurfaces",
 			"TestQueryExactFilterExcludesOversizedUnrelatedIdentity", "TestQueryEnforcesWholeReportResourceLimits", "TestQueryIndexedStreamingNativeEvidence",
-			"TestQueryFailsWholeReportOnUnavailableOrExcessiveData", "TestQueryValuesStoredOpenAIServiceTierEvidence",
+			"TestQueryFailsWholeReportOnUnavailableOrExcessiveData", "TestQueryValuesStoredOpenAIServiceTierEvidence", "TestQueryValuesGrokResponsesAtXAIRatesInV1",
 			"TestRealSQLiteFailuresUseGenericHTTPResponsesAndReleaseAdmission", "TestInterruptedRealSQLiteScanUsesHTTPDeadlinePrecedenceAndReleasesAdmission",
 		},
 		"internal/server": {

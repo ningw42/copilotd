@@ -69,13 +69,13 @@ var (
 		ResponseID string
 		Model      string
 		Transport  usage.Transport
-		Usage      usage.AnthropicUsage
+		Usage      usage.MessagesUsage
 	} = messages.Completion{}
 	_ struct {
 		ResponseID  string
 		Model       string
 		Transport   usage.Transport
-		Usage       usage.OpenAIUsage
+		Usage       usage.ResponsesUsage
 		ServiceTier *string
 	} = responses.Completion{}
 )
@@ -341,8 +341,8 @@ func TestMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 				stream(shim.SSEEvent(t, "message_start", `{"type":"message_start","message":`+message+`}`))
 				stream(shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`))
 			}
-			native, ok := recorded.Usage.(usage.AnthropicUsage)
-			if !slices.Equal(order, want) || recorded.Transport != transport || recorded.ResponseID != "m" || !ok || native.CacheReadInputTokens == nil || *native.CacheReadInputTokens != 3 {
+			native, ok := recorded.Usage.(usage.MessagesUsage)
+			if !slices.Equal(order, want) || recorded.Transport != transport || recorded.CompletionID != "m" || !ok || native.CacheReadInputTokens == nil || *native.CacheReadInputTokens != 3 {
 				t.Errorf("%s: order %v, want %v with independent evidence; Turn=%+v", transport, order, want, recorded)
 			}
 		}
@@ -385,8 +385,8 @@ func TestResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 				server := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
 				observeWSMessage(t, server, []byte(event))
 			}
-			native, ok := recorded.Usage.(usage.OpenAIUsage)
-			if !slices.Equal(order, want) || recorded.Transport != transport || recorded.OpenAIServiceTier == nil || *recorded.OpenAIServiceTier != "default" ||
+			native, ok := recorded.Usage.(usage.ResponsesUsage)
+			if !slices.Equal(order, want) || recorded.Transport != transport || recorded.Evidence.ServiceTier == nil || *recorded.Evidence.ServiceTier != "default" ||
 				!ok || native.TotalTokens == nil || *native.TotalTokens != 3 {
 				t.Errorf("%s: order %v, want %v with independent evidence; Turn=%+v", transport, order, want, recorded)
 			}

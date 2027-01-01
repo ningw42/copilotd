@@ -27,7 +27,7 @@ func TestQueryCombinedHistoryPreservesAttributionAndCoverage(t *testing.T) {
 	second := anthropicTurn("2026-09-01T12:00:00Z", "Claude", usage.AnthropicUsage{InputTokens: 10, OutputTokens: 3})
 	requested1, requested2 := "alias-one", "alias-two"
 	first.RequestedModel, second.RequestedModel = &requested1, &requested2
-	first.ResponseID, second.ResponseID = "repeated", "repeated"
+	first.CompletionID, second.CompletionID = "repeated", "repeated"
 	second.Transport = usage.TransportSSE
 	path := stored(t, first, second, anthropicTurn("2026-09-02T00:00:00Z", "claude", usage.AnthropicUsage{CacheCreationInputTokens: ptr(0), CacheReadInputTokens: ptr(0)}))
 	// A later writer/process run contributes to the same database, not a

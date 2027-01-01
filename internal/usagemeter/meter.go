@@ -34,7 +34,7 @@ func (m Meter) Messages(ctx context.Context) messages.Hooks {
 	return messages.Hooks{
 		ObserveRequestedModel: r.observeRequestedModel,
 		ObserveCompletion: func(c messages.Completion) {
-			r.record(usage.Turn{ResponseID: c.ResponseID, Model: c.Model, Transport: c.Transport, Usage: c.Usage})
+			r.record(usage.Turn{CompletionID: c.ResponseID, Model: c.Model, Transport: c.Transport, Usage: c.Usage})
 		},
 	}
 }
@@ -57,11 +57,11 @@ func (r *turnRecorder) observeRequestedModel(model *string) {
 
 func (r *turnRecorder) observeResponse(c responses.Completion) {
 	r.record(usage.Turn{
-		ResponseID:        c.ResponseID,
-		Model:             c.Model,
-		Transport:         c.Transport,
-		OpenAIServiceTier: c.ServiceTier,
-		Usage:             c.Usage,
+		CompletionID: c.ResponseID,
+		Model:        c.Model,
+		Transport:    c.Transport,
+		Evidence:     usage.Evidence{ServiceTier: c.ServiceTier},
+		Usage:        c.Usage,
 	})
 }
 

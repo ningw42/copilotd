@@ -51,8 +51,8 @@ var (
 // Surface's declared count columns, and appendCounts supplies their arguments
 // from the same declaration, so the two cannot fall out of order.
 var (
-	anthropicInsert = insertStatement(AnthropicTable, []string{"at_ms", "request_id", "message_id", "turn_index", "model", "requested_model", "transport"}, usage.AnthropicProjection())
-	openAIInsert    = insertStatement(OpenAITable, []string{"at_ms", "request_id", "response_id", "turn_index", "model", "requested_model", "transport", "service_tier"}, usage.OpenAIProjection())
+	anthropicInsert = insertStatement(AnthropicTable, []string{"at_ms", "request_id", "message_id", "turn_index", "model", "requested_model", "transport"}, usage.MessagesProjection())
+	openAIInsert    = insertStatement(OpenAITable, []string{"at_ms", "request_id", "response_id", "turn_index", "model", "requested_model", "transport", "service_tier"}, usage.ResponsesProjection())
 )
 
 // Report is the bounded loss and cleanup result observed through Close's final
@@ -320,20 +320,19 @@ func (s *Store) writeBatch(ctx context.Context, batch []usage.Turn) error {
 }
 
 func insertTurn(ctx context.Context, conn *sql.Conn, turn usage.Turn) error {
-	atMS := turn.At.UnixMilli()
+	args := []any{turn.At.UnixMilli(), turn.RequestID, turn.CompletionID, turn.TurnIndex, turn.Model, turn.RequestedModel, string(turn.Transport)}
 	switch native := turn.Usage.(type) {
-	case usage.AnthropicUsage:
-		args := []any{atMS, turn.RequestID, turn.ResponseID, turn.TurnIndex, turn.Model, turn.RequestedModel, string(turn.Transport)}
-		if _, err := conn.ExecContext(ctx, anthropicInsert, appendCounts(args, usage.AnthropicProjection(), native)...); err != nil {
+	case usage.MessagesUsage:
+		if _, err := conn.ExecContext(ctx, anthropicInsert, appendCounts(args, usage.MessagesProjection(), native)...); err != nil {
 			return fmt.Errorf("insert Anthropic Turn: %w", err)
 		}
-	case usage.OpenAIUsage:
-		args := []any{atMS, turn.RequestID, turn.ResponseID, turn.TurnIndex, turn.Model, turn.RequestedModel, string(turn.Transport), turn.OpenAIServiceTier}
-		if _, err := conn.ExecContext(ctx, openAIInsert, appendCounts(args, usage.OpenAIProjection(), native)...); err != nil {
+	case usage.ResponsesUsage:
+		args = append(args, turn.Evidence.ServiceTier)
+		if _, err := conn.ExecContext(ctx, openAIInsert, appendCounts(args, usage.ResponsesProjection(), native)...); err != nil {
 			return fmt.Errorf("insert OpenAI Turn: %w", err)
 		}
 	default:
-		return errors.New("usage Turn has no supported Surface-native usage")
+		return errors.New("usage Turn has no supported Protocol-native usage")
 	}
 	return nil
 }

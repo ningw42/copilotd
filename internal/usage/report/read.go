@@ -41,7 +41,7 @@ func productionReadLimits() readLimits {
 
 // Each call owns exactly one read-only connection and one snapshot, including
 // compatibility checks. No resource survives materialization, even on failure.
-func (r *Reporter) read(ctx context.Context, buckets []Bucket, surface string, model *string, budget *readBudget, valuation *capturedPricing) (_ map[string]*Section, err error) {
+func (r *Reporter) read(ctx context.Context, buckets []Bucket, surface string, model *string, budget *readBudget, valuation *pricing.Valuer) (_ map[string]*Section, err error) {
 	if !filepath.IsAbs(r.path) {
 		return nil, errors.New("database path is not absolute")
 	}
@@ -162,9 +162,9 @@ type nativeTable struct {
 
 func nativeTableFor(surface string) nativeTable {
 	if surface == "anthropic" {
-		return declaredTable(sqlitestore.AnthropicTable, usage.AnthropicProjection())
+		return declaredTable(sqlitestore.AnthropicTable, usage.MessagesProjection())
 	}
-	return declaredTable(sqlitestore.OpenAITable, usage.OpenAIProjection())
+	return declaredTable(sqlitestore.OpenAITable, usage.ResponsesProjection())
 }
 
 func declaredTable[U usage.Usage](name string, projection usage.Projection[U]) nativeTable {
@@ -185,7 +185,7 @@ func (t nativeTable) probe(metadata string) string {
 	return `SELECT ` + metadata + `,` + strings.Join(metricNames(t.metrics), ",") + ` FROM ` + t.name + ` LIMIT 0`
 }
 
-func readSection(ctx context.Context, conn *sql.Conn, buckets []Bucket, surface string, model *string, budget *readBudget, valuation *capturedPricing) (_ *Section, err error) {
+func readSection(ctx context.Context, conn *sql.Conn, buckets []Bucket, surface string, model *string, budget *readBudget, valuation *pricing.Valuer) (_ *Section, err error) {
 	if err = capBusy(ctx, conn); err != nil {
 		return nil, err
 	}
@@ -214,7 +214,7 @@ func readSection(ctx context.Context, conn *sql.Conn, buckets []Bucket, surface 
 	}
 	defer func() { err = errors.Join(err, rows.Close()) }()
 	section := Section{Rows: []Row{}, Models: []ModelTotal{}, Total: emptyTotal(table.metrics)}
-	models := map[string]*Total{}
+	models := map[string]*ModelTotal{}
 	type groupKey struct{ bucket, model string }
 	groups := map[groupKey]*Total{}
 	// Reuse scan storage for the section, not one destination allocation per
@@ -276,15 +276,9 @@ func readSection(ctx context.Context, conn *sql.Conn, buckets []Bucket, surface 
 			model = safeModel.String
 			budget.identities[model] = model
 		}
-		selectedPricing, err := valuation.model(ctx, model)
+		evidence := usage.Evidence{ServiceTier: nullableString(reportedTier)}
+		contribution, match, err := valuation.Value(ctx, model, usage.Account(native, evidence), evidence)
 		if err != nil {
-			return nil, err
-		}
-		contribution, err := valueTurn(native, nullableString(reportedTier), selectedPricing)
-		if err != nil {
-			if errors.Is(err, pricing.ErrOverflow) {
-				return nil, overflow()
-			}
 			return nil, err
 		}
 		// Timestamp-ordered rows belong to the authoritative half-open UTC
@@ -307,10 +301,9 @@ func readSection(ctx context.Context, conn *sql.Conn, buckets []Bucket, surface 
 			groups[key] = &total
 		}
 		if models[model] == nil {
-			total := emptyTotal(table.metrics)
-			models[model] = &total
+			models[model] = &ModelTotal{Model: model, PricingMatch: reportPricingMatch(match), Total: emptyTotal(table.metrics)}
 		}
-		for _, total := range []*Total{groups[key], models[model], &section.Total} {
+		for _, total := range []*Total{groups[key], &models[model].Total, &section.Total} {
 			if total.Turns == math.MaxInt64 {
 				return nil, overflow()
 			}
@@ -345,21 +338,13 @@ func readSection(ctx context.Context, conn *sql.Conn, buckets []Bucket, surface 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		selected, ok := valuation.memo[key.model]
-		if !ok {
-			return nil, errors.New("missing memoized pricing resolution")
-		}
-		section.Rows = append(section.Rows, Row{BucketStart: key.bucket, ModelTotal: ModelTotal{Model: key.model, Total: *total, PricingMatch: selected.match}})
+		section.Rows = append(section.Rows, Row{BucketStart: key.bucket, ModelTotal: ModelTotal{Model: key.model, Total: *total, PricingMatch: models[key.model].PricingMatch}})
 	}
-	for model, total := range models {
+	for _, model := range models {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		selected, ok := valuation.memo[model]
-		if !ok {
-			return nil, errors.New("missing memoized pricing resolution")
-		}
-		section.Models = append(section.Models, ModelTotal{Model: model, Total: *total, PricingMatch: selected.match})
+		section.Models = append(section.Models, *model)
 	}
 	sort.Slice(section.Rows, func(i, j int) bool {
 		a, b := section.Rows[i], section.Rows[j]
@@ -369,38 +354,6 @@ func readSection(ctx context.Context, conn *sql.Conn, buckets []Bucket, surface 
 	return &section, ctx.Err()
 }
 
-type turnContribution struct {
-	amount pricing.Amount
-	reason string
-}
-
-func valueTurn(native usage.Usage, reportedTier *string, selected modelPricing) (turnContribution, error) {
-	switch selected.match.Status {
-	case PricingMatchUnknown:
-		return turnContribution{reason: "unknown_model"}, nil
-	case PricingMatchAmbiguous:
-		return turnContribution{reason: "ambiguous_model"}, nil
-	case PricingMatchMatched:
-	default:
-		return turnContribution{}, errors.New("invalid pricing resolution")
-	}
-
-	var contribution pricing.Contribution
-	var err error
-	switch native := native.(type) {
-	case usage.AnthropicUsage:
-		contribution, err = selected.tariff.CalculateAnthropic(native)
-	case usage.OpenAIUsage:
-		contribution, err = selected.tariff.CalculateOpenAI(native, reportedTier)
-	default:
-		return turnContribution{}, errors.New("unsupported native usage")
-	}
-	if err != nil {
-		return turnContribution{}, err
-	}
-	return turnContribution{amount: contribution.Amount, reason: string(contribution.Reason)}, nil
-}
-
 func nullableString(value sql.NullString) *string {
 	if !value.Valid {
 		return nil
@@ -408,22 +361,22 @@ func nullableString(value sql.NullString) *string {
 	return &value.String
 }
 
-func addCost(cost *Cost, contribution turnContribution) error {
-	if contribution.reason != "" {
+func addCost(cost *Cost, contribution pricing.Contribution) error {
+	if contribution.Reason != "" {
 		if cost.PricedTurns == 0 {
 			cost.Amount = nil
 		}
 		var count *int64
-		switch contribution.reason {
-		case "unknown_model":
+		switch contribution.Reason {
+		case pricing.ExclusionUnknownModel:
 			count = &cost.Unpriced.UnknownModel
-		case "ambiguous_model":
+		case pricing.ExclusionAmbiguousModel:
 			count = &cost.Unpriced.AmbiguousModel
-		case string(pricing.ExclusionMissingRate):
+		case pricing.ExclusionMissingRate:
 			count = &cost.Unpriced.MissingRate
-		case string(pricing.ExclusionMissingUsage):
+		case pricing.ExclusionMissingUsage:
 			count = &cost.Unpriced.MissingUsage
-		case string(pricing.ExclusionInconsistentUsage):
+		case pricing.ExclusionInconsistentUsage:
 			count = &cost.Unpriced.InconsistentUsage
 		default:
 			return errors.New("invalid pricing exclusion")
@@ -441,11 +394,8 @@ func addCost(cost *Cost, contribution turnContribution) error {
 	if cost.Amount != nil {
 		current = *cost.Amount
 	}
-	total, err := current.Add(contribution.amount)
+	total, err := current.Add(contribution.Amount)
 	if err != nil {
-		if errors.Is(err, pricing.ErrOverflow) {
-			return overflow()
-		}
 		return err
 	}
 	cost.PricedTurns++

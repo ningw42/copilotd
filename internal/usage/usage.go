@@ -1,6 +1,6 @@
-// Package usage defines Surface-native token usage observations, the prompt,
+// Package usage defines Protocol-native token usage observations, the prompt,
 // non-blocking sink contract consumed by the Usage meter Shim, and the single
-// declaration of each Surface's native count projection.
+// declaration of each Protocol's native count projection.
 package usage
 
 import "time"
@@ -23,34 +23,45 @@ const (
 	TransportWebSocket Transport = "websocket"
 )
 
-// Turn is the Surface-independent completion-observation envelope. Usage
-// carries the verbatim Surface-native token fields and selects the destination
-// table; optional fields carry explicitly scoped completion evidence.
+// Protocol identifies the rules for interpreting native token counts.
+type Protocol string
+
+const (
+	ProtocolMessages  Protocol = "messages"
+	ProtocolResponses Protocol = "responses"
+)
+
+// Evidence holds optional facts reported by a completed response, not request
+// intent. Nil means unavailable; a pointer to "" means explicitly empty.
+type Evidence struct {
+	ServiceTier *string
+}
+
+func (e Evidence) IsEmpty() bool { return e.ServiceTier == nil }
+
+// Turn is one observed completion. Only its native Usage determines the Protocol.
 type Turn struct {
-	At         time.Time
-	RequestID  string // inbound HTTP correlation; empty if unavailable
-	ResponseID string // upstream message.id / response.id, not an HTTP request ID
-	Model      string // as reported upstream, never the client's requested name
+	At           time.Time
+	RequestID    string // inbound HTTP correlation; empty if unavailable
+	CompletionID string // upstream message.id / response.id, not an HTTP request ID
+	Model        string // as reported upstream, never the client's requested name
 	// RequestedModel is the explicit model string in the upstream-bound HTTP
 	// request after earlier Shims. Nil means unknown (always for WebSocket);
 	// a pointer to "" means explicitly empty. It never supplies Model.
 	RequestedModel *string
-	// OpenAIServiceTier is the exact decoded top-level service_tier in the
-	// qualifying completed OpenAI Response. Nil means unavailable evidence;
-	// a pointer to "" means explicitly empty. It is not request intent or a
-	// pricing classification. It is unset for Anthropic Turns.
-	OpenAIServiceTier *string
-	Transport         Transport
-	TurnIndex         int // submission-attempt ordinal within the Shim instance
-	Usage             Usage
+	Evidence       Evidence
+	Transport      Transport
+	TurnIndex      int // submission-attempt ordinal within the Shim instance
+	Usage          Usage
 }
 
-// Usage is a closed sum: only the two Surface-native records satisfy it.
+// Usage is a closed sum: only the two Protocol-native records satisfy it.
 type Usage interface {
 	isUsage()
+	Protocol() Protocol
 }
 
-// AnthropicUsage mirrors Messages API usage verbatim.
+// MessagesUsage mirrors Messages API usage verbatim.
 //
 // InputTokens is the UNCACHED REMAINDER. Real input is InputTokens plus
 // CacheCreationInputTokens plus CacheReadInputTokens. The Ephemeral fields are
@@ -59,7 +70,7 @@ type Usage interface {
 // delimiters, and subtraction only approximates non-reasoning output. A nil
 // pointer means upstream did not report a numeric value; a pointer to zero means
 // upstream reported zero.
-type AnthropicUsage struct {
+type MessagesUsage struct {
 	InputTokens              int64
 	OutputTokens             int64
 	CacheCreationInputTokens *int64
@@ -69,14 +80,14 @@ type AnthropicUsage struct {
 	ThinkingTokens           *int64 // usage.output_tokens_details.thinking_tokens; subset of OutputTokens
 }
 
-// OpenAIUsage mirrors Responses API usage verbatim.
+// ResponsesUsage mirrors Responses API usage verbatim.
 //
 // InputTokens is the COMPLETE count; CachedTokens and CacheWriteTokens are
 // subsets already inside it. OutputTokens is the COMPLETE count;
 // ReasoningTokens is a subset already inside it. TotalTokens is stored only as
 // reported, never recalculated. A nil pointer means no numeric report; a pointer
 // to zero means upstream reported zero.
-type OpenAIUsage struct {
+type ResponsesUsage struct {
 	InputTokens      int64
 	OutputTokens     int64
 	CachedTokens     *int64 // input_tokens_details.cached_tokens
@@ -85,5 +96,12 @@ type OpenAIUsage struct {
 	TotalTokens      *int64
 }
 
-func (AnthropicUsage) isUsage() {}
-func (OpenAIUsage) isUsage()    {}
+func (MessagesUsage) isUsage()  {}
+func (ResponsesUsage) isUsage() {}
+
+func (MessagesUsage) Protocol() Protocol  { return ProtocolMessages }
+func (ResponsesUsage) Protocol() Protocol { return ProtocolResponses }
+
+// Temporary aliases for v3 storage and v1 report fixtures during #342.
+type AnthropicUsage = MessagesUsage
+type OpenAIUsage = ResponsesUsage

@@ -157,6 +157,35 @@ func assertReportEqual(t *testing.T, got, want report.Report) {
 	}
 }
 
+func TestQueryValuesGrokResponsesAtXAIRatesInV1(t *testing.T) {
+	source := pricingSourceRaw(t, `{
+		"openai":{"id":"openai","models":{}},"google":{"id":"google","models":{}},
+		"anthropic":{"id":"anthropic","models":{}},
+		"xai":{"id":"xai","models":{"grok":{"id":"grok","cost":{"input":4,"output":7,"cache_read":1,"cache_write":3}}}}
+	}`, pricing.SnapshotStatus{Source: "fallback", Version: "sha256:grok"})
+	response := turn("2026-09-01T01:00:00Z", "grok", usage.ResponsesUsage{
+		InputTokens: 110, OutputTokens: 10, CachedTokens: new(int64(20)), CacheWriteTokens: new(int64(0)),
+	})
+	response.Evidence = usage.Evidence{ServiceTier: new("priority")}
+	maximum := int64(math.MaxInt64)
+	message := anthropicTurn("2026-09-01T02:00:00Z", "grok", usage.MessagesUsage{
+		InputTokens: maximum, CacheReadInputTokens: &maximum, CacheCreationInputTokens: new(int64(2)),
+	})
+	q := selection()
+	q.Surface = "all"
+	got, err := report.New(stored(t, response, message), source).Query(t.Context(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMatch := report.PricingMatch{Status: report.PricingMatchMatched, Provider: "xai", Model: "grok", Method: report.PricingMatchByExact}
+	if got.SchemaVersion != 1 || got.OpenAI.Rows[0].PricingMatch != wantMatch || got.Anthropic.Models[0].PricingMatch != wantMatch {
+		t.Fatalf("unexpected v1 resolution: %+v", got)
+	}
+	assertCostEqual(t, got.OpenAI.Total.Cost, report.Cost{Amount: amount(t, "0.00045"), PricedTurns: 1})
+	// Even a flat tariff cannot value an overflowing complete input.
+	assertCostEqual(t, got.Anthropic.Total.Cost, report.Cost{Unpriced: report.UnpricedCoverage{InconsistentUsage: 1}})
+}
+
 func TestQueryValuesStoredOpenAIServiceTierEvidence(t *testing.T) {
 	source := pricingSource(t, `{"gpt-5.6-sol":{"id":"gpt-5.6-sol","cost":{
 		"input":2,"output":8,"cache_read":0.5,"cache_write":3,
@@ -177,8 +206,8 @@ func TestQueryValuesStoredOpenAIServiceTierEvidence(t *testing.T) {
 			})
 			defaultTier, priorityTier := "default", "priority"
 			withDefault, withPriority := base, base
-			withDefault.OpenAIServiceTier = &defaultTier
-			withPriority.OpenAIServiceTier = &priorityTier
+			withDefault.Evidence.ServiceTier = &defaultTier
+			withPriority.Evidence.ServiceTier = &priorityTier
 			read := func(turn usage.Turn) report.Report {
 				t.Helper()
 				reporter := report.New(stored(t, turn), source)
@@ -208,7 +237,7 @@ func TestQueryAggregatesMixedOpenAIServiceTiersPerTurn(t *testing.T) {
 		turn := turn("2026-09-01T12:00:00Z", "gpt-mixed", usage.OpenAIUsage{
 			InputTokens: input, OutputTokens: 10, CachedTokens: cached, CacheWriteTokens: ptr(0),
 		})
-		turn.OpenAIServiceTier = &tier
+		turn.Evidence.ServiceTier = &tier
 		return turn
 	}
 	zero := int64(0)
@@ -326,7 +355,7 @@ func TestQueryIgnoresNonTextOpenAIServiceTierCandidate(t *testing.T) {
 	source := pricingSource(t, `{"gpt-typed":{"id":"gpt-typed","cost":{"input":1,"output":2},"experimental":{"modes":{"fast":{"cost":{"input":2,"output":4}}}}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:synthetic-nontext-tier"})
 	tier := "priority"
 	storedTurn := turn("2026-09-01T12:00:00Z", "gpt-typed", usage.OpenAIUsage{InputTokens: 50, OutputTokens: 10, CachedTokens: ptr(0), CacheWriteTokens: ptr(0)})
-	storedTurn.OpenAIServiceTier = &tier
+	storedTurn.Evidence.ServiceTier = &tier
 	path := stored(t, storedTurn)
 	db, err := sql.Open("sqlite", sqlitestore.LiteralFileURL(path).String())
 	if err != nil {
@@ -1065,6 +1094,19 @@ func TestQuerySharesIdentityRetentionAcrossSourceIndexMemoAndNativeSections(t *t
 	}
 	if got.Anthropic.Total.Turns != 1 || got.OpenAI.Total.Turns != 1 || got.Anthropic.Models[0].Model != "model" || got.OpenAI.Models[0].Model != "model" || got.Anthropic.Total.Cost.PricedTurns != 1 || got.OpenAI.Total.Cost.PricedTurns != 1 {
 		t.Fatalf("exact shared retention report = %+v", got)
+	}
+}
+
+func TestQueryRejectsEntireReportOnPricingOverflow(t *testing.T) {
+	// Accepted rates and the row cap keep real reports below the 128-digit
+	// decimal limit. Inject the arithmetic error at the pricing boundary.
+	source := pricingSourceFunc(func(context.Context, pricing.ProjectionLimit) (*pricing.Snapshot, pricing.SnapshotStatus, error) {
+		return nil, pricing.SnapshotStatus{}, pricing.ErrOverflow
+	})
+	got, err := report.New(stored(t), source).Query(t.Context(), selection())
+	var failure *report.Error
+	if !errors.As(err, &failure) || failure.Code != report.Overflow || !reflect.DeepEqual(got, report.Report{}) {
+		t.Fatalf("pricing overflow: report = %+v, error = %v; want no report and aggregation_overflow", got, err)
 	}
 }
 

@@ -8,7 +8,7 @@ type Completion struct {
 	ResponseID  string
 	Model       string
 	Transport   usage.Transport
-	Usage       usage.OpenAIUsage
+	Usage       usage.ResponsesUsage
 	ServiceTier *string
 }
 
