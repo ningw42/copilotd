@@ -102,17 +102,17 @@ func (s staticCacheObserver) Observe() []cache.Status {
 	return append([]cache.Status(nil), s.statuses...)
 }
 
-func newTestForwarder(provider identity.Provider, responseHeaderTimeout, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, maxRequestBytes, maxBufferedResponseBytes int64, registry shim.Registry, options ...forward.Option) *forward.Forwarder {
+func newTestForwarder(provider identity.Provider, responseHeaderTimeout, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, maxRequestBytes, maxBufferedResponseBytes int64, registry shim.Registry) *forward.Forwarder {
 	logger := slog.Default()
 	caller := upstream.New(provider, responseHeaderTimeout, outboundTimeout, maxBufferedResponseBytes, logger)
-	return forward.New(caller, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval, maxRequestBytes, registry, logger, logger, 0, options...)
+	return forward.New(caller, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval, maxRequestBytes, registry, logger, nil)
 }
 
 // newStubForwarder builds a Forwarder whose upstream calls run on transport.
-func newStubForwarder(provider identity.Provider, transport http.RoundTripper, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, maxRequestBytes, maxBufferedResponseBytes int64, registry shim.Registry, options ...forward.Option) *forward.Forwarder {
+func newStubForwarder(provider identity.Provider, transport http.RoundTripper, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, maxRequestBytes, maxBufferedResponseBytes int64, registry shim.Registry) *forward.Forwarder {
 	logger := slog.Default()
 	caller := newStubCaller(provider, transport, outboundTimeout, maxBufferedResponseBytes, logger)
-	return forward.New(caller, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval, maxRequestBytes, registry, logger, logger, 0, options...)
+	return forward.New(caller, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval, maxRequestBytes, registry, logger, nil)
 }
 
 func newTestCatalogSource(provider identity.Provider) *upstream.Caller {

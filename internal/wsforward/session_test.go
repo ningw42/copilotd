@@ -250,8 +250,7 @@ func TestProxySnapshotsRegistryAndBuildsFreshContextualChainPerSession(t *testin
 		1<<20,
 		registry,
 		logger,
-		logger,
-		0,
+		nil,
 		WsMetrics{},
 	)
 	defer func() {
@@ -344,8 +343,7 @@ func TestProxyShutdownClosesBothPeersDespiteBlockedLookupAndWinsOverLatePanic(t 
 		1<<20,
 		registry,
 		logger,
-		logger,
-		0,
+		nil,
 		WsMetrics{SessionTerminal: observed},
 	)
 	client, handlerDone, downstream := dialProxy(t, proxy)
@@ -641,8 +639,7 @@ func startSessionWithRegistryAndMetrics(t *testing.T, maxMessageBytes int64, wri
 		maxMessageBytes,
 		registry,
 		logger,
-		logger,
-		0,
+		nil,
 		metrics,
 	)
 	sessionDone := make(chan struct{})

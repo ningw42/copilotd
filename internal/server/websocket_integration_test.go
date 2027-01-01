@@ -42,7 +42,7 @@ func TestOpenAIResponsesHTTPAndWebSocketTransportsCoexist(t *testing.T) {
 	}, true)
 	logger := discardLogger(t)
 	forwarder := newTestForwarder(provider, time.Second, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, nil)
-	wsProxy := wsforward.New(newTestWSCaller(provider, logger), time.Second, time.Second, 1<<20, nil, logger, logger, 0, wsforward.WsMetrics{})
+	wsProxy := wsforward.New(newTestWSCaller(provider, logger), time.Second, time.Second, 1<<20, nil, logger, nil, wsforward.WsMetrics{})
 	handler := newTestHandler(logger, provider, forwardMount(forwarder, endpoint.OpenAIResponsesHTTP()), webSocketMount(wsProxy))
 	downstream := httptest.NewServer(handler)
 	t.Cleanup(downstream.Close)

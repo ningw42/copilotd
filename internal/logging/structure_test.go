@@ -22,16 +22,6 @@ type componentSink struct {
 	component string
 }
 
-type componentObservation struct {
-	sink     componentSink
-	argument int
-}
-
-type componentConsumer struct {
-	function string
-	consumer string
-}
-
 type baseParameter struct {
 	name  string
 	index int
@@ -107,10 +97,9 @@ var expectedComponentSinks = map[componentSink]struct{}{
 	{function: "runServeLifecycle", consumer: "local", component: "cmd/copilotd"}:                          {},
 	{function: "runServeLifecycle", consumer: "sqlitestore.Open", component: "internal/usage/sqlitestore"}: {},
 	{function: "newServeServer", consumer: "upstream.New", component: "internal/upstream"}:                 {},
-	{function: "newServeServer", consumer: "forward.New arg 7", component: "internal/sse"}:                 {},
-	{function: "newServeServer", consumer: "forward.New arg 8", component: "internal/shim"}:                {},
-	{function: "newServeServer", consumer: "wsforward.New arg 5", component: "internal/wsforward"}:         {},
-	{function: "newServeServer", consumer: "wsforward.New arg 6", component: "internal/shim"}:              {},
+	{function: "newServeServer", consumer: "shim.NewMonitor", component: "internal/shim"}:                  {},
+	{function: "newServeServer", consumer: "forward.New", component: "internal/sse"}:                       {},
+	{function: "newServeServer", consumer: "wsforward.New", component: "internal/wsforward"}:               {},
 	{function: "newServeServer", consumer: "local", component: "internal/catalog"}:                         {},
 	{function: "newServeServer", consumer: "server.New", component: "internal/server"}:                     {},
 	{function: "buildServeProvider", consumer: "identity.NewManager", component: "internal/identity"}:      {},
@@ -253,7 +242,7 @@ func TestProductionLogStructure(t *testing.T) {
 	checkProductionCallsAndKeys(t, fset, files, registry)
 	checkWebSocketKeySource(t, fset, files)
 	checkComponentInventory(t, fset, files)
-	checkShimThresholdAssembly(t, fset, files)
+	checkShimMonitorAssembly(t, fset, files)
 	checkBaseUses(t, fset, files)
 }
 
@@ -387,8 +376,7 @@ func checkProductionCallsAndKeys(t *testing.T, fset *token.FileSet, files []prod
 	}
 }
 
-// checkGovernedImportNames preserves the syntactic soundness of rules 1, 3,
-// and 4: log/slog and the key registry must retain the names those rules inspect.
+// The logging rules and monitor assembly check identify packages by name.
 func checkGovernedImportNames(t *testing.T, fset *token.FileSet, file productionFile) {
 	t.Helper()
 	for _, imported := range file.syntax.Imports {
@@ -402,11 +390,17 @@ func checkGovernedImportNames(t *testing.T, fset *token.FileSet, file production
 			required = "slog"
 		case "github.com/ningw42/copilotd/internal/logging":
 			required = "logging"
+		case "github.com/ningw42/copilotd/internal/shim":
+			required = "shim"
+		case "github.com/ningw42/copilotd/internal/forward":
+			required = "forward"
+		case "github.com/ningw42/copilotd/internal/wsforward":
+			required = "wsforward"
 		default:
 			continue
 		}
 		if imported.Name.Name != required {
-			t.Errorf("%s: %s must be imported as %s so slog structure is checkable syntactically", position(fset, imported), path, required)
+			t.Errorf("%s: %s must be imported as %s for logging structure and monitor assembly checks", position(fset, imported), path, required)
 		}
 	}
 }
@@ -542,7 +536,7 @@ func returnsMount(results *ast.FieldList) bool {
 
 func checkComponentInventory(t *testing.T, fset *token.FileSet, files []productionFile) {
 	t.Helper()
-	var observations []componentObservation
+	actual := make(map[componentSink]int)
 	for _, file := range files {
 		inspectWithParents(file.syntax, func(node ast.Node, parents []ast.Node) {
 			call, ok := node.(*ast.CallExpr)
@@ -553,7 +547,10 @@ func checkComponentInventory(t *testing.T, fset *token.FileSet, files []producti
 				t.Errorf("%s: logging.ForComponent must be called only in cmd/copilotd", position(fset, call))
 			}
 			function := enclosingFunction(parents)
-			consumer, argument := enclosingConsumer(call, parents)
+			consumer := "local"
+			if outer, _, ok := directCallArgument(call, parents); ok {
+				consumer = callName(outer.Fun)
+			}
 			component := "<non-literal>"
 			if len(call.Args) != 2 {
 				t.Errorf("%s: logging.ForComponent requires base and one component literal", position(fset, call))
@@ -564,28 +561,8 @@ func checkComponentInventory(t *testing.T, fset *token.FileSet, files []producti
 			} else {
 				t.Errorf("%s: logging.ForComponent component must be a string literal", position(fset, call.Args[1]))
 			}
-			observations = append(observations, componentObservation{
-				sink:     componentSink{function: function, consumer: consumer, component: component},
-				argument: argument,
-			})
+			actual[componentSink{function: function, consumer: consumer, component: component}]++
 		})
-	}
-
-	multiplicity := make(map[componentConsumer]int)
-	for _, observation := range observations {
-		key := componentConsumer{function: observation.sink.function, consumer: observation.sink.consumer}
-		multiplicity[key]++
-	}
-	actual := make(map[componentSink]int)
-	for _, observation := range observations {
-		sink := observation.sink
-		key := componentConsumer{function: sink.function, consumer: sink.consumer}
-		// Positions disambiguate only consumers that receive multiple Component
-		// children; single-child constructors remain insensitive to parameter moves.
-		if multiplicity[key] > 1 {
-			sink.consumer += " arg " + strconv.Itoa(observation.argument)
-		}
-		actual[sink]++
 	}
 
 	found := 0
@@ -607,43 +584,67 @@ func checkComponentInventory(t *testing.T, fset *token.FileSet, files []producti
 	}
 }
 
-func checkShimThresholdAssembly(t *testing.T, fset *token.FileSet, files []productionFile) {
+func checkShimMonitorAssembly(t *testing.T, fset *token.FileSet, files []productionFile) {
 	t.Helper()
-	mainFile := findProductionFile(t, files, "cmd/copilotd/main.go")
-	expected := map[string]int{
-		"forward.New":   9,
-		"wsforward.New": 7,
+	// The Component inventory checks the logger. Track the constructor result
+	// itself so two equivalent monitors (or a reassignment) cannot pass.
+	const constructor = "shim.NewMonitor"
+	var monitor *ast.Ident
+	calls := map[string]int{constructor: 0, "forward.New": 0, "wsforward.New": 0}
+	for _, file := range files {
+		inspectWithParents(file.syntax, func(node ast.Node, parents []ast.Node) {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return
+			}
+			name := callName(call.Fun)
+			if _, unqualified := call.Fun.(*ast.Ident); unqualified {
+				name = file.syntax.Name.Name + "." + name
+			}
+			if _, governed := calls[name]; !governed {
+				return
+			}
+			calls[name]++
+			if file.rel != "cmd/copilotd/main.go" || enclosingFunction(parents) != "newServeServer" {
+				t.Errorf("%s: %s must be called only in newServeServer", position(fset, call), name)
+				return
+			}
+			if name != constructor {
+				return
+			}
+			if len(call.Args) != 2 || !isSelector(call.Args[1], "cfg", "ShimHookOverrunThreshold") {
+				t.Errorf("%s: shim.NewMonitor requires the Component logger and cfg.ShimHookOverrunThreshold", position(fset, call))
+			}
+			assignment, ok := parents[len(parents)-1].(*ast.AssignStmt)
+			if ok && assignment.Tok == token.DEFINE && len(assignment.Lhs) == 1 {
+				monitor, _ = assignment.Lhs[0].(*ast.Ident)
+			}
+		})
 	}
-	found := make(map[string]int)
-	ast.Inspect(mainFile.syntax, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
+	if monitor == nil {
+		t.Fatal("newServeServer must bind the shim.NewMonitor result to a local variable")
+	}
+
+	uses := make(map[string]int)
+	mainFile := findProductionFile(t, files, "cmd/copilotd/main.go")
+	inspectWithParents(mainFile.syntax, func(node ast.Node, parents []ast.Node) {
+		id, ok := node.(*ast.Ident)
+		if !ok || id == monitor || !sameObject(id, monitor) {
+			return
+		}
+		call, _, ok := directCallArgument(id, parents)
 		if !ok {
-			return true
+			t.Errorf("%s: unexpected use of shared Shim monitor", position(fset, id))
+			return
 		}
-		consumer := callName(call.Fun)
-		argument, governed := expected[consumer]
-		if !governed {
-			return true
-		}
-		found[consumer]++
-		if len(call.Args) <= argument {
-			t.Errorf("%s: %s has no Hook overrun threshold argument %d", position(fset, call), consumer, argument)
-			return true
-		}
-		selection, ok := call.Args[argument].(*ast.SelectorExpr)
-		if !ok {
-			t.Errorf("%s: %s Hook overrun threshold must be cfg.ShimHookOverrunThreshold", position(fset, call.Args[argument]), consumer)
-			return true
-		}
-		cfg, cfgOK := selection.X.(*ast.Ident)
-		if !cfgOK || cfg.Name != "cfg" || selection.Sel.Name != "ShimHookOverrunThreshold" {
-			t.Errorf("%s: %s Hook overrun threshold must be cfg.ShimHookOverrunThreshold", position(fset, call.Args[argument]), consumer)
-		}
-		return true
+		uses[callName(call.Fun)]++
 	})
-	for consumer := range expected {
-		if found[consumer] != 1 {
-			t.Errorf("cmd/copilotd assembly has %d %s calls, want exactly one", found[consumer], consumer)
+	for name, count := range calls {
+		if count != 1 {
+			t.Errorf("production assembly has %d %s calls, want exactly one", count, name)
+		}
+		if name != constructor && uses[name] != 1 {
+			t.Errorf("%s must receive the shared Shim monitor", name)
 		}
 	}
 }
@@ -877,21 +878,6 @@ func enclosingFunction(parents []ast.Node) string {
 	return "<package>"
 }
 
-func enclosingConsumer(target *ast.CallExpr, parents []ast.Node) (string, int) {
-	for i := len(parents) - 1; i >= 0; i-- {
-		call, ok := parents[i].(*ast.CallExpr)
-		if !ok {
-			continue
-		}
-		for argumentIndex, argument := range call.Args {
-			if argument == target {
-				return callName(call.Fun), argumentIndex
-			}
-		}
-	}
-	return "local", -1
-}
-
 func callName(expr ast.Expr) string {
 	if pkg, name, ok := selector(expr); ok {
 		return pkg + "." + name
@@ -928,16 +914,17 @@ func sameObject(identifier, declaration *ast.Ident) bool {
 	return identifier.Name == declaration.Name
 }
 
-func directCallArgument(identifier *ast.Ident, parents []ast.Node) (*ast.CallExpr, int, bool) {
-	for i := len(parents) - 1; i >= 0; i-- {
-		call, ok := parents[i].(*ast.CallExpr)
-		if !ok {
-			continue
-		}
-		for argumentIndex, argument := range call.Args {
-			if argument == identifier {
-				return call, argumentIndex, true
-			}
+func directCallArgument(target ast.Expr, parents []ast.Node) (*ast.CallExpr, int, bool) {
+	if len(parents) == 0 {
+		return nil, 0, false
+	}
+	call, ok := parents[len(parents)-1].(*ast.CallExpr)
+	if !ok {
+		return nil, 0, false
+	}
+	for argumentIndex, argument := range call.Args {
+		if argument == target {
+			return call, argumentIndex, true
 		}
 	}
 	return nil, 0, false

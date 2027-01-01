@@ -23,6 +23,24 @@ func allShimsEnabled(rules map[string]string, sink usage.Sink) shim.Registry {
 	}, sink)
 }
 
+func TestRegistryEnabledNames(t *testing.T) {
+	registry := shimregistry.Canonical(config.ServeConfig{ShimUsageMeterEnabled: true}, nil)
+	if got := registry.EnabledNames(); got == nil || len(got) != 0 {
+		t.Fatalf("EnabledNames without a sink = %#v, want non-nil empty list", got)
+	}
+
+	registry = allShimsEnabled(nil, &memoryUsageSink{})
+	want := []string{"nop", "model-override", "usage-meter"}
+	names := registry.EnabledNames()
+	if !slices.Equal(names, want) {
+		t.Fatalf("EnabledNames = %q, want %q", names, want)
+	}
+	names[0] = "changed"
+	if got := registry.EnabledNames(); !slices.Equal(got, want) {
+		t.Errorf("EnabledNames after mutating previous result = %q, want %q", got, want)
+	}
+}
+
 func TestCanonicalRegistrationDefaults(t *testing.T) {
 	registry := shimregistry.Canonical(config.ServeConfig{}, &memoryUsageSink{})
 	if len(registry) != 3 {

@@ -46,7 +46,7 @@ func (*gatedProvider) Ready() bool { return true }
 
 func newAdmissionTestProxy(provider identity.Provider, metrics WsMetrics, options ...upstream.Option) *Proxy {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return New(newTestCaller(provider, logger, options...), time.Second, time.Second, 1<<20, nil, logger, logger, 0, metrics)
+	return New(newTestCaller(provider, logger, options...), time.Second, time.Second, 1<<20, nil, logger, nil, metrics)
 }
 
 // TestProxyShutdownRejectsLateUpgradesConcurrentlyWithLastAdmittedHandler hammers

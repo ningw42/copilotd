@@ -30,6 +30,18 @@ type Registration struct {
 // Registry is the canonical onion order, before projection onto an Endpoint.
 type Registry []Registration
 
+// EnabledNames returns a fresh, non-nil list in registry order, including
+// enabled registrations without any Endpoint bindings.
+func (r Registry) EnabledNames() []string {
+	names := make([]string, 0, len(r))
+	for _, row := range r {
+		if row.Enabled {
+			names = append(names, row.Name)
+		}
+	}
+	return names
+}
+
 // Plan is an immutable selection of factories for one mounted handler.
 type Plan struct{ factories []namedFactory }
 
