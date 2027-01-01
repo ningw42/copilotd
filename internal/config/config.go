@@ -129,16 +129,15 @@ type ServeConfig struct {
 	// MaxRequestBytes caps an inbound request body; an over-limit body yields 413.
 	MaxRequestBytes int64
 
-	// MaxBufferedResponseBytes caps an upstream response only when a buffered
-	// response shim is active; an over-limit body yields 502 before commit.
+	// MaxBufferedResponseBytes caps Catalog reads and inference responses
+	// requiring buffered observation; an over-limit body yields 502 before commit.
 	MaxBufferedResponseBytes int64
 
 	// AnthropicCatalogModelIDNormalizationEnabled controls the opt-in rewrite of
 	// dots in Anthropic-vendored Claude model IDs to hyphens.
 	AnthropicCatalogModelIDNormalizationEnabled bool
 
-	// ShimNopEnabled controls the canonical no-op shim. It is disabled by
-	// default, like the shim-defined default in the canonical registry.
+	// ShimNopEnabled reports the no-op Shim as enabled without installing hooks.
 	ShimNopEnabled bool
 
 	// ShimModelOverrideEnabled controls the opt-in, request-only Model override

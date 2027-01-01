@@ -13,14 +13,12 @@ import (
 	"github.com/ningw42/copilotd/internal/protocol/messages"
 	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/shim"
-	"github.com/ningw42/copilotd/internal/shimregistry"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
-// These assignments check the actual slots without constructing hooks.
-// Go rejects overlapping terms in the union, including aliases between
-// otherwise identical bindings. Exact shapes pin the closed D1 capabilities.
+// Go rejects overlapping union terms. Even Count Tokens and Chat must
+// have different result types, so their factories cannot be interchanged.
 type distinctHookTypes interface {
 	messages.Hooks | counttokens.Hooks | responses.HTTPHooks | responses.WSHooks | chatcompletions.Hooks | interactions.Hooks
 }
@@ -34,13 +32,20 @@ var (
 	_ func(sse.Frame)                                                     = sse.FrameObserver(nil)
 )
 
+// Pin the whole authoring surface, not just the presence of the required
+// fields. A raw fallback slot or Requested model observation on WebSocket
+// must break compilation, even if no canonical feature uses it.
 var (
-	_ func(context.Context) messages.Hooks        = shim.Registration{}.Messages
-	_ func(context.Context) counttokens.Hooks     = shim.Registration{}.CountTokens
-	_ func(context.Context) responses.HTTPHooks   = shim.Registration{}.ResponsesHTTP
-	_ func(context.Context) responses.WSHooks     = shim.Registration{}.ResponsesWS
-	_ func(context.Context) chatcompletions.Hooks = shim.Registration{}.ChatCompletions
-	_ func(context.Context) interactions.Hooks    = shim.Registration{}.Interactions
+	_ struct {
+		Name            string
+		Enabled         bool
+		Messages        func(context.Context) messages.Hooks
+		CountTokens     func(context.Context) counttokens.Hooks
+		ResponsesHTTP   func(context.Context) responses.HTTPHooks
+		ResponsesWS     func(context.Context) responses.WSHooks
+		ChatCompletions func(context.Context) chatcompletions.Hooks
+		Interactions    func(context.Context) interactions.Hooks
+	} = shim.Registration{}
 
 	_ struct {
 		RewriteRequestModel   func(string) (string, bool)
@@ -59,6 +64,20 @@ var (
 		RewriteCreationModel func(string) (string, bool)
 		ObserveCompletion    func(responses.Completion)
 	} = responses.WSHooks{}
+
+	_ struct {
+		ResponseID string
+		Model      string
+		Transport  usage.Transport
+		Usage      usage.AnthropicUsage
+	} = messages.Completion{}
+	_ struct {
+		ResponseID  string
+		Model       string
+		Transport   usage.Transport
+		Usage       usage.OpenAIUsage
+		ServiceTier *string
+	} = responses.Completion{}
 )
 
 func observeBufferedUnchanged(t *testing.T, chain *shim.Chain, body []byte) {
@@ -150,14 +169,26 @@ func TestEachHTTPBindingRunsOnlyItsOwnRewrite(t *testing.T) {
 	}
 }
 
+// The served daemon has just one rewriter. Exercise ordering of multiple
+// Interactions lookups at the Chain boundary, not via extra daemon features.
+func TestInteractionsRewriteInRegistrationOrder(t *testing.T) {
+	rewrite := func(name string) shim.Registration {
+		return shim.Registration{Name: name, Enabled: true, Interactions: func(context.Context) interactions.Hooks {
+			return interactions.Hooks{RewriteRequestModel: func(model string) (string, bool) { return model + "-" + name, true }}
+		}}
+	}
+	registry := shim.Registry{rewrite("outer"), rewrite("inner")}
+	chain := registry.BindHTTP(endpoint.GoogleInteractions()).NewChain(t.Context())
+	if got := chain.RunRequest([]byte(`{"model":"base"}`)); string(got) != `{"model":"base-outer-inner"}` {
+		t.Fatalf("upstream request = %s, want both rewrites in order", got)
+	}
+}
+
 func TestOrderedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
 	for _, outer := range []bool{true, false} {
 		var turns []usage.Turn
 		sink := recordFunc(func(turn usage.Turn) { turns = append(turns, turn) })
-		registry := shimregistry.Canonical(sink, map[string]string{"A": "B", "AA": "BB", "B": "C"})
-		for i := range registry {
-			registry[i].Enabled = true
-		}
+		registry := allShimsEnabled(map[string]string{"A": "B", "AA": "BB", "B": "C"}, sink)
 		var seen []string
 		probe := shim.Registration{Name: "probe", Enabled: true, ResponsesHTTP: func(context.Context) responses.HTTPHooks {
 			return responses.HTTPHooks{
@@ -202,12 +233,9 @@ func TestOrderedCreationRewritesReadCurrentMessageOnce(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// A second application of the override would also be visible.
-			registry := shimregistry.Canonical(nil, map[string]string{
+			registry := enabledModelOverrideRegistry(map[string]string{
 				"A": "B", "B": "twice", "probe-A": "after-both", "after-both": "twice", "probe-B": "twice",
 			})
-			for i := range registry {
-				registry[i].Enabled = registry[i].Name == "model-override"
-			}
 			var seen []string
 			probe := shim.Registration{Name: "probe", Enabled: true, ResponsesWS: func(context.Context) responses.WSHooks {
 				return responses.WSHooks{RewriteCreationModel: func(model string) (string, bool) {

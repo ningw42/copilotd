@@ -30,8 +30,13 @@ Endpoints can share a Route. Local probes and reports are not Endpoints.
 call** is an authenticated request to Copilot, not a public data refresh.
 
 **Shim**: An opt-in inference feature, distinct from HTTP middleware. A
-**registration** identifies the feature; an **instance** belongs to one HTTP
-request or WebSocket session.
+**registration** names one feature and its supported Endpoint bindings.
+
+**Endpoint binding**: The protocol-specific operations a Shim uses on one
+Endpoint. Responses HTTP and WebSocket have separate bindings.
+
+**Chain**: The ordered Shim **instances** for one eligible HTTP request or
+established WebSocket session. A Chain can be empty.
 
 **Decline by passthrough**: Leave uncertain input unchanged and continue.
 
@@ -56,8 +61,9 @@ handles its Guardian review.
 **Model override**: An operator-selected substitution in an inference request.
 _Avoid_: model alias (Catalog presentation).
 
-**Requested model**: The model in the upstream-bound HTTP request after Shims,
-not necessarily the client's original choice.
+**Requested model**: The model in the upstream-bound HTTP request after
+substitution, not necessarily the client's original choice. Unknown differs
+from an empty string. Unavailable for WebSocket Turns.
 
 **Reported model**: The model named in the upstream completion.
 

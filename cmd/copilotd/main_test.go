@@ -16,8 +16,8 @@ import (
 	"github.com/ningw42/copilotd/internal/cache"
 	"github.com/ningw42/copilotd/internal/catalog"
 	"github.com/ningw42/copilotd/internal/config"
-	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/logging"
+	"github.com/ningw42/copilotd/internal/shimregistry"
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 )
@@ -42,7 +42,7 @@ type discardUsageSink struct{}
 
 func (*discardUsageSink) Record(usage.Turn) {}
 
-func TestConfiguredShimRegistryFoldsTogglesAndLogsEnabledOrder(t *testing.T) {
+func TestLogShimChainReportsOnlyEnabledRegistrationsInOrder(t *testing.T) {
 	tests := []struct {
 		name            string
 		nopEnabled      bool
@@ -60,45 +60,16 @@ func TestConfiguredShimRegistryFoldsTogglesAndLogsEnabledOrder(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			registry := configuredShimRegistry(config.ServeConfig{
+			registry := shimregistry.Canonical(config.ServeConfig{
 				ShimNopEnabled:           tc.nopEnabled,
 				ShimModelOverrideEnabled: tc.overrideEnabled,
 				ShimUsageMeterEnabled:    tc.meterEnabled,
 			}, tc.sink)
-			if len(registry) != 3 || registry[0].Name != "nop" || registry[0].Enabled != tc.nopEnabled ||
-				registry[1].Name != "model-override" || registry[1].Enabled != tc.overrideEnabled ||
-				registry[2].Name != "usage-meter" || registry[2].Enabled != (tc.meterEnabled && tc.sink != nil) {
-				t.Fatalf("configured registry = %+v", registry)
-			}
-
 			var buf bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&buf, nil))
 			logShimChain(logger, registry)
 			if got := buf.String(); !strings.Contains(got, tc.wantLog) {
 				t.Errorf("startup log = %q, want %q", got, tc.wantLog)
-			}
-		})
-	}
-}
-
-func TestConfiguredShimRegistrySuppliesModelOverrides(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		enabled bool
-		want    string
-	}{
-		{name: "enabled", enabled: true, want: `{"model":"gpt-5.6-sol-fast"}`},
-		{name: "disabled with configured rules", want: `{"model":"gpt-5.6-sol"}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			registry := configuredShimRegistry(config.ServeConfig{
-				ShimModelOverrideEnabled: tc.enabled,
-				ModelOverrides:           map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast"},
-			}, nil)
-			chain := registry.BindHTTP(endpoint.AnthropicCountTokens()).NewChain(context.Background())
-			got := chain.RunRequest([]byte(`{"model":"gpt-5.6-sol"}`))
-			if string(got) != tc.want {
-				t.Errorf("RunRequest() = %q, want %q", got, tc.want)
 			}
 		})
 	}

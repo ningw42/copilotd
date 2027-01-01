@@ -385,14 +385,22 @@ func productionServeEdges() serveEdges {
 // serveInput is what runServeLifecycle serves besides its base logger.
 // Listener is optional: when nil the lifecycle binds Config.Addr itself. A
 // supplied listener belongs to the lifecycle from the call, which closes it on
-// every return that does not serve it. DecorateRegistry is test-only and
-// production leaves it nil: it receives the Shim registry built from Config and
-// returns the registry to serve.
+// every return that does not serve it.
 type serveInput struct {
-	Config           config.ServeConfig
-	Edges            serveEdges
-	Listener         net.Listener
-	DecorateRegistry func(shim.Registry) shim.Registry
+	Config   config.ServeConfig
+	Edges    serveEdges
+	Listener net.Listener
+	Probes   *shimProbes
+}
+
+// Only the served test harness implements this private interface. Each
+// probe uses one ordinary typed registration, never a registry builder.
+type shimProbe interface {
+	testRegistration() shim.Registration
+}
+
+type shimProbes struct {
+	outer, inner shimProbe
 }
 
 // serveOutcome classifies how one serve lifecycle ended. The kinds tell tests
@@ -541,9 +549,14 @@ func runServeLifecycle(ctx context.Context, base *slog.Logger, input serveInput)
 			return endUnserved(serveClean, nil)
 		}
 	}
-	registry := configuredShimRegistry(cfg, sink)
-	if input.DecorateRegistry != nil {
-		registry = input.DecorateRegistry(registry)
+	registry := shimregistry.Canonical(cfg, sink)
+	if probes := input.Probes; probes != nil {
+		if probes.outer != nil {
+			registry = append(shim.Registry{probes.outer.testRegistration()}, registry...)
+		}
+		if probes.inner != nil {
+			registry = append(registry, probes.inner.testRegistration())
+		}
 	}
 	logShimChain(logger, registry)
 	if ctx.Err() != nil {
@@ -705,21 +718,6 @@ func logCodexCatalogStaging(logger *slog.Logger, cfg config.ServeConfig) {
 	}
 	logger.Info("Codex reviewer is staged while the Codex catalog is disabled",
 		slog.String(logging.ReviewerKey, cfg.CodexAutoReviewModel))
-}
-
-func configuredShimRegistry(cfg config.ServeConfig, sink usage.Sink) shim.Registry {
-	registry := shimregistry.Canonical(sink, cfg.ModelOverrides)
-	for i := range registry {
-		switch registry[i].Name {
-		case "nop":
-			registry[i].Enabled = cfg.ShimNopEnabled
-		case "model-override":
-			registry[i].Enabled = cfg.ShimModelOverrideEnabled
-		case "usage-meter":
-			registry[i].Enabled = cfg.ShimUsageMeterEnabled && sink != nil
-		}
-	}
-	return registry
 }
 
 func logShimChain(logger *slog.Logger, registry shim.Registry) {

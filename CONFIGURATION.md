@@ -221,10 +221,10 @@ must be positive.
 
 ### `--max-buffered-response-bytes`
 
-Caps model-catalog responses and upstream responses inspected by a buffered
-hook; must be positive. When the Usage meter is enabled, non-SSE
-identity-encoded responses on Anthropic Messages and OpenAI Responses are
-buffered under this cap and return `502` if exceeded.
+Caps Catalog responses and buffered inference responses; must be positive.
+Only the Usage meter enables inference buffering: non-SSE,
+identity-encoded responses on Anthropic Messages and OpenAI Responses return
+`502` if over this limit, even if no Turn would qualify.
 
 ### `--anthropic-catalog-model-id-normalization-enabled`
 
@@ -236,14 +236,16 @@ create duplicate IDs.
 
 ### `--shim-nop-enabled`
 
-Enables the canonical no-op response shim.
+Includes `nop` in the startup log without installing any hooks or buffering
+responses. Enabled Shims are listed once, in order: `nop`, `model-override`,
+`usage-meter`.
 
 ### `--shim-model-override-enabled`
 
 Enables the opt-in, request-only Model override Shim using
 [`--model-overrides`](#--model-overrides)
-([ADR-0020](docs/adr/0020-request-only-model-overrides.md)). Inert when `false`
-or when the map is empty.
+([ADR-0020](docs/adr/0020-request-only-model-overrides.md)). An empty map
+leaves requests unchanged but the Shim still participates when enabled.
 
 ### `--model-overrides`
 
@@ -260,9 +262,9 @@ model-overrides = "gpt-5.6-sol=gpt-5.6-sol-fast"
   if Copilot rejects the target, its error is forwarded without retry or
   fallback.
 - **Scope**: rewrites only the top-level string `model` field on Anthropic
-  Messages and Count Tokens, OpenAI Responses (HTTP and WebSocket
-  `response.create`), OpenAI Chat Completions, and Google Interactions (skipped
-  when the request has a top-level `agent` field).
+  Messages and Count Tokens, OpenAI Responses (HTTP and WebSocket Text
+  `response.create` Messages), OpenAI Chat Completions, and all three Google
+  Interactions paths (skipped for any top-level `agent`, even `null`).
 - **Passthrough, not enforcement**: malformed payloads or missing/ambiguous
   `model` fields pass through unchanged. Catalogs, `/models`, and upstream
   responses are never altered. With usage metering enabled, HTTP `requested_model`
@@ -296,9 +298,11 @@ access via bind address, firewall, or reverse proxy.
   ([ADR-0022](docs/adr/0022-value-usage-at-report-time.md)).
 - **Forwarding & accuracy**: non-SSE identity-encoded responses on metered
   Endpoints are buffered under `--max-buffered-response-bytes` before
-  forwarding; SSE and WebSocket frames pass through verbatim. Observation is
-  asynchronous and best-effort — crashes, full queues, or downstream write
-  failures can cause recorded Turns to differ from delivered completions.
+  forwarding. The meter observes upstream completions before writing to the
+  client, without changing any response bytes. It never infers a Requested
+  model for WebSocket Turns. Persistence is asynchronous and best-effort:
+  crashes, full queues, or downstream write failures can cause recorded Turns
+  to differ from delivered completions.
 
 External read-only SQLite tools can inspect `anthropic_turn` and `openai_turn`
 directly:
@@ -340,7 +344,10 @@ last good snapshot and do not block readiness, inference, or native reports.
 
 Sets the global duration after which a still-running post-commit Shim hook logs
 an overrun warning (default `1s`; `0` disables monitoring; negative values are
-rejected). Monitoring observes only and never cancels or interrupts hooks.
+rejected). Timing includes protocol decoding, even when no Turn qualifies.
+Monitoring never cancels or interrupts hooks. The historical `*_transform`
+log labels do not imply response rewriting (see
+[ADR-0016](docs/adr/0016-observe-shim-hook-overruns-without-controlling-execution.md)).
 
 ### `--codex-catalog-enabled`
 

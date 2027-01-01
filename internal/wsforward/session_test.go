@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/ningw42/copilotd/internal/config"
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/identity"
 	"github.com/ningw42/copilotd/internal/logging"
@@ -122,7 +123,7 @@ func TestProxyPreservesResponsesMessagesWithChangingItemIDs(t *testing.T) {
 		{websocket.MessageText, `{"type":"response.output_item.done","output_index":0,"item":{"id":"id-done"}}`},
 		{websocket.MessageText, `{"type":"response.completed","response":{"output":[{"id":"id-terminal"}]}}`},
 	}
-	registry := shimregistry.Canonical(nil, nil)
+	registry := shimregistry.Canonical(config.ServeConfig{}, nil)
 	client, sessionDone, cleanup := startSessionWithRegistryAndMetrics(t, 1<<20, time.Second, registry, WsMetrics{SessionTerminal: observed}, func(conn *websocket.Conn) {
 		for _, msg := range messages {
 			if err := conn.Write(ctx, msg.kind, []byte(msg.data)); err != nil {

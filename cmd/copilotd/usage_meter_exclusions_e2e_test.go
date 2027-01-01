@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,7 +48,8 @@ func TestServeLifecycleUsageMeterExcludesCountTokensAndCatalogs(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 	codexEdge := newCodexReleaseEdge(t, usageMeterCodexTag, usageMeterCodexCommit, completeCodexModelsBytes(t, usageMeterCodexModel, "usage meter prompt"))
-	harness := startUsageMeterServeHarnessWithEdges(t, upstream.URL, discardLogger(t), func(cfg *config.ServeConfig) {
+	logs := newUsageReportLogs()
+	harness := startUsageMeterServeHarnessWithEdges(t, upstream.URL, newPhase4Logger(t, logs), func(cfg *config.ServeConfig) {
 		cfg.CodexCatalogEnabled = true
 		cfg.CodexCatalogRefreshInterval = time.Hour
 	}, nil, func(edges *serveEdges) {
@@ -68,7 +70,8 @@ func TestServeLifecycleUsageMeterExcludesCountTokensAndCatalogs(t *testing.T) {
 		t.Errorf("count_tokens = %d %q, want unchanged estimate payload", resp.StatusCode, body)
 	}
 
-	for _, path := range []string{"/models", "/anthropic/v1/models", "/openai/v1/models", "/openai/v1/models?client_version=fixture"} {
+	paths := []string{"/models", "/anthropic/v1/models", "/openai/v1/models", "/openai/v1/models?client_version=fixture"}
+	for _, path := range paths {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, harness.baseURL+path, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -124,6 +127,23 @@ func TestServeLifecycleUsageMeterExcludesCountTokensAndCatalogs(t *testing.T) {
 
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
+
+	// Count Tokens is an unmetered inference Endpoint; raw passthrough and
+	// Catalogs must not even construct a Chain.
+	snapshot := logs.String()
+	counts := phase4LogLinesContaining(snapshot, "msg=access", "request_id=excluded-count-tokens")
+	if len(counts) != 1 || !strings.Contains(counts[0], "hook_overruns=0") {
+		t.Errorf("want one Count Tokens access record with zero hook overruns, got %v", counts)
+	}
+	access := phase4LogLinesContaining(snapshot, "msg=access", "request_id=excluded-catalog")
+	if len(access) != len(paths) {
+		t.Fatalf("got %d catalog/raw access records, want %d", len(access), len(paths))
+	}
+	for _, line := range access {
+		if strings.Contains(line, "hook_overruns=") {
+			t.Errorf("unexpected Chain for non-inference request: %s", line)
+		}
+	}
 	for _, table := range []string{"openai_turn", "anthropic_turn"} {
 		if got := queryUsageCount(t, db, table, ""); got != 1 {
 			t.Errorf("%s rows = %d, want only the inference control and no excluded-route rows", table, got)

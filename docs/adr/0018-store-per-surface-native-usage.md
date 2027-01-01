@@ -6,8 +6,11 @@ Missing is not zero. A new count requires a forward migration, documented field
 semantics and a report compatibility review. Variable-length iteration data
 needs its own schema decision.
 
-The meter observes successful completions without changing delivery. Keep the
-post-override HTTP Requested model distinct from the Reported model. Only the
+Under [ADR-0021](0021-protocol-specific-shim-contracts.md), protocol adapters
+interpret buffered and streaming usage. The meter observes owned completion
+evidence before delivery, not raw payloads. It submits Turns without waiting
+for a write to succeed. Keep the post-override HTTP Requested model distinct
+from the Reported model; WebSocket has no Requested model. Only the
 completed Response can establish an OpenAI service tier, not a request or
 model suffix ([#247](https://github.com/ningw42/copilotd/issues/247)).
 

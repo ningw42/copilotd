@@ -12,7 +12,7 @@ import (
 	"github.com/ningw42/copilotd/internal/requestsummary"
 )
 
-type factory[H any] func(context.Context) H
+type factory[H any] = func(context.Context) H
 
 // Registration is one feature in onion order. Each non-nil factory builds
 // one instance at request or established session time, never at mount.
