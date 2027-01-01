@@ -618,8 +618,8 @@ func finalizeServe(result serveResult, usageStore *sqlitestore.Store, timeout ti
 // newServeServer assembles the serving graph over the lifecycle's resolved
 // dependencies and mounts one built handler per Endpoint plus the Usage report
 // handler for reportQuery. The upstream caller is shared by the HTTP and
-// WebSocket forwarders and both Catalogs; both forwarders serve the Shim
-// registry. Each per-kind mount helper binds one Endpoint to both its mount
+// WebSocket forwarders and both Catalogs; both forwarders share the Shim
+// registry and monitor. Each per-kind mount helper binds one Endpoint to its mount
 // and its handler, so a registration line names its contract once and cannot
 // pair it with another contract's handler.
 func newServeServer(cfg config.ServeConfig, base *slog.Logger, mgr *identity.Manager, imp *impersonation.Set, codexModels *cache.Value[[]byte], cacheRegistry *cache.Registry, registry shim.Registry, reportQuery reporthttp.QueryFunc) *server.Server {
@@ -639,12 +639,13 @@ func newServeServer(cfg config.ServeConfig, base *slog.Logger, mgr *identity.Man
 	}
 
 	caller := upstream.New(mgr, cfg.ResponseHeaderTimeout, cfg.OutboundTimeout, cfg.MaxBufferedResponseBytes, logging.ForComponent(base, "internal/upstream"))
+	shimMonitor := shim.NewMonitor(logging.ForComponent(base, "internal/shim"), cfg.ShimHookOverrunThreshold)
 	fwd := forward.New(caller, cfg.OutboundTimeout, cfg.WriteTimeout, cfg.StreamIdleTimeout, cfg.StreamKeepaliveInterval, cfg.MaxRequestBytes, registry,
-		logging.ForComponent(base, "internal/sse"), logging.ForComponent(base, "internal/shim"), cfg.ShimHookOverrunThreshold)
+		logging.ForComponent(base, "internal/sse"), shimMonitor)
 	wsAccepts := server.NewWsAcceptCounter()
 	wsTerminals := server.NewWsSessionTerminalCounter()
 	wsProxy := wsforward.New(caller, cfg.WebSocketHandshakeTimeout, cfg.WriteTimeout, cfg.MaxRequestBytes, registry,
-		logging.ForComponent(base, "internal/wsforward"), logging.ForComponent(base, "internal/shim"), cfg.ShimHookOverrunThreshold, wsforward.WsMetrics{
+		logging.ForComponent(base, "internal/wsforward"), shimMonitor, wsforward.WsMetrics{
 			Accept:          wsAccepts,
 			SessionTerminal: wsTerminals,
 		})
@@ -721,13 +722,7 @@ func logCodexCatalogStaging(logger *slog.Logger, cfg config.ServeConfig) {
 }
 
 func logShimChain(logger *slog.Logger, registry shim.Registry) {
-	enabled := make([]string, 0, len(registry))
-	for _, registration := range registry {
-		if registration.Enabled {
-			enabled = append(enabled, registration.Name)
-		}
-	}
-	logger.Info("configured shim chain", slog.Any(logging.EnabledShimsKey, enabled))
+	logger.Info("configured shim chain", slog.Any(logging.EnabledShimsKey, registry.EnabledNames()))
 }
 
 // buildServeProvider assembles the real credential Provider and live

@@ -154,7 +154,7 @@ func TestProxyDoesNotConstructChainWhenDownstreamAcceptFails(t *testing.T) {
 	}}}
 	logger := slog.New(slog.DiscardHandler)
 	observed := &recordingWsMetrics{}
-	proxy := New(newTestCaller(provider, logger), time.Second, time.Second, 1<<20, registry, logger, logger, 0, WsMetrics{Accept: observed, SessionTerminal: observed})
+	proxy := New(newTestCaller(provider, logger), time.Second, time.Second, 1<<20, registry, logger, nil, WsMetrics{Accept: observed, SessionTerminal: observed})
 	t.Cleanup(func() { shutdownPreupgradeTestProxy(t, proxy) })
 	ctx, summary := requestsummary.Begin(t.Context(), telemetryStreamObserver{})
 	// ResponseRecorder cannot be hijacked: the upstream socket is open, but
@@ -319,8 +319,7 @@ func TestProxyObservesOnePreUpgradeAcceptOutcome(t *testing.T) {
 				1<<20,
 				nil,
 				logger,
-				logger,
-				0,
+				nil,
 				WsMetrics{Accept: observed, SessionTerminal: observed},
 			)
 			t.Cleanup(func() {
@@ -463,7 +462,7 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 		t.Fatal(err)
 	}
 	proxyLogger := logging.ForComponent(base, "internal/wsforward")
-	shimLogger := logging.ForComponent(base, "internal/shim")
+	monitor := shim.NewMonitor(logging.ForComponent(base, "internal/shim"), 375*time.Millisecond, shim.WithClock(clock))
 	provider := identity.NewStatic(identity.Credential{BaseURL: upstream.URL, Token: "private-copilot-token"}, true)
 	registry := wsRegistry("observed-bidirectional", func(context.Context) responses.WSHooks {
 		return responses.WSHooks{
@@ -475,7 +474,7 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 		}
 	})
 	proxy := New(newTestCaller(provider, proxyLogger), time.Second, time.Second, 1<<20,
-		registry, proxyLogger, shimLogger, 375*time.Millisecond, WsMetrics{}, WithShimMonitorClock(clock))
+		registry, proxyLogger, monitor, WsMetrics{})
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -810,8 +809,7 @@ func startTelemetrySessionWithRegistry(t *testing.T, logger *slog.Logger, observ
 		maxMessageBytes,
 		registry,
 		logger,
-		logger,
-		0,
+		nil,
 		WsMetrics{Accept: observed, SessionTerminal: observed},
 	)
 	handlerDone := make(chan struct{})

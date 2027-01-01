@@ -34,7 +34,7 @@ import (
 // Forwarder forwards inbound Surface endpoint requests upstream. Its dependencies
 // are injected so it stays Copilot-agnostic and unit-testable: the shared
 // upstream Caller, the per-request context deadline, the inbound body cap, the
-// ordered shim registry, and the internal/sse-owned pump logger.
+// ordered Shim registry, the shared monitor and the internal/sse-owned pump logger.
 type Forwarder struct {
 	caller                  *upstream.Caller
 	outboundTimeout         time.Duration
@@ -44,50 +44,29 @@ type Forwarder struct {
 	clock                   sse.Clock
 	fallbacks               *sse.FallbackCounter
 	// sseLogger belongs to internal/sse, the only package that emits through it.
-	sseLogger                *slog.Logger
-	shimLogger               *slog.Logger
-	shimHookOverrunThreshold time.Duration
-	shimMonitorOptions       []shim.MonitorOption
-	shimMonitor              *shim.Monitor
-	suppressedShimErrors     *sse.SuppressedShimErrorCounter
-	maxRequestBytes          int64
-	registry                 shim.Registry
-}
-
-// Option configures an optional Forwarder dependency.
-type Option func(*Forwarder)
-
-// WithShimMonitorClock replaces only the Hook overrun monitor's clock. It is a
-// deterministic transport-test seam; production uses shim's monotonic clock.
-func WithShimMonitorClock(clock shim.Clock) Option {
-	return func(f *Forwarder) {
-		f.shimMonitorOptions = append(f.shimMonitorOptions, shim.WithClock(clock))
-	}
+	sseLogger            *slog.Logger
+	shimMonitor          *shim.Monitor
+	suppressedShimErrors *sse.SuppressedShimErrorCounter
+	maxRequestBytes      int64
+	registry             shim.Registry
 }
 
 // New builds a Forwarder from its injected dependencies.
-func New(caller *upstream.Caller, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, maxRequestBytes int64, registry shim.Registry, sseLogger, shimLogger *slog.Logger, hookOverrunThreshold time.Duration, options ...Option) *Forwarder {
-	registry = append(shim.Registry(nil), registry...)
-	f := &Forwarder{
-		caller:                   caller,
-		outboundTimeout:          outboundTimeout,
-		writeTimeout:             writeTimeout,
-		streamIdleTimeout:        streamIdleTimeout,
-		streamKeepaliveInterval:  streamKeepaliveInterval,
-		clock:                    sse.RealClock{},
-		fallbacks:                sse.NewFallbackCounter(),
-		sseLogger:                sseLogger,
-		shimLogger:               shimLogger,
-		shimHookOverrunThreshold: hookOverrunThreshold,
-		suppressedShimErrors:     sse.NewSuppressedShimErrorCounter(),
-		maxRequestBytes:          maxRequestBytes,
-		registry:                 registry,
+func New(caller *upstream.Caller, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, maxRequestBytes int64, registry shim.Registry, sseLogger *slog.Logger, shimMonitor *shim.Monitor) *Forwarder {
+	return &Forwarder{
+		caller:                  caller,
+		outboundTimeout:         outboundTimeout,
+		writeTimeout:            writeTimeout,
+		streamIdleTimeout:       streamIdleTimeout,
+		streamKeepaliveInterval: streamKeepaliveInterval,
+		clock:                   sse.RealClock{},
+		fallbacks:               sse.NewFallbackCounter(),
+		sseLogger:               sseLogger,
+		shimMonitor:             shimMonitor,
+		suppressedShimErrors:    sse.NewSuppressedShimErrorCounter(),
+		maxRequestBytes:         maxRequestBytes,
+		registry:                append(shim.Registry(nil), registry...),
 	}
-	for _, configure := range options {
-		configure(f)
-	}
-	f.shimMonitor = shim.NewMonitor(f.shimLogger, f.shimHookOverrunThreshold, f.shimMonitorOptions...)
-	return f
 }
 
 // SuppressedShimErrorCount reports stream shim panics hidden from the wire by

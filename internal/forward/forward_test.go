@@ -33,20 +33,20 @@ import (
 	upstreampolicy "github.com/ningw42/copilotd/internal/upstream"
 )
 
-func newTestForwarder(provider identity.Provider, responseHeaderTimeout, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, maxRequestBytes, maxBufferedResponseBytes int64, registry shim.Registry, options ...Option) *Forwarder {
+func newTestForwarder(provider identity.Provider, responseHeaderTimeout, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, maxRequestBytes, maxBufferedResponseBytes int64, registry shim.Registry) *Forwarder {
 	logger := slog.Default()
 	caller := upstreampolicy.New(provider, responseHeaderTimeout, outboundTimeout, maxBufferedResponseBytes, logger)
-	return New(caller, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval, maxRequestBytes, registry, logger, logger, 0, options...)
+	return New(caller, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval, maxRequestBytes, registry, logger, nil)
 }
 
 // newStubForwarder builds a Forwarder whose upstream calls run on transport.
-func newStubForwarder(provider identity.Provider, transport http.RoundTripper, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, maxRequestBytes, maxBufferedResponseBytes int64, registry shim.Registry, options ...Option) *Forwarder {
-	return newStubForwarderWithLogger(provider, transport, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval, maxRequestBytes, maxBufferedResponseBytes, slog.Default(), registry, options...)
+func newStubForwarder(provider identity.Provider, transport http.RoundTripper, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, maxRequestBytes, maxBufferedResponseBytes int64, registry shim.Registry) *Forwarder {
+	return newStubForwarderWithLogger(provider, transport, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval, maxRequestBytes, maxBufferedResponseBytes, slog.Default(), registry)
 }
 
-func newStubForwarderWithLogger(provider identity.Provider, transport http.RoundTripper, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, maxRequestBytes, maxBufferedResponseBytes int64, logger *slog.Logger, registry shim.Registry, options ...Option) *Forwarder {
+func newStubForwarderWithLogger(provider identity.Provider, transport http.RoundTripper, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval time.Duration, maxRequestBytes, maxBufferedResponseBytes int64, logger *slog.Logger, registry shim.Registry) *Forwarder {
 	caller := newStubCaller(provider, transport, outboundTimeout, maxBufferedResponseBytes, logger)
-	return New(caller, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval, maxRequestBytes, registry, logger, logger, 0, options...)
+	return New(caller, outboundTimeout, writeTimeout, streamIdleTimeout, streamKeepaliveInterval, maxRequestBytes, registry, logger, nil)
 }
 
 // newStubCaller builds a Caller whose calls run on transport. The replacement
@@ -58,7 +58,7 @@ func newStubCaller(provider identity.Provider, transport http.RoundTripper, outb
 func newMonitoredTestForwarder(provider identity.Provider, transport http.RoundTripper, logger *slog.Logger, registry shim.Registry, threshold time.Duration, clock shim.Clock) *Forwarder {
 	caller := newStubCaller(provider, transport, time.Second, 1<<20, logger)
 	return New(caller, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, registry,
-		logger, logger, threshold, WithShimMonitorClock(clock))
+		logger, shim.NewMonitor(logger, threshold, shim.WithClock(clock)))
 }
 
 func modelOverrideRegistry() shim.Registry {
@@ -457,7 +457,7 @@ func TestForwardBufferedResponseOverCapRendersBeforeCommit(t *testing.T) {
 	provider := readyStub("https://upstream.invalid")
 	caller := newStubCaller(provider, transport, time.Second, 8, slog.Default())
 	// The inference path must use the cap owned by the shared Caller.
-	f := New(caller, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, registry, slog.Default(), slog.Default(), 0)
+	f := New(caller, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, registry, slog.Default(), nil)
 	rec := newDeadlineRecorder()
 
 	f.Handler(endpoint.OpenAIResponsesHTTP())(rec, httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{}`)))
@@ -964,9 +964,9 @@ func TestForwardUsesConfiguredHookOverrunThresholdAndCorrelatedContext(t *testin
 	}
 	provider := readyStub("https://upstream.invalid")
 	caller := newStubCaller(provider, transport, time.Second, 1<<20, logging.ForComponent(base, "internal/upstream"))
-	shimLogger := logging.ForComponent(base, "internal/shim")
+	monitor := shim.NewMonitor(logging.ForComponent(base, "internal/shim"), threshold, shim.WithClock(clock))
 	forwarder := New(caller, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, registry,
-		logging.ForComponent(base, "internal/sse"), shimLogger, threshold, WithShimMonitorClock(clock))
+		logging.ForComponent(base, "internal/sse"), monitor)
 
 	req := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
 	requestCtx := logging.WithRequestID(req.Context(), requestID)

@@ -497,7 +497,7 @@ func TestProxyLogsRelayedHandshakeRejectionOnlyInCorrelatedAccessRecord(t *testi
 			observed := &recordingWsMetrics{}
 			proxy := New(newTestCaller(provider, logging.ForComponent(base, "internal/upstream")),
 				time.Second, time.Second, 1<<20, nil,
-				logging.ForComponent(base, "internal/wsforward"), logging.ForComponent(base, "internal/shim"), 0,
+				logging.ForComponent(base, "internal/wsforward"), nil,
 				WsMetrics{Accept: observed, SessionTerminal: observed})
 			t.Cleanup(func() { shutdownPreupgradeTestProxy(t, proxy) })
 
@@ -606,7 +606,7 @@ func serveUpgradeAgainst(t *testing.T, baseURL string, dialTimeout time.Duration
 	provider := identity.NewStatic(identity.Credential{BaseURL: baseURL, Token: "copilot-token"}, true)
 	observed := &recordingWsMetrics{}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	proxy := New(newTestCaller(provider, logger, options...), dialTimeout, time.Second, 1<<20, nil, logger, logger, 0,
+	proxy := New(newTestCaller(provider, logger, options...), dialTimeout, time.Second, 1<<20, nil, logger, nil,
 		WsMetrics{Accept: observed, SessionTerminal: observed})
 	t.Cleanup(func() { shutdownPreupgradeTestProxy(t, proxy) })
 
@@ -717,7 +717,7 @@ func rawHandshakeUpstream(t *testing.T, raw string) *httptest.Server {
 }
 
 func newPreupgradeTestProxy(provider identity.Provider, dialTimeout time.Duration, logger *slog.Logger, options ...upstream.Option) *Proxy {
-	return New(newTestCaller(provider, logger, options...), dialTimeout, time.Second, 1<<20, nil, logger, logger, 0, WsMetrics{})
+	return New(newTestCaller(provider, logger, options...), dialTimeout, time.Second, 1<<20, nil, logger, nil, WsMetrics{})
 }
 
 func shutdownPreupgradeTestProxy(t *testing.T, proxy *Proxy) {

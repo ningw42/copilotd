@@ -25,17 +25,14 @@ import (
 // Proxy owns the upstream dial and both message pumps for Responses WebSocket
 // sessions.
 type Proxy struct {
-	caller                   *upstream.Caller
-	dialTimeout              time.Duration
-	writeTimeout             time.Duration
-	maxMessageBytes          int64
-	logger                   *slog.Logger
-	shimLogger               *slog.Logger
-	shimHookOverrunThreshold time.Duration
-	shimMonitorOptions       []shim.MonitorOption
-	shimMonitor              *shim.Monitor
-	metrics                  WsMetrics
-	registry                 shim.Registry
+	caller          *upstream.Caller
+	dialTimeout     time.Duration
+	writeTimeout    time.Duration
+	maxMessageBytes int64
+	logger          *slog.Logger
+	shimMonitor     *shim.Monitor
+	metrics         WsMetrics
+	registry        shim.Registry
 
 	baseCtx     context.Context
 	cancel      context.CancelFunc
@@ -106,44 +103,27 @@ func (w *capturingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) 
 	return conn, readWriter, err
 }
 
-// Option configures an optional Proxy dependency.
-type Option func(*Proxy)
-
-// WithShimMonitorClock replaces only the Hook overrun monitor's clock. It is a
-// deterministic transport-test seam; production uses shim's monotonic clock.
-func WithShimMonitorClock(clock shim.Clock) Option {
-	return func(p *Proxy) {
-		p.shimMonitorOptions = append(p.shimMonitorOptions, shim.WithClock(clock))
-	}
-}
-
 // New returns a WebSocket Proxy with an independently cancellable session
 // context. It dials with caller's handshake client, which refuses redirects so
 // a 3xx is Copilot's final non-101 answer and is relayed rather than followed.
-func New(caller *upstream.Caller, dialTimeout, writeTimeout time.Duration, maxMessageBytes int64, registry shim.Registry, logger, shimLogger *slog.Logger, hookOverrunThreshold time.Duration, metrics WsMetrics, options ...Option) *Proxy {
+func New(caller *upstream.Caller, dialTimeout, writeTimeout time.Duration, maxMessageBytes int64, registry shim.Registry, logger *slog.Logger, shimMonitor *shim.Monitor, metrics WsMetrics) *Proxy {
 	baseCtx, cancel := context.WithCancel(context.Background())
 	drainCtx, cancelDrain := context.WithCancel(context.Background())
-	proxy := &Proxy{
-		caller:                   caller,
-		dialTimeout:              dialTimeout,
-		writeTimeout:             writeTimeout,
-		maxMessageBytes:          maxMessageBytes,
-		logger:                   logger,
-		shimLogger:               shimLogger,
-		shimHookOverrunThreshold: hookOverrunThreshold,
-		metrics:                  metrics,
-		registry:                 append(shim.Registry(nil), registry...),
-		baseCtx:                  baseCtx,
-		cancel:                   cancel,
-		drainCtx:                 drainCtx,
-		cancelDrain:              cancelDrain,
-		sessions:                 make(map[*activeSession]struct{}),
+	return &Proxy{
+		caller:          caller,
+		dialTimeout:     dialTimeout,
+		writeTimeout:    writeTimeout,
+		maxMessageBytes: maxMessageBytes,
+		logger:          logger,
+		shimMonitor:     shimMonitor,
+		metrics:         metrics,
+		registry:        append(shim.Registry(nil), registry...),
+		baseCtx:         baseCtx,
+		cancel:          cancel,
+		drainCtx:        drainCtx,
+		cancelDrain:     cancelDrain,
+		sessions:        make(map[*activeSession]struct{}),
 	}
-	for _, configure := range options {
-		configure(proxy)
-	}
-	proxy.shimMonitor = shim.NewMonitor(proxy.shimLogger, proxy.shimHookOverrunThreshold, proxy.shimMonitorOptions...)
-	return proxy
 }
 
 // Handler returns the WebSocket forwarding handler for one endpoint contract.
