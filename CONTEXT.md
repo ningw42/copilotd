@@ -18,16 +18,24 @@ _Avoid_: healthy (liveness).
 
 ## Forwarding
 
-**Surface**: The inbound API dialect, not the model vendor. Chat Completions
-and Responses share the OpenAI Surface.
+**Surface**: The inbound API family whose Endpoints share conventions such
+as authentication and HTTP error shapes. It does not identify a model vendor.
+
+**Protocol**: The rules for one operation’s requests, responses, lifecycle and
+native usage fields. Responses and Chat Completions are distinct Protocols on
+the same OpenAI Surface.
+
+**Transport**: How an inference response is delivered. Buffered HTTP, SSE and
+WebSocket are three Transports for the same Responses Protocol.
 
 **Route**: An exact upstream path, not the incoming URL.
 
 **Endpoint**: An inbound operation paired with an upstream dependency. Several
 Endpoints can share a Route. Local probes and reports are not Endpoints.
 
-**Forwarder**: The transport that relays requests and responses. An **upstream
-call** is an authenticated request to Copilot, not a public data refresh.
+**Forwarder**: The part of copilotd that relays requests and responses. An
+**upstream call** is an authenticated request to Copilot, not a public data
+refresh.
 
 **Shim**: An opt-in inference feature, distinct from HTTP middleware. A
 **registration** names one feature and its supported Endpoint bindings.
@@ -67,8 +75,13 @@ from an empty string. Unavailable for WebSocket Turns.
 
 **Reported model**: The model named in the upstream completion.
 
-**Pricing model**: The original-provider/model pair used to value a Reported
-model, independent of the forwarding target.
+**Model vendor**: The organization Copilot names in a model’s `vendor` field.
+This is Catalog metadata, not an observation about a Turn.
+_Avoid_: unqualified “provider” for model identity.
+
+**Pricing model**: The original-provider/model pair matched to a Reported
+model for valuation. The original provider identifies whose rates to use,
+not who served the Turn.
 
 ## Usage
 
