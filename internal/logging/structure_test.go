@@ -392,11 +392,15 @@ func checkGovernedImportNames(t *testing.T, fset *token.FileSet, file production
 			required = "logging"
 		case "github.com/ningw42/copilotd/internal/shim":
 			required = "shim"
+		case "github.com/ningw42/copilotd/internal/forward":
+			required = "forward"
+		case "github.com/ningw42/copilotd/internal/wsforward":
+			required = "wsforward"
 		default:
 			continue
 		}
 		if imported.Name.Name != required {
-			t.Errorf("%s: %s must be imported as %s so slog structure is checkable syntactically", position(fset, imported), path, required)
+			t.Errorf("%s: %s must be imported as %s for logging structure and monitor assembly checks", position(fset, imported), path, required)
 		}
 	}
 }
@@ -594,6 +598,9 @@ func checkShimMonitorAssembly(t *testing.T, fset *token.FileSet, files []product
 				return
 			}
 			name := callName(call.Fun)
+			if _, unqualified := call.Fun.(*ast.Ident); unqualified {
+				name = file.syntax.Name.Name + "." + name
+			}
 			if _, governed := calls[name]; !governed {
 				return
 			}
@@ -908,15 +915,16 @@ func sameObject(identifier, declaration *ast.Ident) bool {
 }
 
 func directCallArgument(target ast.Expr, parents []ast.Node) (*ast.CallExpr, int, bool) {
-	for i := len(parents) - 1; i >= 0; i-- {
-		call, ok := parents[i].(*ast.CallExpr)
-		if !ok {
-			continue
-		}
-		for argumentIndex, argument := range call.Args {
-			if argument == target {
-				return call, argumentIndex, true
-			}
+	if len(parents) == 0 {
+		return nil, 0, false
+	}
+	call, ok := parents[len(parents)-1].(*ast.CallExpr)
+	if !ok {
+		return nil, 0, false
+	}
+	for argumentIndex, argument := range call.Args {
+		if argument == target {
+			return call, argumentIndex, true
 		}
 	}
 	return nil, 0, false
