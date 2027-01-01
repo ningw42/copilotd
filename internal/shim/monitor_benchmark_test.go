@@ -8,29 +8,15 @@ import (
 	"time"
 
 	"github.com/ningw42/copilotd/internal/endpoint"
-	"github.com/ningw42/copilotd/internal/shim/shimtest"
-	"github.com/ningw42/copilotd/internal/sse"
 )
 
-type benchmarkPostCommitHooks struct{}
-
-func (benchmarkPostCommitHooks) TransformEvent(_ context.Context, frame sse.Frame) []sse.Frame {
-	return []sse.Frame{frame}
-}
-
-func (benchmarkPostCommitHooks) Finalize(context.Context) []sse.Frame { return nil }
-
-var (
-	benchmarkFrames  []sse.Frame
-	benchmarkPayload []byte
-)
+var benchmarkPayload []byte
 
 func BenchmarkHookMonitoring(b *testing.B) {
 	ctx := context.Background()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	newProbe := func(context.Context) any { return benchmarkPostCommitHooks{} }
 	registry := Registry{
-		shimtest.HTTP("benchmark", newProbe, endpoint.OpenAIResponsesHTTP()),
+		responsesCompletionProbe("benchmark", func() {}),
 		wsProbe("ws-benchmark", func(string) {}),
 	}
 
@@ -44,11 +30,12 @@ func BenchmarkHookMonitoring(b *testing.B) {
 		b.Run("sse_event_transform/"+monitoring.name, func(b *testing.B) {
 			chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 			adapter := chain.StreamAdapter(ctx, NewMonitor(logger, monitoring.threshold))
-			frame := sse.Frame{Type: "response.output_text.delta", Raw: []byte("event: response.output_text.delta\ndata: {}\n\n")}
+			// A delta exercises the monitored adapter without a completion callback.
+			frame := SSEEvent(b, "response.output_text.delta", "{}")
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				benchmarkFrames = adapter.Transform(ctx, frame)
+				adapter(frame)
 			}
 		})
 

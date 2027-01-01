@@ -11,11 +11,8 @@ import (
 	"time"
 
 	"github.com/ningw42/copilotd/internal/config"
-	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/protocol/interactions"
 	"github.com/ningw42/copilotd/internal/shim"
-	"github.com/ningw42/copilotd/internal/shim/shimtest"
-	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage/report"
 )
 
@@ -335,46 +332,8 @@ func TestForegroundOnlyRequests(t *testing.T) {
 	}
 }
 
-// The inner probe holds a terminal for Finalize. Both probes mark hook order
-// on the wire, including the outer transform of the released terminal.
-type interactionProbe struct {
-	name    string
-	release <-chan struct{}
-	held    []sse.Frame
-}
-
-var (
-	_ shim.EventTransformer = (*interactionProbe)(nil)
-	_ shim.StreamFinalizer  = (*interactionProbe)(nil)
-)
-
-func (p *interactionProbe) waitForRelease(ctx context.Context) {
-	select {
-	case <-p.release:
-	case <-ctx.Done():
-	}
-}
-
-func (p *interactionProbe) TransformEvent(ctx context.Context, frame sse.Frame) []sse.Frame {
-	frame.Raw = append([]byte(": transform "+p.name+"\n"), frame.Raw...)
-	if p.name == "outer" {
-		return []sse.Frame{frame}
-	}
-	p.waitForRelease(ctx)
-	p.held = []sse.Frame{frame}
-	return nil
-}
-
-func (p *interactionProbe) Finalize(ctx context.Context) []sse.Frame {
-	if len(p.held) == 0 {
-		return nil
-	}
-	p.waitForRelease(ctx)
-	p.held[0].Raw = append([]byte(": finalize "+p.name+"\n"), p.held[0].Raw...)
-	return p.held
-}
-
 func TestGoogleInteractionsShims(t *testing.T) {
+	const trailer = "event: done\r\ndata: [DONE]\r\n\r\n"
 	const terminal = "event: interaction.completed\ndata: " + `{"event_type":"interaction.completed","interaction":{"status":"completed"}}` + "\n\n"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Values("X-Goog-Api-Key") != nil {
@@ -383,33 +342,25 @@ func TestGoogleInteractionsShims(t *testing.T) {
 		checkGoogleRequestBody(t, r, `{"model":"base-outer-inner"}`)
 		if r.Header.Get("Accept") == "text/event-stream" {
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, terminal)
+			_, _ = io.WriteString(w, terminal+trailer)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	t.Cleanup(upstream.Close)
-	release := make(chan struct{}, 1)
-	defer close(release)
 	rewrite := func(name string) shim.Registration {
 		return shim.Registration{Name: "rewrite-" + name, Enabled: true, Interactions: func(context.Context) interactions.Hooks {
 			return interactions.Hooks{RewriteRequestModel: func(model string) (string, bool) { return model + "-" + name, true }}
 		}}
 	}
-	probe := func(name string) shim.Registration {
-		return shimtest.HTTP(name, func(context.Context) any {
-			return &interactionProbe{name: name, release: release}
-		}, endpoint.GoogleInteractions())
-	}
 	cfg := lifecycleConfig("fixture-oauth")
-	cfg.ShimHookOverrunThreshold = 100 * time.Millisecond
 	logs := newUsageReportLogs()
 	base := startServedLifecycle(t, newPhase4Logger(t, logs), serveInput{
 		Config: cfg,
 		Edges:  exchangeServeEdges(newPhase4ExchangeStub(t, upstream.URL)),
 		DecorateRegistry: func(registry shim.Registry) shim.Registry {
-			return append(registry, rewrite("outer"), rewrite("inner"), probe("outer"), probe("inner"))
+			return append(registry, rewrite("outer"), rewrite("inner"))
 		},
 	})
 	resp, body := doPhase4Request(t, nil, "POST", base+googleBeta, strings.NewReader(`{"model":"base"}`), func(r *http.Request) {
@@ -425,30 +376,14 @@ func TestGoogleInteractionsShims(t *testing.T) {
 		t.Errorf("background with model replacement: got %d %s", resp.StatusCode, body)
 	}
 
-	// Release each held hook only after its watchdog publishes the crossing.
-	done := make(chan struct{})
-	var err error
-	go func() {
-		defer close(done)
-		resp, body, err = performPhase4Request(nil, "POST", base+googleQuota, strings.NewReader(`{"model":"base"}`), func(r *http.Request) {
-			r.Header.Set("Authorization", "Bearer "+testAPIKey)
-			r.Header.Set("Accept", "text/event-stream")
-		})
-	}()
-	for _, hook := range []string{"event_transform", "stream_finalize"} {
-		logs.await(t, `msg="shim hook overrun"`, "shim=inner", "hook="+hook, "hook_state=in_flight", "surface=google")
-		release <- struct{}{}
-		logs.await(t, `msg="shim hook overrun"`, "shim=inner", "hook="+hook, "hook_state=returned", "surface=google")
+	resp, body = doPhase4Request(t, nil, "POST", base+googleQuota, strings.NewReader(`{"model":"base"}`), func(r *http.Request) {
+		r.Header.Set("Authorization", "Bearer "+testAPIKey)
+		r.Header.Set("Accept", "text/event-stream")
+	})
+	if resp.StatusCode != 200 || string(body) != terminal+trailer {
+		t.Errorf("Interactions terminal or trailer changed: %d %v %s", resp.StatusCode, resp.Header, body)
 	}
-	<-done
-	if err != nil {
-		t.Fatal(err)
-	}
-	const want = ": transform outer\n: finalize inner\n: transform inner\n" + terminal
-	if resp.StatusCode != 200 || string(body) != want {
-		t.Errorf("stream hooks out of order: %d %v %s", resp.StatusCode, resp.Header, body)
-	}
-	logs.await(t, "msg=access", "request_id="+resp.Header.Get("X-Request-Id"), "surface=google", "outcome=clean", "hook_overruns=2")
+	logs.await(t, "msg=access", "request_id="+resp.Header.Get("X-Request-Id"), "surface=google", "outcome=clean", "frames=2", "hook_overruns=0")
 }
 
 func TestGoogleInteractionsUnmetered(t *testing.T) {

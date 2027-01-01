@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -23,11 +22,11 @@ func enabledAnthropicUsageChain(ctx context.Context, sink usage.Sink) *shim.Chai
 	return registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
 }
 
-func enabledAnthropicUsageStream(ctx context.Context, sink usage.Sink) sse.FrameTransformer {
+func enabledAnthropicUsageStream(ctx context.Context, sink usage.Sink) sse.FrameObserver {
 	return enabledAnthropicUsageChain(ctx, sink).StreamAdapter(ctx, nil)
 }
 
-func TestAnthropicUsageMeterAccumulatesGeneratedSSEUsageWithoutChangingFrames(t *testing.T) {
+func TestAnthropicUsageMeterAccumulatesGeneratedSSEUsage(t *testing.T) {
 	tests := []struct {
 		name                     string
 		fixture                  string
@@ -65,10 +64,7 @@ func TestAnthropicUsageMeterAccumulatesGeneratedSSEUsageWithoutChangingFrames(t 
 				if err != nil {
 					t.Fatal(err)
 				}
-				hookCtx := logging.WithRequestID(context.Background(), "must-not-replace-construction-correlation")
-				if got := adapter.Transform(hookCtx, frame); !reflect.DeepEqual(got, []sse.Frame{frame}) {
-					t.Fatalf("Transform(%q) = %#v, want exact original frame %#v", frame.Type, got, frame)
-				}
+				adapter(frame)
 			}
 			turns := sink.snapshot()
 			if len(turns) != 1 {
@@ -98,35 +94,29 @@ func TestAnthropicUsageMeterAccumulatesGeneratedSSEUsageWithoutChangingFrames(t 
 	}
 }
 
-func anthropicSSEFrame(kind, payload string) sse.Frame {
-	return sse.Frame{Type: kind, Raw: []byte("event: " + kind + "\ndata: " + payload + "\n\n")}
-}
-
-func transformAnthropicFrames(t *testing.T, adapter sse.FrameTransformer, frames ...sse.Frame) {
-	t.Helper()
+func observeFrames(observe sse.FrameObserver, frames ...sse.Frame) {
 	for _, frame := range frames {
-		if got := adapter.Transform(context.Background(), frame); !reflect.DeepEqual(got, []sse.Frame{frame}) {
-			t.Fatalf("Transform(%q) = %#v, want exact original frame %#v", frame.Type, got, frame)
-		}
+		observe(frame)
 	}
 }
 
-func validAnthropicSSECompletion(messageID string) []sse.Frame {
+func validAnthropicSSECompletion(t *testing.T, messageID string) []sse.Frame {
+	t.Helper()
 	return []sse.Frame{
-		anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"`+messageID+`","model":"reported","usage":{"input_tokens":1,"output_tokens":0}}}`),
-		anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":{"output_tokens":2}}`),
-		anthropicSSEFrame("message_stop", `{"type":"message_stop"}`),
+		shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"`+messageID+`","model":"reported","usage":{"input_tokens":1,"output_tokens":0}}}`),
+		shim.SSEEvent(t, "message_delta", `{"type":"message_delta","usage":{"output_tokens":2}}`),
+		shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`),
 	}
 }
 
 func TestAnthropicUsageMeterLastNumericReportWinsAndNullPreservesEveryCount(t *testing.T) {
 	sink := &memoryUsageSink{}
 	adapter := enabledAnthropicUsageStream(context.Background(), sink)
-	transformAnthropicFrames(t, adapter,
-		anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"msg-cumulative","model":"reported","usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":6},"output_tokens_details":{"thinking_tokens":7}}}}`),
-		anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":{"input_tokens":12,"output_tokens":9,"cache_creation_input_tokens":2000,"cache_read_input_tokens":6000,"cache_creation":{"ephemeral_5m_input_tokens":750,"ephemeral_1h_input_tokens":1250},"output_tokens_details":{"thinking_tokens":4}}}`),
-		anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":{"input_tokens":null,"output_tokens":null,"cache_creation_input_tokens":null,"cache_read_input_tokens":null,"cache_creation":{"ephemeral_5m_input_tokens":null,"ephemeral_1h_input_tokens":null},"output_tokens_details":{"thinking_tokens":null}}}`),
-		anthropicSSEFrame("message_stop", `{"type":"message_stop"}`),
+	observeFrames(adapter,
+		shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"msg-cumulative","model":"reported","usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":6},"output_tokens_details":{"thinking_tokens":7}}}}`),
+		shim.SSEEvent(t, "message_delta", `{"type":"message_delta","usage":{"input_tokens":12,"output_tokens":9,"cache_creation_input_tokens":2000,"cache_read_input_tokens":6000,"cache_creation":{"ephemeral_5m_input_tokens":750,"ephemeral_1h_input_tokens":1250},"output_tokens_details":{"thinking_tokens":4}}}`),
+		shim.SSEEvent(t, "message_delta", `{"type":"message_delta","usage":{"input_tokens":null,"output_tokens":null,"cache_creation_input_tokens":null,"cache_read_input_tokens":null,"cache_creation":{"ephemeral_5m_input_tokens":null,"ephemeral_1h_input_tokens":null},"output_tokens_details":{"thinking_tokens":null}}}`),
+		shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`),
 	)
 	turns := sink.snapshot()
 	if len(turns) != 1 {
@@ -161,7 +151,7 @@ func TestAnthropicUsageMeterUsesJoinedDataAndAdvisoryFallbackWithoutDecodingIrre
 			t.Fatal(err)
 		}
 		observed = append(observed, frame)
-		transformAnthropicFrames(t, adapter, frame)
+		adapter(frame)
 	}
 	if len(observed) != 4 || observed[2].Type != "message_delta" || observed[3].Type != "message_stop" {
 		t.Fatalf("fallback-classified frames = %+v", observed)
@@ -177,29 +167,29 @@ func TestAnthropicUsageMeterUsesJoinedDataAndAdvisoryFallbackWithoutDecodingIrre
 }
 
 func TestAnthropicUsageMeterPermanentlyPoisonsMalformedRelevantSequences(t *testing.T) {
-	validStart := anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"bad-candidate","model":"reported","usage":{"input_tokens":1,"output_tokens":0}}}`)
+	validStart := shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"bad-candidate","model":"reported","usage":{"input_tokens":1,"output_tokens":0}}}`)
 	tests := []struct {
 		name   string
 		prefix []sse.Frame
 	}{
-		{name: "absent start data", prefix: []sse.Frame{{Type: "message_start", Raw: []byte("event: message_start\nid: opaque\n\n")}}},
-		{name: "empty delta data", prefix: []sse.Frame{validStart, {Type: "message_delta", Raw: []byte("event: message_delta\ndata:\n\n")}}},
-		{name: "malformed stop", prefix: []sse.Frame{validStart, anthropicSSEFrame("message_stop", `{"type":`)}},
-		{name: "stop type conflict", prefix: []sse.Frame{validStart, anthropicSSEFrame("message_stop", `{"type":"message_delta"}`)}},
-		{name: "wrong core type", prefix: []sse.Frame{anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"bad","model":"reported","usage":{"input_tokens":"1"}}}`)}},
-		{name: "negative optional", prefix: []sse.Frame{validStart, anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":{"cache_read_input_tokens":-1}}`)}},
-		{name: "overflow nested optional", prefix: []sse.Frame{validStart, anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":{"output_tokens_details":{"thinking_tokens":9223372036854775808}}}`)}},
-		{name: "wrong nested object", prefix: []sse.Frame{validStart, anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":{"cache_creation":[]}}`)}},
+		{name: "absent start data", prefix: []sse.Frame{shim.ReadSSEFrame(t, "event: message_start\nid: opaque\n\n")}},
+		{name: "empty delta data", prefix: []sse.Frame{validStart, shim.ReadSSEFrame(t, "event: message_delta\ndata:\n\n")}},
+		{name: "malformed stop", prefix: []sse.Frame{validStart, shim.SSEEvent(t, "message_stop", `{"type":`)}},
+		{name: "stop type conflict", prefix: []sse.Frame{validStart, shim.SSEEvent(t, "message_stop", `{"type":"message_delta"}`)}},
+		{name: "wrong core type", prefix: []sse.Frame{shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"bad","model":"reported","usage":{"input_tokens":"1"}}}`)}},
+		{name: "negative optional", prefix: []sse.Frame{validStart, shim.SSEEvent(t, "message_delta", `{"type":"message_delta","usage":{"cache_read_input_tokens":-1}}`)}},
+		{name: "overflow nested optional", prefix: []sse.Frame{validStart, shim.SSEEvent(t, "message_delta", `{"type":"message_delta","usage":{"output_tokens_details":{"thinking_tokens":9223372036854775808}}}`)}},
+		{name: "wrong nested object", prefix: []sse.Frame{validStart, shim.SSEEvent(t, "message_delta", `{"type":"message_delta","usage":{"cache_creation":[]}}`)}},
 		{name: "conflicting starts", prefix: []sse.Frame{validStart, validStart}},
-		{name: "upstream error", prefix: []sse.Frame{validStart, anthropicSSEFrame("error", `{"type":"error","error":{"message":"upstream"}}`)}},
-		{name: "error without data", prefix: []sse.Frame{validStart, {Type: "error", Raw: []byte("event: error\n\n")}}},
+		{name: "upstream error", prefix: []sse.Frame{validStart, shim.SSEEvent(t, "error", `{"type":"error","error":{"message":"upstream"}}`)}},
+		{name: "error without data", prefix: []sse.Frame{validStart, shim.ReadSSEFrame(t, "event: error\n\n")}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			sink := &memoryUsageSink{}
 			adapter := enabledAnthropicUsageStream(context.Background(), sink)
-			transformAnthropicFrames(t, adapter, test.prefix...)
-			transformAnthropicFrames(t, adapter, validAnthropicSSECompletion("must-stay-suppressed")...)
+			observeFrames(adapter, test.prefix...)
+			observeFrames(adapter, validAnthropicSSECompletion(t, "must-stay-suppressed")...)
 			if turns := sink.snapshot(); len(turns) != 0 {
 				t.Errorf("poisoned instance recorded Turns: %+v", turns)
 			}
@@ -211,13 +201,10 @@ func TestAnthropicUsageMeterClearsCandidatesAndKeepsSubmittedSnapshotsImmutable(
 	t.Run("interrupted candidate has no Turn", func(t *testing.T) {
 		sink := &memoryUsageSink{}
 		adapter := enabledAnthropicUsageStream(context.Background(), sink)
-		transformAnthropicFrames(t, adapter,
-			anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"interrupted","model":"reported"}}`),
-			anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":{"input_tokens":1,"output_tokens":2}}`),
+		observeFrames(adapter,
+			shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"interrupted","model":"reported"}}`),
+			shim.SSEEvent(t, "message_delta", `{"type":"message_delta","usage":{"input_tokens":1,"output_tokens":2}}`),
 		)
-		if frames := adapter.Finalize(context.Background()); len(frames) != 0 {
-			t.Fatalf("interrupted stream emitted frames at teardown: %+v", frames)
-		}
 		if turns := sink.snapshot(); len(turns) != 0 {
 			t.Fatalf("interrupted stream recorded Turns: %+v", turns)
 		}
@@ -227,26 +214,26 @@ func TestAnthropicUsageMeterClearsCandidatesAndKeepsSubmittedSnapshotsImmutable(
 	constructionCtx := logging.WithRequestID(context.Background(), "captured-anthropic-request")
 	adapter := enabledAnthropicUsageStream(constructionCtx, sink)
 	incomplete := []sse.Frame{
-		anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"incomplete","model":"reported"}}`),
-		anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":{"input_tokens":1}}`),
-		anthropicSSEFrame("message_stop", `{"type":"message_stop"}`),
-		anthropicSSEFrame("message_stop", `{"type":"message_stop"}`),
+		shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"incomplete","model":"reported"}}`),
+		shim.SSEEvent(t, "message_delta", `{"type":"message_delta","usage":{"input_tokens":1}}`),
+		shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`),
+		shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`),
 	}
-	transformAnthropicFrames(t, adapter, incomplete...)
+	observeFrames(adapter, incomplete...)
 	first := []sse.Frame{
-		anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"reused","model":"first-model","usage":{"input_tokens":12,"output_tokens":0,"cache_creation_input_tokens":2000,"cache_read_input_tokens":6000,"cache_creation":{"ephemeral_5m_input_tokens":750,"ephemeral_1h_input_tokens":1250},"output_tokens_details":{"thinking_tokens":0}}}}`),
-		anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":{"input_tokens":null,"cache_creation_input_tokens":null,"cache_read_input_tokens":null,"cache_creation":null,"output_tokens":9,"output_tokens_details":{"thinking_tokens":4}}}`),
-		anthropicSSEFrame("message_stop", `{"type":"message_stop"}`),
-		anthropicSSEFrame("message_stop", `{"type":"message_stop"}`),
+		shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"reused","model":"first-model","usage":{"input_tokens":12,"output_tokens":0,"cache_creation_input_tokens":2000,"cache_read_input_tokens":6000,"cache_creation":{"ephemeral_5m_input_tokens":750,"ephemeral_1h_input_tokens":1250},"output_tokens_details":{"thinking_tokens":0}}}}`),
+		shim.SSEEvent(t, "message_delta", `{"type":"message_delta","usage":{"input_tokens":null,"cache_creation_input_tokens":null,"cache_read_input_tokens":null,"cache_creation":null,"output_tokens":9,"output_tokens_details":{"thinking_tokens":4}}}`),
+		shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`),
+		shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`),
 	}
 	before := time.Now()
-	transformAnthropicFrames(t, adapter, first...)
+	observeFrames(adapter, first...)
 	firstSnapshot := sink.snapshot()[0].Usage.(usage.AnthropicUsage)
 	second := []sse.Frame{
-		anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"reused","model":"second-model","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens_details":{"thinking_tokens":0}}}}`),
-		anthropicSSEFrame("message_stop", `{"type":"message_stop"}`),
+		shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"reused","model":"second-model","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens_details":{"thinking_tokens":0}}}}`),
+		shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`),
 	}
-	transformAnthropicFrames(t, adapter, second...)
+	observeFrames(adapter, second...)
 	after := time.Now()
 
 	turns := sink.snapshot()
@@ -279,9 +266,9 @@ func TestAnthropicUsageMeterClearsCandidatesAndKeepsSubmittedSnapshotsImmutable(
 func TestAnthropicUsageMeterSubmittedPointersRemainImmutableDuringLaterSSEUpdates(t *testing.T) {
 	sink := &memoryUsageSink{}
 	adapter := enabledAnthropicUsageStream(context.Background(), sink)
-	transformAnthropicFrames(t, adapter,
-		anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"retained","model":"reported","usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":6},"output_tokens_details":{"thinking_tokens":7}}}}`),
-		anthropicSSEFrame("message_stop", `{"type":"message_stop"}`),
+	observeFrames(adapter,
+		shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"retained","model":"reported","usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":6},"output_tokens_details":{"thinking_tokens":7}}}}`),
+		shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`),
 	)
 	retained := sink.snapshot()[0].Usage.(usage.AnthropicUsage)
 	stopReaders := make(chan struct{})
@@ -310,8 +297,8 @@ func TestAnthropicUsageMeterSubmittedPointersRemainImmutableDuringLaterSSEUpdate
 		}()
 	}
 	for index := range 256 {
-		frames := validAnthropicSSECompletion("later-" + strings.Repeat("x", index%8))
-		transformAnthropicFrames(t, adapter, frames...)
+		frames := validAnthropicSSECompletion(t, "later-"+strings.Repeat("x", index%8))
+		observeFrames(adapter, frames...)
 	}
 	close(stopReaders)
 	readers.Wait()
@@ -325,8 +312,8 @@ func TestAnthropicUsageMeterSubmittedPointersRemainImmutableDuringLaterSSEUpdate
 func TestAnthropicUsageMeterAdvancesSSEOrdinalWhenSinkDrops(t *testing.T) {
 	sink := &dropFirstUsageSink{}
 	adapter := enabledAnthropicUsageStream(context.Background(), sink)
-	transformAnthropicFrames(t, adapter, validAnthropicSSECompletion("dropped")...)
-	transformAnthropicFrames(t, adapter, validAnthropicSSECompletion("kept")...)
+	observeFrames(adapter, validAnthropicSSECompletion(t, "dropped")...)
+	observeFrames(adapter, validAnthropicSSECompletion(t, "kept")...)
 	turns := sink.kept.snapshot()
 	if sink.calls != 2 || len(turns) != 1 || turns[0].ResponseID != "kept" ||
 		turns[0].TurnIndex != 1 || turns[0].Transport != usage.TransportSSE {

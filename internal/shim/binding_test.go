@@ -13,7 +13,6 @@ import (
 	"github.com/ningw42/copilotd/internal/protocol/messages"
 	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/shim"
-	"github.com/ningw42/copilotd/internal/shim/internal/binding"
 	"github.com/ningw42/copilotd/internal/shimregistry"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage"
@@ -27,10 +26,12 @@ type distinctHookTypes interface {
 }
 
 // HTTP execution cannot reject a request, access its envelope or return
-// a replacement response to the Forwarder.
+// a replacement response to the Forwarder, even on a stream.
 var (
-	_ func(*shim.Chain, []byte) []byte = (*shim.Chain).RunRequest
-	_ func(*shim.Chain, []byte)        = (*shim.Chain).ObserveBuffered
+	_ func(*shim.Chain, []byte) []byte                                    = (*shim.Chain).RunRequest
+	_ func(*shim.Chain, []byte)                                           = (*shim.Chain).ObserveBuffered
+	_ func(*shim.Chain, context.Context, *shim.Monitor) sse.FrameObserver = (*shim.Chain).StreamAdapter
+	_ func(sse.Frame)                                                     = sse.FrameObserver(nil)
 )
 
 var (
@@ -274,8 +275,8 @@ func TestMessagesBindingOnlyInstallsPresentObservers(t *testing.T) {
 			}
 			observeBufferedUnchanged(t, chain, []byte(message))
 			if stream != nil {
-				sendMessageFrame(t, stream, "message_start", `{"type":"message_start","message":`+message+`}`)
-				sendMessageFrame(t, stream, "message_stop", `{"type":"message_stop"}`)
+				stream(shim.SSEEvent(t, "message_start", `{"type":"message_start","message":`+message+`}`))
+				stream(shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`))
 				if !slices.Equal(completions, []usage.Transport{usage.TransportBuffered, usage.TransportSSE}) {
 					t.Fatalf("completions = %v", completions)
 				}
@@ -309,8 +310,8 @@ func TestMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 				observeBufferedUnchanged(t, chain, []byte(message))
 			} else {
 				stream := chain.StreamAdapter(ctx, nil)
-				sendMessageFrame(t, stream, "message_start", `{"type":"message_start","message":`+message+`}`)
-				sendMessageFrame(t, stream, "message_stop", `{"type":"message_stop"}`)
+				stream(shim.SSEEvent(t, "message_start", `{"type":"message_start","message":`+message+`}`))
+				stream(shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`))
 			}
 			native, ok := recorded.Usage.(usage.AnthropicUsage)
 			if !slices.Equal(order, want) || recorded.Transport != transport || recorded.ResponseID != "m" || !ok || native.CacheReadInputTokens == nil || *native.CacheReadInputTokens != 3 {
@@ -351,10 +352,7 @@ func TestResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 				observeBufferedUnchanged(t, c, []byte(response))
 			case usage.TransportSSE:
 				stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, nil)
-				const raw = "event: response.completed\ndata: " + event + "\n\n"
-				if got := stream.Transform(ctx, sse.Frame{Type: "response.completed", Raw: []byte(raw)}); len(got) != 1 || string(got[0].Raw) != raw {
-					t.Fatalf("SSE = %q", got)
-				}
+				stream(shim.SSEEvent(t, "response.completed", event))
 			case usage.TransportWebSocket:
 				server := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
 				observeWSMessage(t, server, []byte(event))
@@ -365,14 +363,6 @@ func TestResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 				t.Errorf("%s: order %v, want %v with independent evidence; Turn=%+v", transport, order, want, recorded)
 			}
 		}
-	}
-}
-
-func sendMessageFrame(t *testing.T, stream sse.FrameTransformer, kind, data string) {
-	t.Helper()
-	raw := "event: " + kind + "\ndata: " + data + "\n\n"
-	if frames := stream.Transform(t.Context(), sse.Frame{Type: kind, Raw: []byte(raw)}); len(frames) != 1 || string(frames[0].Raw) != raw {
-		t.Fatalf("frames = %q", frames)
 	}
 }
 
@@ -403,23 +393,17 @@ func TestMessagesObserversKeepRequestAndStreamStatePerInstance(t *testing.T) {
 	const buffered = `{"type":"message","id":"m","model":"model","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}`
 	observeBufferedUnchanged(t, start("one"), []byte(buffered))
 	a, b := start("two").StreamAdapter(ctx, nil), start("three").StreamAdapter(ctx, nil)
-	sendMessageFrame(t, a, "message_start", `{"type":"message_start","message":{"id":"a","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`)
-	sendMessageFrame(t, b, "message_start", `{"type":"message_start","message":{"id":"b","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`)
-	sendMessageFrame(t, b, "message_stop", `{"type":"message_stop"}`)
-	sendMessageFrame(t, a, "message_stop", `{"type":"message_stop"}`)
+	a(shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"a","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`))
+	b(shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"b","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`))
+	b(shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`))
+	a(shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`))
 	if want := []string{"one:buffered:m", "three:sse:b", "two:sse:a"}; !slices.Equal(got, want) {
 		t.Fatalf("observations = %v, want %v", got, want)
 	}
 }
 
-func TestReplacingOneSlotDoesNotRunItsBridgeOrDisplaceAnotherBinding(t *testing.T) {
-	legacyHTTP := func(context.Context) any {
-		t.Fatal("constructed a legacy instance despite a typed HTTP factory")
-		return nil
-	}
-	row := binding.Bridge(shim.Registration{Name: "probe", Enabled: true}, map[endpoint.HTTPForward]binding.Factory[any]{
-		endpoint.OpenAIResponsesHTTP(): legacyHTTP,
-	})
+func TestResponsesHTTPAndWebSocketUseIndependentFactories(t *testing.T) {
+	row := shim.Registration{Name: "probe", Enabled: true}
 	row.ResponsesWS = func(context.Context) responses.WSHooks {
 		return responses.WSHooks{RewriteCreationModel: func(model string) (string, bool) { return "ws", model == "a" }}
 	}

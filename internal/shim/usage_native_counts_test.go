@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage"
 )
@@ -111,16 +112,16 @@ func TestAnthropicUsageMeterCountParsingCharacterization(t *testing.T) {
 			})
 			t.Run("SSE start", func(t *testing.T) {
 				turns := observeAnthropicSSEUsage(t,
-					anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"msg-count","model":"reported","usage":`+tc.object+`}}`),
-					anthropicSSEFrame("message_stop", `{"type":"message_stop"}`),
+					shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"msg-count","model":"reported","usage":`+tc.object+`}}`),
+					shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`),
 				)
 				assertAnthropicCountTurns(t, turns, usage.TransportSSE, tc.want)
 			})
 			t.Run("SSE delta", func(t *testing.T) {
 				turns := observeAnthropicSSEUsage(t,
-					anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"msg-count","model":"reported"}}`),
-					anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":`+tc.object+`}`),
-					anthropicSSEFrame("message_stop", `{"type":"message_stop"}`),
+					shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"msg-count","model":"reported"}}`),
+					shim.SSEEvent(t, "message_delta", `{"type":"message_delta","usage":`+tc.object+`}`),
+					shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`),
 				)
 				assertAnthropicCountTurns(t, turns, usage.TransportSSE, tc.want)
 			})
@@ -130,12 +131,12 @@ func TestAnthropicUsageMeterCountParsingCharacterization(t *testing.T) {
 
 func TestAnthropicUsageMeterSSECountSequenceCharacterization(t *testing.T) {
 	start := func(object string) sse.Frame {
-		return anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"msg-sequence","model":"reported","usage":`+object+`}}`)
+		return shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"msg-sequence","model":"reported","usage":`+object+`}}`)
 	}
 	delta := func(object string) sse.Frame {
-		return anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":`+object+`}`)
+		return shim.SSEEvent(t, "message_delta", `{"type":"message_delta","usage":`+object+`}`)
 	}
-	stop := anthropicSSEFrame("message_stop", `{"type":"message_stop"}`)
+	stop := shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`)
 	complete := `{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":6},"output_tokens_details":{"thinking_tokens":7}}`
 	completeUsage := &usage.AnthropicUsage{
 		InputTokens: 1, OutputTokens: 2, CacheCreationInputTokens: int64Pointer(3), CacheReadInputTokens: int64Pointer(4),
@@ -189,7 +190,7 @@ func TestAnthropicUsageMeterSSECountSequenceCharacterization(t *testing.T) {
 				delta(`{"input_tokens":null,"cache_read_input_tokens":null,"cache_creation":{"ephemeral_5m_input_tokens":null}}`),
 				delta(`{}`),
 				delta(`null`),
-				anthropicSSEFrame("message_delta", `{"type":"message_delta"}`),
+				shim.SSEEvent(t, "message_delta", `{"type":"message_delta"}`),
 				stop,
 			},
 			want: completeUsage,
@@ -334,12 +335,12 @@ func TestUsageMeterBindsEveryNativeCountToItsOwnField(t *testing.T) {
 	})
 
 	start := func(object string) sse.Frame {
-		return anthropicSSEFrame("message_start", `{"type":"message_start","message":{"id":"msg-distinct","model":"reported","usage":`+object+`}}`)
+		return shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"msg-distinct","model":"reported","usage":`+object+`}}`)
 	}
 	delta := func(object string) sse.Frame {
-		return anthropicSSEFrame("message_delta", `{"type":"message_delta","usage":`+object+`}`)
+		return shim.SSEEvent(t, "message_delta", `{"type":"message_delta","usage":`+object+`}`)
 	}
-	stop := anthropicSSEFrame("message_stop", `{"type":"message_stop"}`)
+	stop := shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`)
 	sseTests := []struct {
 		name   string
 		frames []sse.Frame
@@ -442,7 +443,7 @@ func observeAnthropicBufferedUsage(t *testing.T, message string) []usage.Turn {
 func observeAnthropicSSEUsage(t *testing.T, frames ...sse.Frame) []usage.Turn {
 	t.Helper()
 	sink := &memoryUsageSink{}
-	transformAnthropicFrames(t, enabledAnthropicUsageStream(context.Background(), sink), frames...)
+	observeFrames(enabledAnthropicUsageStream(context.Background(), sink), frames...)
 	return sink.snapshot()
 }
 

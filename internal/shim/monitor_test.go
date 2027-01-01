@@ -369,7 +369,7 @@ func TestWatchdogReportsPanicThenRepanicsSameValue(t *testing.T) {
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()
-		watchdog.Invoke("panicking-shim", hookStreamFinalize, func() {
+		watchdog.Invoke("panicking-shim", hookEventTransform, func() {
 			clock.Advance(time.Second)
 			panic(panicValue)
 		})
@@ -382,8 +382,8 @@ func TestWatchdogReportsPanicThenRepanicsSameValue(t *testing.T) {
 	if len(records) != 2 || recordedHookState(records[0]) != hookStateInFlight || recordedHookState(records[1]) != hookStatePanicked {
 		t.Fatalf("panic records = %#v, want in_flight/panicked pair", records)
 	}
-	if got := records[1].attrs["hook"].String(); got != "stream_finalize" {
-		t.Fatalf("panic hook = %q, want stream_finalize", got)
+	if got := records[1].attrs["hook"].String(); got != "event_transform" {
+		t.Fatalf("panic hook = %q, want event_transform", got)
 	}
 	if counts.Count() != 1 {
 		t.Fatalf("panic overrun count = %d, want 1", counts.Count())

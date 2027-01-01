@@ -26,18 +26,19 @@ func TestPumpDataOnlyTerminalEvent(t *testing.T) {
 	dst := &deadlineResponseWriter{header: make(http.Header)}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	inspect := frameTransformerFuncs{transform: func(_ context.Context, f Frame) []Frame {
+	observed := 0
+	inspect := func(f Frame) {
+		observed++
 		if f.Type != "message" {
 			t.Errorf("data-only frame type = %q; want message, not payload text", f.Type)
 		}
-		return []Frame{f}
-	}}
+	}
 	result := Pump(ctx, cancel, body, dst, discardLogger(), Policy{
 		TerminalData: "[DONE]",
 		OnFallback:   func() { t.Error("data-only frame triggered fallback") },
 	}, inspect)
-	if result != (Result{Outcome: OutcomeClean, Frames: 4}) || dst.flushes != 4 || string(dst.written) != wire {
-		t.Errorf("result=%+v flushes=%d wire=%q; want four flushed frames through [DONE]", result, dst.flushes, dst.written)
+	if result != (Result{Outcome: OutcomeClean, Frames: 4}) || observed != 4 || dst.flushes != 4 || string(dst.written) != wire {
+		t.Errorf("result=%+v observed=%d flushes=%d wire=%q; want four flushed frames through [DONE]", result, observed, dst.flushes, dst.written)
 	}
 }
 
@@ -276,6 +277,7 @@ func TestPumpInjectsKeepaliveAtEachOpenAIIdleGap(t *testing.T) {
 }
 
 func TestPumpRealFramesResetOpenAIKeepaliveSchedule(t *testing.T) {
+	var observed []string
 	const first = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\"}\n\n"
 	const terminal = "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n"
 	upstream, send := io.Pipe()
@@ -291,7 +293,7 @@ func TestPumpRealFramesResetOpenAIKeepaliveSchedule(t *testing.T) {
 			WriteTimeout:      time.Minute,
 			KeepaliveInterval: 10 * time.Second,
 			Clock:             clock,
-		}, identityFrameTransformer{})
+		}, func(f Frame) { observed = append(observed, f.Type) })
 	}()
 	<-clock.timerCreated
 
@@ -316,6 +318,9 @@ func TestPumpRealFramesResetOpenAIKeepaliveSchedule(t *testing.T) {
 	result := <-done
 	if result.Outcome != OutcomeClean {
 		t.Errorf("Outcome = %q, want %q", result.Outcome, OutcomeClean)
+	}
+	if result.Frames != 2 || result.Keepalives != 1 || strings.Join(observed, " ") != "response.output_text.delta response.completed" {
+		t.Errorf("result = %+v, observed = %q; want only the two upstream frames", result, observed)
 	}
 	if got := string(dst.written); got != first+":\n\n"+terminal {
 		t.Errorf("written = %q, want frame-reset idle gap followed by one keepalive and terminal", got)
@@ -345,7 +350,7 @@ func TestPumpOpenAIKeepalivesNeverDelayStall(t *testing.T) {
 			IdleTimeout:       25 * time.Second,
 			KeepaliveInterval: 10 * time.Second,
 			Clock:             clock,
-		}, nil)
+		}, func(Frame) { t.Error("observed a local keepalive or synthesized terminal") })
 	}()
 	<-body.readStarted
 	<-clock.timerCreated
@@ -1081,6 +1086,7 @@ func TestPumpSynthesizesTerminalOnUpstreamReadError(t *testing.T) {
 	dst := &deadlineResponseWriter{header: make(http.Header)}
 	ctx, cancel := context.WithCancel(context.Background())
 
+	var observed []string
 	result := Pump(ctx, cancel, body, dst, discardLogger(), Policy{
 		Terminal: func(eventType string) bool {
 			return eventType == "message_stop" || eventType == "error"
@@ -1096,7 +1102,10 @@ func TestPumpSynthesizesTerminalOnUpstreamReadError(t *testing.T) {
 		},
 		WriteTimeout: time.Second,
 		Clock:        RealClock{},
-	}, nil)
+	}, func(f Frame) { observed = append(observed, f.Type) })
+	if len(observed) != 1 || observed[0] != "content_block_delta" {
+		t.Errorf("observed %q; want only the complete upstream frame", observed)
+	}
 
 	if result.Outcome != OutcomeUpstreamError {
 		t.Errorf("Outcome = %q, want %q", result.Outcome, OutcomeUpstreamError)
@@ -1118,6 +1127,7 @@ func TestPumpSynthesizesTerminalWhenEOFHasNoTerminal(t *testing.T) {
 	dst := &deadlineResponseWriter{header: make(http.Header)}
 	ctx, cancel := context.WithCancel(context.Background())
 
+	var observed []string
 	result := Pump(ctx, cancel, io.NopCloser(strings.NewReader(upstream)), dst, discardLogger(), Policy{
 		Terminal: func(eventType string) bool {
 			return eventType == "message_stop" || eventType == "error"
@@ -1133,7 +1143,10 @@ func TestPumpSynthesizesTerminalWhenEOFHasNoTerminal(t *testing.T) {
 		},
 		WriteTimeout: time.Second,
 		Clock:        RealClock{},
-	}, nil)
+	}, func(f Frame) { observed = append(observed, f.Type) })
+	if len(observed) != 1 || observed[0] != "content_block_delta" {
+		t.Errorf("observed %q; want only the upstream frame before EOF", observed)
+	}
 
 	if result.Outcome != OutcomeSynthesized {
 		t.Errorf("Outcome = %q, want %q", result.Outcome, OutcomeSynthesized)

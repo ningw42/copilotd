@@ -19,24 +19,17 @@ const (
 	OutcomeStall         Outcome = "stall"
 	OutcomeClientCancel  Outcome = "client_cancel"
 	OutcomeUpstreamError Outcome = "upstream_error"
-	// OutcomeShimError means the injected FrameTransformer panicked before a
-	// terminal reached the client. In production, the transformer is the shim
-	// chain's stream adapter.
+	// OutcomeShimError means an observer panicked before a terminal reached the client.
 	OutcomeShimError Outcome = "shim_error"
 )
 
-// FrameTransformer is the payload-opaque transform boundary owned by the SSE
-// engine. Transform maps one upstream frame to zero or more client-facing
-// frames; Finalize releases frames held until a pre-terminal stream teardown.
-type FrameTransformer interface {
-	Transform(context.Context, Frame) []Frame
-	Finalize(context.Context) []Frame
-}
+// FrameObserver runs synchronously before an upstream frame is written. It
+// receives the advisory type and can read data, but cannot edit the wire.
+type FrameObserver func(Frame)
 
-// Result is the request-level summary returned by Pump. Frames counts
-// successfully written client-facing frames; synthesized frames are not
-// transformer output and are therefore not included. Fallbacks counts upstream
-// frames classified via the JSON fallback because their event line was absent or empty.
+// Result counts successfully flushed upstream frames, excluding local signals.
+// Fallbacks counts upstream frames classified via the JSON fallback because
+// their event line was absent or empty.
 type Result struct {
 	Outcome    Outcome
 	Frames     int
@@ -65,7 +58,7 @@ type Policy struct {
 	KeepaliveInterval time.Duration
 	Clock             Clock
 	OnFallback        func()
-	// SuppressedShimErrors counts post-terminal FrameTransformer panics hidden
+	// SuppressedShimErrors counts post-terminal observer panics hidden
 	// from the wire by no-double-up when non-nil.
 	SuppressedShimErrors *SuppressedShimErrorCounter
 }
@@ -75,12 +68,10 @@ type readResult struct {
 	err   error
 }
 
-// Pump transforms complete upstream SSE frames when transformer is non-nil,
-// writes and flushes each resulting client-facing frame, and preserves upstream
-// frames verbatim when transformer is nil. Every exit follows cancel-then-join:
-// cancel the upstream context, close the response body, then wait for the reader
-// goroutine to exit.
-func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, dst http.ResponseWriter, logger *slog.Logger, policy Policy, transformer FrameTransformer) (result Result) {
+// Pump observes, writes and flushes each complete upstream frame verbatim.
+// Every exit cancels the upstream context, closes the response body, then
+// waits for the reader goroutine to exit.
+func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, dst http.ResponseWriter, logger *slog.Logger, policy Policy, observe FrameObserver) (result Result) {
 	clock := policy.Clock
 	if clock == nil {
 		clock = RealClock{}
@@ -159,29 +150,6 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 		return true
 	}
 	sawTerminal := false
-	// Return false when the stream is finished (disconnect or data-only terminal event).
-	writeFrames := func(frames []Frame) bool {
-		for _, frame := range frames {
-			if !write(frame.Raw) {
-				return false
-			}
-			result.Frames++
-			if reader.dataOnly {
-				if frame.hasSingleDataValue(policy.TerminalData) {
-					result.Outcome = OutcomeClean
-					return false
-				}
-			} else if policy.Terminal(frame.Type) {
-				sawTerminal = true
-			}
-			if sawTerminal && policy.AwaitTrailer {
-				keepaliveC = nil
-			} else if keepalive != nil {
-				resetTimer(keepalive, policy.KeepaliveInterval)
-			}
-		}
-		return true
-	}
 	renderOutcome := func(outcome Outcome) {
 		result.Outcome = outcome
 		if err := policy.RenderError(writer, outcome); err != nil {
@@ -194,43 +162,11 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 		}
 		logger.WarnContext(ctx, "suppressed post-terminal shim error", slog.String(logging.StageKey, "transform"))
 	}
-	writeKeepalive := func() bool {
-		if !write([]byte(":\n\n")) {
-			return false
-		}
-		result.Keepalives++
-		resetTimer(keepalive, policy.KeepaliveInterval)
-		return true
-	}
-	finishPreTerminal := func(cause Outcome) {
-		if transformer != nil {
-			frames, panicked := invokeFinalize(ctx, transformer)
-			// A disconnect is authoritative even if it arrives while Finalize is
-			// running. Its output is still held and must not reach the client.
-			if ctx.Err() != nil {
-				result.Outcome = OutcomeClientCancel
-				return
-			}
-			if panicked {
-				renderOutcome(OutcomeShimError)
-				return
-			}
-			if !writeFrames(frames) {
-				return
-			}
-			if sawTerminal {
-				result.Outcome = OutcomeClean
-				return
-			}
-		}
-		renderOutcome(cause)
-	}
 	for {
 		var read readResult
 		var stallAt time.Time
 		haveRead := false
 		stallFired := false
-		keepaliveFired := false
 		select {
 		case <-ctx.Done():
 			result.Outcome = OutcomeClientCancel
@@ -259,7 +195,6 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 				stallFired = true
 			}
 		case <-keepaliveC:
-			keepaliveFired = true
 			// Client cancellation is authoritative when it races a keepalive tick.
 			if ctx.Err() != nil {
 				result.Outcome = OutcomeClientCancel
@@ -282,9 +217,11 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 					result.Outcome = OutcomeClean
 					return result
 				}
-				if !writeKeepalive() {
+				if !write([]byte(":\n\n")) {
 					return result
 				}
+				result.Keepalives++
+				resetTimer(keepalive, policy.KeepaliveInterval)
 				continue
 			}
 		case next, ok := <-reads:
@@ -326,7 +263,7 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 				result.Outcome = OutcomeClean
 				return result
 			}
-			finishPreTerminal(OutcomeStall)
+			renderOutcome(OutcomeStall)
 			return result
 		}
 		if read.err == nil {
@@ -346,16 +283,14 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 				return result
 			}
 			if read.err == io.EOF {
-				finishPreTerminal(OutcomeSynthesized)
+				renderOutcome(OutcomeSynthesized)
 				return result
 			}
-			finishPreTerminal(OutcomeUpstreamError)
+			renderOutcome(OutcomeUpstreamError)
 			return result
 		}
-		frames := []Frame{read.frame}
-		if transformer != nil {
-			var panicked bool
-			frames, panicked = invokeTransform(ctx, transformer, read.frame)
+		if observe != nil {
+			panicked := invokeObserver(observe, read.frame)
 			if ctx.Err() != nil {
 				result.Outcome = OutcomeClientCancel
 				return result
@@ -370,17 +305,22 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 				return result
 			}
 		}
-		if !writeFrames(frames) {
+		if !write(read.frame.raw) {
 			return result
 		}
-		if keepaliveFired && len(frames) == 0 {
-			if sawTerminal {
+		result.Frames++
+		if reader.dataOnly {
+			if read.frame.hasSingleDataValue(policy.TerminalData) {
 				result.Outcome = OutcomeClean
 				return result
 			}
-			if !writeKeepalive() {
-				return result
-			}
+		} else if policy.Terminal(read.frame.Type) {
+			sawTerminal = true
+		}
+		if sawTerminal && policy.AwaitTrailer {
+			keepaliveC = nil
+		} else if keepalive != nil {
+			resetTimer(keepalive, policy.KeepaliveInterval)
 		}
 		if stall != nil {
 			resetTimer(stall, policy.IdleTimeout)
@@ -388,21 +328,10 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 	}
 }
 
-func invokeTransform(ctx context.Context, transformer FrameTransformer, frame Frame) (frames []Frame, panicked bool) {
-	defer recoverFrameTransformerPanic(&frames, &panicked)
-	return transformer.Transform(ctx, frame), false
-}
-
-func invokeFinalize(ctx context.Context, transformer FrameTransformer) (frames []Frame, panicked bool) {
-	defer recoverFrameTransformerPanic(&frames, &panicked)
-	return transformer.Finalize(ctx), false
-}
-
-func recoverFrameTransformerPanic(frames *[]Frame, panicked *bool) {
-	if recover() != nil {
-		*frames = nil
-		*panicked = true
-	}
+func invokeObserver(observe FrameObserver, frame Frame) (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	observe(frame)
+	return false
 }
 
 func stopTimer(timer Timer) {

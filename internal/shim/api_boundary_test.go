@@ -13,8 +13,7 @@ import (
 
 const internalPath = "github.com/ningw42/copilotd/internal/"
 
-// Check all production sources, including files for other platforms. The
-// shared shimtest probes cannot be hidden behind Go's internal visibility.
+// Check all production sources, including files for other platforms.
 func TestShimProductionImports(t *testing.T) {
 	files := token.NewFileSet()
 	for _, root := range []string{"../../cmd", "..", "../../scripts"} {
@@ -47,9 +46,6 @@ func TestShimProductionImports(t *testing.T) {
 }
 
 func forbiddenShimImport(file, name string) bool {
-	if name == internalPath+"shim/shimtest" {
-		return true
-	}
 	// Keep concrete features and registry assembly out of both Forwarders,
 	// the framework and protocol adapters, even through a helper package.
 	switch name {

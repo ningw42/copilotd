@@ -39,7 +39,7 @@ func enabledOpenAIUsageHTTP(ctx context.Context, sink usage.Sink) *shim.Chain {
 	return enabledUsageMeterRegistry(sink).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 }
 
-func enabledOpenAIUsageStream(ctx context.Context, sink usage.Sink) sse.FrameTransformer {
+func enabledOpenAIUsageStream(ctx context.Context, sink usage.Sink) sse.FrameObserver {
 	return enabledOpenAIUsageHTTP(ctx, sink).StreamAdapter(ctx, nil)
 }
 
@@ -59,7 +59,7 @@ func observeWSMessage(t *testing.T, server *shim.WSServerAdapter, payload []byte
 	clear(input)
 }
 
-func TestOpenAIUsageMeterRecordsRecordedSSECompletionWithoutChangingFrames(t *testing.T) {
+func TestOpenAIUsageMeterRecordsSSECompletionFromCapture(t *testing.T) {
 	file, err := os.Open(filepath.Join("testdata", "usage", "openai-responses-sse.recorded.sse"))
 	if err != nil {
 		t.Fatal(err)
@@ -79,10 +79,7 @@ func TestOpenAIUsageMeterRecordsRecordedSSECompletionWithoutChangingFrames(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := adapter.Transform(context.Background(), frame)
-		if !reflect.DeepEqual(got, []sse.Frame{frame}) {
-			t.Fatalf("Transform(%q) = %#v, want exact original frame %#v", frame.Type, got, frame)
-		}
+		adapter(frame)
 	}
 	turns := sink.snapshot()
 	if len(turns) != 1 {
@@ -109,19 +106,10 @@ func TestOpenAIUsageMeterRecordsRecordedSSECompletionWithoutChangingFrames(t *te
 	}
 }
 
-func TestOpenAIUsageMeterJoinsRepeatedCRLFDataFieldsWithoutChangingTheFrame(t *testing.T) {
+func TestOpenAIUsageMeterJoinsRepeatedCRLFDataFields(t *testing.T) {
 	sink := &memoryUsageSink{}
 	adapter := enabledOpenAIUsageStream(context.Background(), sink)
-	frame := sse.Frame{
-		Type: "response.completed",
-		Raw:  []byte("event: response.completed\r\ndata: {\"type\":\"response.completed\",\r\ndata:\t\"response\":{\"id\":\"resp-multiline\",\"model\":\"reported-model\",\"status\":\"completed\",\r\ndata: \"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}\r\n\r\n"),
-	}
-
-	got := adapter.Transform(context.Background(), frame)
-
-	if !reflect.DeepEqual(got, []sse.Frame{frame}) {
-		t.Fatalf("Transform() = %#v, want exact original frame %#v", got, frame)
-	}
+	adapter(shim.ReadSSEFrame(t, "event: response.completed\r\ndata: {\"type\":\"response.completed\",\r\ndata:\t\"response\":{\"id\":\"resp-multiline\",\"model\":\"reported-model\",\"status\":\"completed\",\r\ndata: \"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}\r\n\r\n"))
 	turns := sink.snapshot()
 	if len(turns) != 1 || turns[0].ResponseID != "resp-multiline" || turns[0].Model != "reported-model" ||
 		turns[0].Transport != usage.TransportSSE || turns[0].TurnIndex != 0 {
@@ -135,40 +123,33 @@ func TestOpenAIUsageMeterJoinsRepeatedCRLFDataFieldsWithoutChangingTheFrame(t *t
 
 func TestOpenAIUsageMeterDeclinesNonqualifyingSSEFramesExactly(t *testing.T) {
 	tests := []struct {
-		name string
-		kind string
-		raw  string
+		name  string
+		frame sse.Frame
 	}{
-		{name: "missing terminal", kind: "response.created", raw: "event: response.created\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"m\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"},
-		{name: "absent data", kind: "response.completed", raw: "event: response.completed\nid: opaque\n\n"},
-		{name: "empty data", kind: "response.completed", raw: "event: response.completed\ndata:\n\n"},
-		{name: "malformed data", kind: "response.completed", raw: "event: response.completed\ndata: {\"type\":\n\n"},
-		{name: "type conflict", kind: "response.completed", raw: "event: response.completed\ndata: {\"type\":\"response.failed\"}\n\n"},
-		{name: "missing response", kind: "response.completed", raw: "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n"},
-		{name: "null response", kind: "response.completed", raw: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":null}\n\n"},
-		{name: "missing response id", kind: "response.completed", raw: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"m\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"},
-		{name: "empty response model", kind: "response.completed", raw: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"},
-		{name: "missing response status", kind: "response.completed", raw: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"m\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"},
-		{name: "nested response incomplete", kind: "response.completed", raw: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"m\",\"status\":\"incomplete\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"},
-		{name: "missing core count", kind: "response.completed", raw: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"m\",\"status\":\"completed\",\"usage\":{\"output_tokens\":2}}}\n\n"},
-		{name: "invalid core count", kind: "response.completed", raw: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"m\",\"status\":\"completed\",\"usage\":{\"input_tokens\":-1,\"output_tokens\":2}}}\n\n"},
-		{name: "invalid optional count", kind: "response.completed", raw: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"m\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":1.0}}}\n\n"},
-		{name: "invalid details object", kind: "response.completed", raw: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"m\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"input_tokens_details\":[]}}}\n\n"},
-		{name: "failed terminal", kind: "response.failed", raw: "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n"},
-		{name: "incomplete terminal", kind: "response.incomplete", raw: "event: response.incomplete\ndata: {\"type\":\"response.incomplete\"}\n\n"},
-		{name: "error terminal", kind: "error", raw: "event: error\ndata: {\"type\":\"error\"}\n\n"},
+		{name: "missing terminal", frame: shim.SSEEvent(t, "response.created", `{"type":"response.completed","response":{"id":"r","model":"m","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`)},
+		{name: "absent data", frame: shim.ReadSSEFrame(t, "event: response.completed\nid: opaque\n\n")},
+		{name: "empty data", frame: shim.ReadSSEFrame(t, "event: response.completed\ndata:\n\n")},
+		{name: "malformed data", frame: shim.SSEEvent(t, "response.completed", `{"type":`)},
+		{name: "type conflict", frame: shim.SSEEvent(t, "response.completed", `{"type":"response.failed"}`)},
+		{name: "missing response", frame: shim.SSEEvent(t, "response.completed", `{"type":"response.completed"}`)},
+		{name: "null response", frame: shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":null}`)},
+		{name: "missing response id", frame: shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"model":"m","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`)},
+		{name: "empty response model", frame: shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"r","model":"","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`)},
+		{name: "missing response status", frame: shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"r","model":"m","usage":{"input_tokens":1,"output_tokens":2}}}`)},
+		{name: "nested response incomplete", frame: shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"r","model":"m","status":"incomplete","usage":{"input_tokens":1,"output_tokens":2}}}`)},
+		{name: "missing core count", frame: shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"r","model":"m","status":"completed","usage":{"output_tokens":2}}}`)},
+		{name: "invalid core count", frame: shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"r","model":"m","status":"completed","usage":{"input_tokens":-1,"output_tokens":2}}}`)},
+		{name: "invalid optional count", frame: shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"r","model":"m","status":"completed","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":1.0}}}`)},
+		{name: "invalid details object", frame: shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"r","model":"m","status":"completed","usage":{"input_tokens":1,"output_tokens":2,"input_tokens_details":[]}}}`)},
+		{name: "failed terminal", frame: shim.SSEEvent(t, "response.failed", `{"type":"response.failed"}`)},
+		{name: "incomplete terminal", frame: shim.SSEEvent(t, "response.incomplete", `{"type":"response.incomplete"}`)},
+		{name: "error terminal", frame: shim.SSEEvent(t, "error", `{"type":"error"}`)},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			sink := &memoryUsageSink{}
 			adapter := enabledOpenAIUsageStream(context.Background(), sink)
-			frame := sse.Frame{Type: test.kind, Raw: []byte(test.raw)}
-
-			got := adapter.Transform(context.Background(), frame)
-
-			if !reflect.DeepEqual(got, []sse.Frame{frame}) {
-				t.Errorf("Transform() = %#v, want exact original frame %#v", got, frame)
-			}
+			adapter(test.frame)
 			if turns := sink.snapshot(); len(turns) != 0 {
 				t.Errorf("declined frame recorded Turns: %+v", turns)
 			}
@@ -183,20 +164,15 @@ func TestOpenAIUsageMeterKeepsSSECompletionsSelfContainedAcrossInterleavingAndDu
 	// Synthetic interleaved completions exercise per-completion tier ownership;
 	// no recorded fixture is modified.
 	frames := []sse.Frame{
-		{Type: "response.failed", Raw: []byte("event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n")},
-		{Type: "response.completed", Raw: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-a\",\"model\":\"model-a\",\"status\":\"completed\",\"usage\":{\"input_tokens\":41}}}\n\n")},
-		{Type: "response.incomplete", Raw: []byte("event: response.incomplete\ndata: {\"type\":\"response.incomplete\"}\n\n")},
-		{Type: "response.completed", Raw: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-b\",\"model\":\"model-b\",\"status\":\"completed\",\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":7,\"output_tokens\":8}}}\n\n")},
-		{Type: "error", Raw: []byte("event: error\ndata: {\"type\":\"error\"}\n\n")},
-		{Type: "response.completed", Raw: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-a\",\"model\":\"model-a\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n")},
-		{Type: "response.completed", Raw: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-b\",\"model\":\"model-b-duplicate\",\"status\":\"completed\",\"service_tier\":\"flex\",\"usage\":{\"input_tokens\":70,\"output_tokens\":80}}}\n\n")},
+		shim.SSEEvent(t, "response.failed", `{"type":"response.failed"}`),
+		shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"resp-a","model":"model-a","status":"completed","usage":{"input_tokens":41}}}`),
+		shim.SSEEvent(t, "response.incomplete", `{"type":"response.incomplete"}`),
+		shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"resp-b","model":"model-b","status":"completed","service_tier":"priority","usage":{"input_tokens":7,"output_tokens":8}}}`),
+		shim.SSEEvent(t, "error", `{"type":"error"}`),
+		shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"resp-a","model":"model-a","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`),
+		shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"resp-b","model":"model-b-duplicate","status":"completed","service_tier":"flex","usage":{"input_tokens":70,"output_tokens":80}}}`),
 	}
-	for _, frame := range frames {
-		hookCtx := logging.WithRequestID(context.Background(), "must-not-replace-construction-correlation")
-		if got := adapter.Transform(hookCtx, frame); !reflect.DeepEqual(got, []sse.Frame{frame}) {
-			t.Fatalf("Transform(%q) = %#v, want exact original frame %#v", frame.Type, got, frame)
-		}
-	}
+	observeFrames(adapter, frames...)
 
 	turns := sink.snapshot()
 	if len(turns) != 3 {
@@ -220,12 +196,9 @@ func TestOpenAIUsageMeterKeepsSSECompletionsSelfContainedAcrossInterleavingAndDu
 func TestOpenAIUsageMeterAdvancesDuplicateSSESubmissionOrdinalWhenSinkDrops(t *testing.T) {
 	sink := &dropFirstUsageSink{}
 	adapter := enabledOpenAIUsageStream(context.Background(), sink)
-	frame := sse.Frame{Type: "response.completed", Raw: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-duplicate\",\"model\":\"reported\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n")}
-
+	frame := shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"resp-duplicate","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`)
 	for range 2 {
-		if got := adapter.Transform(context.Background(), frame); !reflect.DeepEqual(got, []sse.Frame{frame}) {
-			t.Fatalf("Transform() = %#v, want exact original frame %#v", got, frame)
-		}
+		adapter(frame)
 	}
 
 	turns := sink.kept.snapshot()
@@ -529,23 +502,8 @@ func TestOpenAIUsageMeterIgnoresEarlierEventTierEvidence(t *testing.T) {
 	t.Run("SSE", func(t *testing.T) {
 		sink := &memoryUsageSink{}
 		adapter := enabledOpenAIUsageStream(context.Background(), sink)
-		frames := []sse.Frame{
-			{
-				Type: "response.created",
-				Raw:  []byte("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"service_tier\":\"priority\"}}\n\n"),
-			},
-			{
-				Type: "response.completed",
-				Raw:  []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-tier\",\"model\":\"reported\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"),
-			},
-		}
-		for _, frame := range frames {
-			want := sse.Frame{Type: frame.Type, Raw: bytes.Clone(frame.Raw)}
-			if got := adapter.Transform(context.Background(), frame); !reflect.DeepEqual(got, []sse.Frame{want}) {
-				t.Fatalf("frame changed: got=%#v want=%#v", got, want)
-			}
-			clear(frame.Raw)
-		}
+		adapter(shim.SSEEvent(t, "response.created", `{"type":"response.created","response":{"service_tier":"priority"}}`))
+		adapter(shim.SSEEvent(t, "response.completed", `{"type":"response.completed","response":{"id":"resp-tier","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`))
 		turns := sink.snapshot()
 		if len(turns) != 1 || turns[0].OpenAIServiceTier != nil {
 			t.Fatalf("Turns = %+v, want completion-local unavailable tier", turns)
@@ -566,7 +524,8 @@ func TestOpenAIUsageMeterIgnoresEarlierEventTierEvidence(t *testing.T) {
 
 func TestOpenAIUsageMeterOwnsTierEvidenceAcrossInputReuseAndLaterCompletions(t *testing.T) {
 	// Synthetic completions deliberately transition from present to absent tier
-	// evidence while each submitted transport buffer is cleared after observation.
+	// evidence. Buffered and WebSocket inputs are cleared after observation;
+	// the SSE reader owns its frame bytes.
 	first := syntheticOpenAIResponse([]byte(`"service_tier":"priority",`))
 	second := syntheticOpenAIResponse(nil)
 	for _, transport := range syntheticOpenAITransportCases() {
@@ -605,12 +564,7 @@ func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITr
 		stream := enabledOpenAIUsageStream(ctx, sink)
 		observe = func(response []byte) {
 			payload := syntheticOpenAICompletedEvent(response)
-			frame := sse.Frame{Type: "response.completed", Raw: append(append([]byte("event: response.completed\ndata: "), payload...), '\n', '\n')}
-			want := sse.Frame{Type: frame.Type, Raw: bytes.Clone(frame.Raw)}
-			if got := stream.Transform(ctx, frame); !reflect.DeepEqual(got, []sse.Frame{want}) || &got[0].Raw[0] != &frame.Raw[0] {
-				t.Fatalf("SSE completion changed: got=%#v want=%#v", got, want)
-			}
-			clear(frame.Raw)
+			stream(shim.SSEEvent(t, "response.completed", string(payload)))
 		}
 	case usage.TransportWebSocket:
 		server := enabledOpenAIUsageWSServer(ctx, sink)

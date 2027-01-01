@@ -11,10 +11,10 @@ import (
 // Frame is one SSE event: its identified type and the exact bytes to re-emit
 // downstream, including the terminating blank line. Type is the non-empty event
 // name, the configured JSON fallback, or "message". Data-only frames always have
-// type "message"; their terminal event is recognized from Raw, not Type.
+// type "message"; their terminal event is recognized from the wire, not Type.
 type Frame struct {
 	Type string
-	Raw  []byte
+	raw  []byte
 }
 
 // Reader splits an upstream byte stream into SSE frames.
@@ -44,7 +44,7 @@ func (r *Reader) Read() (Frame, error) {
 		}
 		if bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
 			if r.dataOnly {
-				return Frame{Type: "message", Raw: raw}, nil
+				return Frame{Type: "message", raw: raw}, nil
 			}
 			typeName := eventType(raw)
 			if typeName == "" {
@@ -56,35 +56,26 @@ func (r *Reader) Read() (Frame, error) {
 					typeName = "message"
 				}
 			}
-			return Frame{Type: typeName, Raw: raw}, nil
+			return Frame{Type: typeName, raw: raw}, nil
 		}
 	}
 }
 
 func eventType(raw []byte) string {
 	var eventType string
-	for len(raw) > 0 {
-		end := bytes.IndexByte(raw, '\n')
-		if end < 0 {
-			end = len(raw)
-		}
-		line := bytes.TrimSuffix(raw[:end], []byte("\r"))
+	for line := range bytes.Lines(raw) {
 		// A bare field has an empty value, so a final "event" resets the name.
-		field, value, _ := bytes.Cut(line, []byte(":"))
+		field, value, _ := bytes.Cut(trimLineEnding(line), []byte(":"))
 		if string(field) == "event" {
 			eventType = string(bytes.TrimPrefix(value, []byte(" ")))
 		}
-		if end == len(raw) {
-			break
-		}
-		raw = raw[end+1:]
 	}
 	return eventType
 }
 
 func dataType(raw []byte, field string) string {
-	payload, fields := parseData(raw)
-	if len(fields) == 0 {
+	payload, present := (Frame{raw: raw}).Data()
+	if !present {
 		return ""
 	}
 	if field == "" || field == "type" {

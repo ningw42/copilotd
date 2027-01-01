@@ -28,7 +28,6 @@ import (
 	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim"
-	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/shimregistry"
 	"github.com/ningw42/copilotd/internal/sse"
 	upstreampolicy "github.com/ningw42/copilotd/internal/upstream"
@@ -896,71 +895,12 @@ func (t *manualHookTimer) Reset(d time.Duration) bool {
 	return wasActive
 }
 
-type advancingEventShim struct {
-	clock *manualHookClock
-	delay time.Duration
-}
+const messageStart = "event: message_start\ndata: " + `{"type":"message_start","message":{"id":"m","model":"reported","usage":{"input_tokens":1,"output_tokens":2}}}` + "\n\n"
 
-func (s *advancingEventShim) TransformEvent(_ context.Context, frame sse.Frame) []sse.Frame {
-	s.clock.Advance(s.delay)
-	return []sse.Frame{frame}
-}
-
-type panickingEventShim struct {
-	clock *manualHookClock
-	delay time.Duration
-}
-
-func (s *panickingEventShim) TransformEvent(context.Context, sse.Frame) []sse.Frame {
-	s.clock.Advance(s.delay)
-	panic("SECRET-PANIC-VALUE")
-}
-
-type postTerminalPanickingEventShim struct {
-	clock *manualHookClock
-	delay time.Duration
-}
-
-func (s *postTerminalPanickingEventShim) TransformEvent(_ context.Context, frame sse.Frame) []sse.Frame {
-	if frame.Type == "message_stop" || frame.Type == "interaction.completed" {
-		return []sse.Frame{frame}
-	}
-	s.clock.Advance(s.delay)
-	panic("SECRET-POST-TERMINAL-PANIC")
-}
-
-type holdingEventShim struct {
-	held []sse.Frame
-}
-
-func (s *holdingEventShim) TransformEvent(_ context.Context, frame sse.Frame) []sse.Frame {
-	s.held = append(s.held, frame)
-	return nil
-}
-
-func (s *holdingEventShim) Finalize(context.Context) []sse.Frame {
-	return s.held
-}
-
-type prefixingEventShim struct{}
-
-func (*prefixingEventShim) TransformEvent(_ context.Context, frame sse.Frame) []sse.Frame {
-	frame.Raw = append([]byte(": outer-transform\n"), frame.Raw...)
-	return []sse.Frame{frame}
-}
-
-type finalizePanickingEventShim struct {
-	clock *manualHookClock
-	delay time.Duration
-}
-
-func (*finalizePanickingEventShim) TransformEvent(context.Context, sse.Frame) []sse.Frame {
-	return nil
-}
-
-func (s *finalizePanickingEventShim) Finalize(context.Context) []sse.Frame {
-	s.clock.Advance(s.delay)
-	panic("SECRET-FINALIZE-PANIC")
+func messageObserver(name string, observe func(messages.Completion)) shim.Registration {
+	return shim.Registration{Name: name, Enabled: true, Messages: func(context.Context) messages.Hooks {
+		return messages.Hooks{ObserveCompletion: observe}
+	}}
 }
 
 func assertHookOverrunPair(t *testing.T, logText, shimName, hook string) {
@@ -1014,13 +954,13 @@ func TestForwardUsesConfiguredHookOverrunThresholdAndCorrelatedContext(t *testin
 				"Content-Type":                 {"text/event-stream"},
 				upstreampolicy.RequestIDHeader: {upstreamRequestID},
 			},
-			Body:    io.NopCloser(strings.NewReader(terminal)),
+			Body:    io.NopCloser(strings.NewReader(messageStart + terminal)),
 			Request: r,
 		}, nil
 	})
-	registry := shim.Registry{shimtest.HTTP("delayed-event", func(context.Context) any {
-		return &advancingEventShim{clock: clock, delay: threshold}
-	}, endpoint.AnthropicMessages())}
+	registry := shim.Registry{messageObserver("delayed-event", func(messages.Completion) {
+		clock.Advance(threshold)
+	})}
 	var logs bytes.Buffer
 	base, err := logging.NewWithWriter(&logs, config.ServeConfig{LogLevel: "info", LogFormat: "text"})
 	if err != nil {
@@ -1045,8 +985,8 @@ func TestForwardUsesConfiguredHookOverrunThresholdAndCorrelatedContext(t *testin
 	forwarder.Handler(endpoint.AnthropicMessages())(recorder, req)
 	publication := summary.Finish(requestsummary.ResponseResult{})
 
-	if got := recorder.Body.String(); got != terminal {
-		t.Fatalf("body = %q, want unchanged terminal %q", got, terminal)
+	if got := recorder.Body.String(); got != messageStart+terminal {
+		t.Fatalf("body = %q, want unchanged stream %q", got, messageStart+terminal)
 	}
 	assertHookOverruns(t, publication, 1)
 	overrunLines := []string{}
@@ -1072,7 +1012,7 @@ func TestForwardUsesConfiguredHookOverrunThresholdAndCorrelatedContext(t *testin
 }
 
 func TestForwardStreamShimPanicRendersNativeTerminalAndReleasesUpstream(t *testing.T) {
-	const upstreamFrame = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"secret\":\"must-not-leak\"}\n\n"
+	const upstreamFrame = messageStart + "event: message_stop\ndata: {\"type\":\"message_stop\",\"secret\":\"must-not-leak\"}\n\n"
 	threshold := 375 * time.Millisecond
 	clock := newManualHookClock()
 	body := &observedReadCloser{reader: strings.NewReader(upstreamFrame)}
@@ -1084,9 +1024,10 @@ func TestForwardStreamShimPanicRendersNativeTerminalAndReleasesUpstream(t *testi
 			Request:    r,
 		}, nil
 	})
-	registry := shim.Registry{shimtest.HTTP("panicking-event", func(context.Context) any {
-		return &panickingEventShim{clock: clock, delay: threshold}
-	}, endpoint.AnthropicMessages())}
+	registry := shim.Registry{messageObserver("panicking-event", func(messages.Completion) {
+		clock.Advance(threshold)
+		panic("SECRET-PANIC-VALUE")
+	})}
 	var logs bytes.Buffer
 	logger, err := logging.NewWithWriter(&logs, config.ServeConfig{LogLevel: "info", LogFormat: "text"})
 	if err != nil {
@@ -1100,13 +1041,13 @@ func TestForwardStreamShimPanicRendersNativeTerminalAndReleasesUpstream(t *testi
 
 	f.Handler(endpoint.AnthropicMessages())(rec, req)
 
-	const want = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"copilotd: shim failed\"}}\n\n"
+	const want = messageStart + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"copilotd: shim failed\"}}\n\n"
 	if got := rec.Body.String(); got != want {
-		t.Errorf("body = %q, want one native shim terminal %q", got, want)
+		t.Errorf("body = %q, want start and one native shim terminal %q", got, want)
 	}
 	result, ok := stream.finish()
-	if !ok || result.Outcome != sse.OutcomeShimError || result.Frames != 0 {
-		t.Errorf("stream result = %#v, %t, want shim_error with zero transformed frames", result, ok)
+	if !ok || result.Outcome != sse.OutcomeShimError || result.Frames != 1 {
+		t.Errorf("stream result = %#v, %t, want shim_error with only the start frame", result, ok)
 	}
 	if !body.closed {
 		t.Error("upstream body is open after stream shim panic")
@@ -1118,8 +1059,8 @@ func TestForwardStreamShimPanicRendersNativeTerminalAndReleasesUpstream(t *testi
 }
 
 func TestForwardSuppressesPostTerminalShimPanicAndRecordsIt(t *testing.T) {
-	const terminal = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
-	const trailing = "event: vendor.trailing\ndata: SECRET-TRAILING-CONTENT\n\n"
+	const terminal = "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n"
+	const trailing = "event: response.completed\ndata: " + `{"type":"response.completed","response":{"id":"SECRET-TRAILING-CONTENT","status":"completed","model":"m","usage":{"input_tokens":1,"output_tokens":2}}}` + "\n\n"
 	const requestID = "suppressed-shim-request-id"
 	const upstreamRequestID = "suppressed-shim-upstream-id"
 	threshold := 375 * time.Millisecond
@@ -1136,21 +1077,24 @@ func TestForwardSuppressesPostTerminalShimPanicAndRecordsIt(t *testing.T) {
 			Request: r,
 		}, nil
 	})
-	registry := shim.Registry{shimtest.HTTP("post-terminal-panic", func(context.Context) any {
-		return &postTerminalPanickingEventShim{clock: clock, delay: threshold}
-	}, endpoint.AnthropicMessages())}
+	registry := shim.Registry{{Name: "post-terminal-panic", Enabled: true, ResponsesHTTP: func(context.Context) responses.HTTPHooks {
+		return responses.HTTPHooks{ObserveCompletion: func(responses.Completion) {
+			clock.Advance(threshold)
+			panic("SECRET-POST-TERMINAL-PANIC")
+		}}
+	}}}
 	var logs bytes.Buffer
 	logger, err := logging.NewWithWriter(&logs, config.ServeConfig{LogLevel: "info", LogFormat: "text"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	f := newMonitoredTestForwarder(readyStub("https://upstream.invalid"), transport, logger, registry, threshold, clock)
-	req := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
+	req := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{"stream":true}`))
 	ctx, stream := beginStreamPublication(logging.WithRequestID(req.Context(), requestID))
 	req = req.WithContext(ctx)
 	rec := newDeadlineRecorder()
 
-	f.Handler(endpoint.AnthropicMessages())(rec, req)
+	f.Handler(endpoint.OpenAIResponsesHTTP())(rec, req)
 
 	if got := rec.Body.String(); got != terminal {
 		t.Errorf("body = %q, want only upstream terminal %q", got, terminal)
@@ -1175,85 +1119,6 @@ func TestForwardSuppressesPostTerminalShimPanicAndRecordsIt(t *testing.T) {
 	if !body.closed {
 		t.Error("upstream body is open after suppressed shim panic")
 	}
-}
-
-func TestForwardComposesHeldFinalizeOutputThroughOuterShim(t *testing.T) {
-	const terminal = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
-	body := &observedReadCloser{reader: strings.NewReader(terminal)}
-	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": {"text/event-stream"}},
-			Body:       body,
-			Request:    r,
-		}, nil
-	})
-	registry := shim.Registry{
-		shimtest.HTTP("outer-prefix", func(context.Context) any { return &prefixingEventShim{} }, endpoint.AnthropicMessages()),
-		shimtest.HTTP("inner-hold", func(context.Context) any { return &holdingEventShim{} }, endpoint.AnthropicMessages()),
-	}
-	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
-	req := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
-	ctx, stream := beginStreamPublication(req.Context())
-	req = req.WithContext(ctx)
-	rec := newDeadlineRecorder()
-
-	f.Handler(endpoint.AnthropicMessages())(rec, req)
-
-	want := ": outer-transform\n" + terminal
-	if got := rec.Body.String(); got != want {
-		t.Errorf("body = %q, want fully composed held terminal %q", got, want)
-	}
-	result, ok := stream.finish()
-	if !ok || result.Outcome != sse.OutcomeClean || result.Frames != 1 {
-		t.Errorf("stream result = %#v, %t, want clean with one finalized frame", result, ok)
-	}
-	if !body.closed {
-		t.Error("upstream body is open after finalized stream")
-	}
-}
-
-func TestForwardFinalizePanicRendersNativeTerminalAndReleasesUpstream(t *testing.T) {
-	const upstreamFrame = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\"}\n\n"
-	threshold := 375 * time.Millisecond
-	clock := newManualHookClock()
-	body := &observedReadCloser{reader: strings.NewReader(upstreamFrame)}
-	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": {"text/event-stream"}},
-			Body:       body,
-			Request:    r,
-		}, nil
-	})
-	registry := shim.Registry{shimtest.HTTP("finalize-panic", func(context.Context) any {
-		return &finalizePanickingEventShim{clock: clock, delay: threshold}
-	}, endpoint.AnthropicMessages())}
-	var logs bytes.Buffer
-	logger, err := logging.NewWithWriter(&logs, config.ServeConfig{LogLevel: "info", LogFormat: "text"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := newMonitoredTestForwarder(readyStub("https://upstream.invalid"), transport, logger, registry, threshold, clock)
-	req := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
-	ctx, stream := beginStreamPublication(req.Context())
-	req = req.WithContext(ctx)
-	rec := newDeadlineRecorder()
-
-	f.Handler(endpoint.AnthropicMessages())(rec, req)
-
-	const want = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"copilotd: shim failed\"}}\n\n"
-	if got := rec.Body.String(); got != want {
-		t.Errorf("body = %q, want one native shim terminal %q", got, want)
-	}
-	result, ok := stream.finish()
-	if !ok || result.Outcome != sse.OutcomeShimError || result.Frames != 0 {
-		t.Errorf("stream result = %#v, %t, want shim_error with no partial frames", result, ok)
-	}
-	if !body.closed {
-		t.Error("upstream body is open after Finalize panic")
-	}
-	assertHookOverrunPair(t, logs.String(), "finalize-panic", "stream_finalize")
 }
 
 func TestForwardEndpointContractControlsEventStreamProcessing(t *testing.T) {
@@ -1653,7 +1518,7 @@ func TestForwardReportsDataTypeFallbacks(t *testing.T) {
 	}
 }
 
-func googleStreamForwarder(body io.ReadCloser, registry shim.Registry) *Forwarder {
+func googleStreamForwarder(body io.ReadCloser) *Forwarder {
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusCreated,
@@ -1661,14 +1526,14 @@ func googleStreamForwarder(body io.ReadCloser, registry shim.Registry) *Forwarde
 			Body:       body, Request: r,
 		}, nil
 	})
-	return newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Minute, time.Minute, 25*time.Second, 10*time.Second, 1<<20, 1<<20, registry)
+	return newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Minute, time.Minute, 25*time.Second, 10*time.Second, 1<<20, 1<<20, nil)
 }
 
 func TestGoogleStreamIdle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		body, upstream := io.Pipe()
 		defer upstream.Close()
-		f := googleStreamForwarder(body, nil)
+		f := googleStreamForwarder(body)
 		ctx, stream := beginStreamPublication(t.Context())
 		req := httptest.NewRequestWithContext(ctx, "POST", "/google/v1/interactions", nil)
 		rec := newDeadlineRecorder()
@@ -1690,18 +1555,22 @@ func TestGoogleStreamDrainsLateTrailerWithoutKeepalives(t *testing.T) {
 		const terminal = "event: interaction.completed\ndata: {}\n\n"
 		const trailer = "event: done\ndata: [DONE]\n\n"
 		body, upstream := io.Pipe()
-		f := googleStreamForwarder(body, nil)
+		f := googleStreamForwarder(body)
+		ctx, stream := beginStreamPublication(t.Context())
 		rec := newDeadlineRecorder()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			f.Handler(endpoint.GoogleInteractions())(rec, httptest.NewRequest("POST", "/google/v1/interactions", nil))
+			f.Handler(endpoint.GoogleInteractions())(rec, httptest.NewRequestWithContext(ctx, "POST", "/google/v1/interactions", nil))
 		}()
 		_, _ = io.WriteString(upstream, terminal)
 		time.Sleep(15 * time.Second) // Past the keepalive tick, before the upstream stall deadline.
 		_, _ = io.WriteString(upstream, trailer)
 		upstream.Close()
 		<-done
+		if got, ok := stream.finish(); !ok || got.Outcome != sse.OutcomeClean || got.Frames != 2 || got.Keepalives != 0 {
+			t.Errorf("late trailer result = %+v; want two frames and no keepalives", got)
+		}
 		if got := rec.Body.String(); got != terminal+trailer {
 			t.Errorf("expected delayed trailer with no idle comment; got %q", got)
 		}
@@ -1728,7 +1597,7 @@ func TestGoogleStreamTerminals(t *testing.T) {
 		{"data alone", "data: [DONE]\n\n", truncated, sse.OutcomeSynthesized, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := googleStreamForwarder(io.NopCloser(strings.NewReader(tc.wire)), nil)
+			f := googleStreamForwarder(io.NopCloser(strings.NewReader(tc.wire)))
 			ctx, stream := beginStreamPublication(t.Context())
 			req := httptest.NewRequestWithContext(ctx, "POST", "/google/v1/interactions", nil)
 			rec := newDeadlineRecorder()
@@ -1743,6 +1612,8 @@ func TestGoogleStreamTerminals(t *testing.T) {
 	}
 }
 
+// Interactions has no completion hook. Inject failures at the pump boundary
+// to exercise its native error renderer and optional trailer policy.
 func TestGoogleStreamShimPanic(t *testing.T) {
 	const terminal = "event: interaction.completed\ndata: {}\n\n"
 	const trailer = "event: done\ndata: [DONE]\n\n"
@@ -1756,16 +1627,18 @@ func TestGoogleStreamShimPanic(t *testing.T) {
 		{"after terminal", terminal + trailer, terminal, sse.OutcomeClean, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			registry := shim.Registry{shimtest.HTTP("panic", func(context.Context) any {
-				return &postTerminalPanickingEventShim{clock: newManualHookClock()}
-			}, endpoint.GoogleInteractions())}
-			f := googleStreamForwarder(io.NopCloser(strings.NewReader(tc.wire)), registry)
-			ctx, stream := beginStreamPublication(t.Context())
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			policy := streamPolicy(endpoint.GoogleInteractions(), time.Second, 0, 0, nil, nil)
+			policy.SuppressedShimErrors = sse.NewSuppressedShimErrorCounter()
 			rec := newDeadlineRecorder()
-			f.Handler(endpoint.GoogleInteractions())(rec, httptest.NewRequestWithContext(ctx, "POST", "/google/v1/interactions", nil))
-			got, ok := stream.finish()
-			if !ok || got.Outcome != tc.outcome || rec.Body.String() != tc.want || f.SuppressedShimErrorCount() != tc.suppressed {
-				t.Errorf("result=%+v body=%q suppressed=%d", got, rec.Body, f.SuppressedShimErrorCount())
+			got := sse.Pump(ctx, cancel, io.NopCloser(strings.NewReader(tc.wire)), rec, slog.Default(), policy, func(f sse.Frame) {
+				if f.Type == "done" {
+					panic("trailer observer")
+				}
+			})
+			if got.Outcome != tc.outcome || rec.Body.String() != tc.want || policy.SuppressedShimErrors.Count() != tc.suppressed {
+				t.Errorf("result=%+v body=%q suppressed=%d", got, rec.Body, policy.SuppressedShimErrors.Count())
 			}
 		})
 	}
@@ -1779,7 +1652,7 @@ func TestGoogleStreamInterrupted(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				body, upstream := io.Pipe()
 				defer upstream.Close()
-				f := googleStreamForwarder(body, nil)
+				f := googleStreamForwarder(body)
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				ctx, stream := beginStreamPublication(ctx)

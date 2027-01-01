@@ -1,8 +1,6 @@
 package shim
 
 import (
-	"context"
-
 	"github.com/ningw42/copilotd/internal/protocol/chatcompletions"
 	"github.com/ningw42/copilotd/internal/protocol/counttokens"
 	"github.com/ningw42/copilotd/internal/protocol/interactions"
@@ -49,11 +47,10 @@ func responsesHTTPHooks(h responses.HTTPHooks) hooks {
 	step := requestHooks(wire.RewriteRequestModel, h.RewriteRequestModel, h.ObserveRequestedModel)
 	if h.ObserveCompletion != nil {
 		step.observeBuffered = bufferedObserver(wire.BufferedResponse, h.ObserveCompletion)
-		step.event = func(_ context.Context, f sse.Frame) []sse.Frame {
+		step.observeFrame = func(f sse.Frame) {
 			if c, ok := wire.ResponseFrame(f); ok {
 				h.ObserveCompletion(c)
 			}
-			return []sse.Frame{f}
 		}
 	}
 	return step
@@ -64,9 +61,8 @@ func messagesHooks(h messages.Hooks) hooks {
 	if h.ObserveCompletion != nil {
 		step.observeBuffered = bufferedObserver(wire.BufferedMessage, h.ObserveCompletion)
 		var stream wire.MessageStream
-		step.event = func(_ context.Context, f sse.Frame) []sse.Frame {
+		step.observeFrame = func(f sse.Frame) {
 			stream.Observe(f, h.ObserveCompletion)
-			return []sse.Frame{f}
 		}
 	}
 	return step
