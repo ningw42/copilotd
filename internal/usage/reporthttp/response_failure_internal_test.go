@@ -5,10 +5,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ningw42/copilotd/internal/usage/report"
+	"github.com/ningw42/copilotd/internal/usage/reporttest"
 )
 
 type syntheticRoundTripper func(*http.Request) (*http.Response, error)
@@ -83,5 +86,53 @@ func TestClientNon2xxSyntheticCloseFailureRetainsSafeMetadata(t *testing.T) {
 				t.Fatalf("unbounded diagnostic length %d", len(message))
 			}
 		})
+	}
+}
+
+// Cancel at a late validation checkpoint, after the strict syntax pass.
+// A synchronous transport keeps network scheduling out of the check count.
+type decodeCancelContext struct {
+	context.Context
+	checks, cancelAt int
+	cancel           context.CancelFunc
+}
+
+func (c *decodeCancelContext) Err() error {
+	c.checks++
+	if c.checks == c.cancelAt {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestV2ClientPreservesCancellationDuringValidation(t *testing.T) {
+	client, err := NewClient("http://unused.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := Handler(report.New(reporttest.History(), reporttest.EmptyPrices(t)).Query)
+	client.http.Transport = syntheticRoundTripper(func(r *http.Request) (*http.Response, error) {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, httptest.NewRequest("GET", r.URL.String(), nil))
+		return rr.Result(), nil
+	})
+	fetch := func(at int) (int, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		c := &decodeCancelContext{Context: ctx, cancelAt: at, cancel: cancel}
+		result, raw, err := client.FetchReport(c, report.Query{Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-03"})
+		if err != nil && (raw != nil || result.SchemaVersion != 0) {
+			t.Fatal("returned partial data")
+		}
+		return c.checks, err
+	}
+	checks, err := fetch(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, offset := range []int{1, 5, 12} {
+		if _, err := fetch(checks - offset); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled %d checks before completion: %v", offset, err)
+		}
 	}
 }

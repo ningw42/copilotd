@@ -13,6 +13,16 @@ import (
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 )
 
+// ProtocolFilter admits the report-only "all" selection. A stored Turn
+// and a HistoryScan never carry this sentinel as a Protocol.
+type ProtocolFilter string
+
+const AllProtocols ProtocolFilter = "all"
+
+func (f ProtocolFilter) Valid() bool {
+	return f == AllProtocols || f == ProtocolFilter(usage.ProtocolMessages) || f == ProtocolFilter(usage.ProtocolResponses)
+}
+
 // Query selects daemon-owned calendar aggregation in a named timezone.
 // Empty Period selects day. Model selects an exact Reported model; nil selects all.
 type Query struct {
@@ -20,6 +30,9 @@ type Query struct {
 	Since    string
 	Until    string
 	Timezone string
+	// Protocol selects unified reporting (all, messages or responses). Until
+	// the CLI cuts over, an omitted Protocol selects the v1 Surface report.
+	Protocol ProtocolFilter
 	Surface  string
 	Model    *string
 }
@@ -101,12 +114,13 @@ type Section struct {
 	Total  Total        `json:"total"`
 }
 type Bucket struct {
-	StartDate    string    `json:"start_date"`
-	UntilDate    string    `json:"until_date"`
-	RangeStart   time.Time `json:"range_start"`
-	RangeEnd     time.Time `json:"range_end"`
-	RangePartial bool      `json:"range_partial"`
-	InProgress   bool      `json:"in_progress"`
+	StartDate    string     `json:"start_date"`
+	UntilDate    string     `json:"until_date"`
+	RangeStart   time.Time  `json:"range_start"`
+	RangeEnd     time.Time  `json:"range_end"`
+	RangePartial bool       `json:"range_partial"`
+	InProgress   bool       `json:"in_progress"`
+	Total        *Aggregate `json:"-"` // v2 subtotal, including empty periods
 }
 
 // PricingProvenance identifies the original-provider tariff benchmark captured
@@ -125,19 +139,23 @@ type PricingProvenance struct {
 // Report is an independent materialized snapshot. Generation time is the query
 // clock, not a watermark or a promise that queued observations were persisted.
 type Report struct {
-	SchemaVersion int       `json:"schema_version"`
-	GeneratedAt   time.Time `json:"generated_at"`
-	Timezone      string    `json:"timezone"`
-	Period        string    `json:"period"`
-	Since         string    `json:"since"`
-	Until         string    `json:"until"`
-	WindowStart   time.Time `json:"window_start"`
-	WindowEnd     time.Time `json:"window_end"`
-	Scope         string    `json:"scope"`
-	Collection    string    `json:"collection"`
-	Surface       string    `json:"surface"`
-	Model         *string   `json:"model"`
-	Buckets       []Bucket  `json:"buckets"`
+	SchemaVersion int              `json:"schema_version"`
+	GeneratedAt   time.Time        `json:"generated_at"`
+	Timezone      string           `json:"timezone"`
+	Period        string           `json:"period"`
+	Since         string           `json:"since"`
+	Until         string           `json:"until"`
+	WindowStart   time.Time        `json:"window_start"`
+	WindowEnd     time.Time        `json:"window_end"`
+	Scope         string           `json:"scope"`
+	Collection    string           `json:"collection"`
+	Surface       string           `json:"surface,omitempty"`
+	Protocol      ProtocolFilter   `json:"protocol,omitempty"`
+	Rows          []ModelRow       `json:"-"`
+	Models        []ModelAggregate `json:"-"`
+	Total         Aggregate        `json:"-"`
+	Model         *string          `json:"model"`
+	Buckets       []Bucket         `json:"buckets"`
 	// Pricing is always non-nil for Reporter.Query results. A nil value is
 	// reserved for a client's validated all-absent response from an older daemon.
 	Pricing   *PricingProvenance `json:"-"`
@@ -155,12 +173,24 @@ type NativeMetric struct {
 // OpenAINativeMetrics describes the frozen native projection; subsets are never
 // added to their containing counts. The returned list is independent of
 // internal state.
-func OpenAINativeMetrics() []NativeMetric { return nativeMetrics(usage.ResponsesProjection()) }
+func OpenAINativeMetrics() []NativeMetric { return NativeMetrics(usage.ProtocolResponses) }
 
 // AnthropicNativeMetrics describes the frozen native projection. Input is the
 // uncached remainder; TTL counts are cache-creation subsets and thinking is
 // inside output. The returned list is independent of internal state.
-func AnthropicNativeMetrics() []NativeMetric { return nativeMetrics(usage.MessagesProjection()) }
+func AnthropicNativeMetrics() []NativeMetric { return NativeMetrics(usage.ProtocolMessages) }
+
+// NativeMetrics returns the Protocol's complete projection or nil if unknown.
+func NativeMetrics(protocol usage.Protocol) []NativeMetric {
+	switch protocol {
+	case usage.ProtocolMessages:
+		return nativeMetrics(usage.MessagesProjection())
+	case usage.ProtocolResponses:
+		return nativeMetrics(usage.ResponsesProjection())
+	default:
+		return nil
+	}
+}
 
 // OpenAIMetrics names OpenAINativeMetrics in the same order.
 func OpenAIMetrics() []string { return metricNames(OpenAINativeMetrics()) }
@@ -215,11 +245,25 @@ func (r *Reporter) Query(ctx context.Context, q Query) (result Report, err error
 	if q.Period == "" {
 		q.Period = "day"
 	}
-	if q.Surface == "" {
-		q.Surface = "all"
+	if q.Period != "day" && q.Period != "week" && q.Period != "month" && q.Period != "year" {
+		return Report{}, invalid("Select a day/week/month/year period.")
 	}
-	if (q.Surface != "all" && q.Surface != "openai" && q.Surface != "anthropic") || (q.Period != "day" && q.Period != "week" && q.Period != "month" && q.Period != "year") {
-		return Report{}, invalid("Select a supported Surface and day/week/month/year period.")
+	version := 2
+	switch {
+	case q.Protocol.Valid():
+		if q.Surface != "" {
+			return Report{}, invalid("Select a Protocol, not a Surface.")
+		}
+	case q.Protocol == "": // Temporary v1 compatibility for #342.
+		version = 1
+		if q.Surface == "" {
+			q.Surface = "all"
+		}
+		if q.Surface != "all" && q.Surface != "openai" && q.Surface != "anthropic" {
+			return Report{}, invalid("Select a supported Surface.")
+		}
+	default:
+		return Report{}, invalid("Select all, messages or responses.")
 	}
 	if q.Model != nil && (*q.Model == "" || !utf8.ValidString(*q.Model)) {
 		return Report{}, invalid("Supply a non-empty valid UTF-8 Reported model.")
@@ -242,7 +286,7 @@ func (r *Reporter) Query(ctx context.Context, q Query) (result Report, err error
 	if err := budget.retainIdentityBytes(charged); err != nil {
 		return Report{}, err
 	}
-	result = Report{SchemaVersion: 1, GeneratedAt: now, Timezone: q.Timezone, Period: q.Period, Since: q.Since, Until: q.Until, Surface: q.Surface, Model: q.Model, WindowStart: start, WindowEnd: end, Scope: "configured_database", Collection: "best_effort", Buckets: buckets, Pricing: pricingProvenance(status)}
+	result = Report{SchemaVersion: version, Protocol: q.Protocol, GeneratedAt: now, Timezone: q.Timezone, Period: q.Period, Since: q.Since, Until: q.Until, Surface: q.Surface, Model: q.Model, WindowStart: start, WindowEnd: end, Scope: "configured_database", Collection: "best_effort", Buckets: buckets, Pricing: pricingProvenance(status)}
 	if err := r.aggregate(ctx, &result, &budget, valuation); err != nil {
 		return Report{}, err
 	}

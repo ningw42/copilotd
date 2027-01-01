@@ -19,6 +19,9 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if result.SchemaVersion == 2 && result.Pricing == nil {
+		return nil, errInvalidPricingProvenance
+	}
 	if err := validatePricingProvenance(result.Pricing); err != nil {
 		return nil, err
 	}
@@ -33,7 +36,7 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 		Pricing   *wirePricing `json:"pricing,omitempty"`
 		Anthropic *int         `json:"anthropic,omitempty"`
 		OpenAI    *int         `json:"openai,omitempty"`
-	}{Report: &result, Pricing: pricingForWire(result.Pricing)})
+	}{Report: &result, Pricing: (*wirePricing)(result.Pricing)})
 	if err != nil {
 		return nil, err
 	}
@@ -43,9 +46,23 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 		if i > 0 {
 			out.append([]byte(","))
 		}
-		out.value(bucket)
+		if result.SchemaVersion == 2 {
+			if bucket.Total == nil {
+				return nil, errors.New("missing report bucket total")
+			}
+			out.value(struct {
+				report.Bucket
+				Total wireAggregate `json:"total"`
+			}{bucket, aggregateForWire(*bucket.Total)})
+		} else {
+			out.value(bucket)
+		}
 	}
 	out.append([]byte("]"))
+	if result.SchemaVersion == 2 {
+		out.unified(result)
+		return out.body, out.err
+	}
 	for _, native := range []struct {
 		name    string
 		section *report.Section
@@ -59,7 +76,7 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 				out.append([]byte(","))
 			}
 			model := modelTotalForWire(row.ModelTotal, result.Pricing != nil)
-			out.model(model, wireRow{
+			out.model(wireRow{
 				BucketStart:    row.BucketStart,
 				wireModelTotal: model,
 			})
@@ -69,8 +86,7 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 			if i > 0 {
 				out.append([]byte(","))
 			}
-			wire := modelTotalForWire(model, result.Pricing != nil)
-			out.model(wire, wire)
+			out.model(modelTotalForWire(model, result.Pricing != nil))
 		}
 		out.append([]byte(`],"total":`))
 		out.value(totalForWire(native.section.Total, result.Pricing != nil))
@@ -78,6 +94,49 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 	}
 	out.append([]byte("}"))
 	return out.body, out.err
+}
+
+type wireAggregate struct {
+	report.Aggregate
+	Cost *wireCost `json:"cost"`
+}
+
+func aggregateForWire(a report.Aggregate) wireAggregate {
+	return wireAggregate{Aggregate: a, Cost: costForWire(a.Cost)}
+}
+
+type wireModelAggregate struct {
+	BucketStart string `json:"bucket_start,omitempty"`
+	wireIdentity
+	wireAggregate
+}
+
+func (b *boundedJSON) unified(r report.Report) {
+	b.append([]byte(`,"rows":[`))
+	for i, row := range r.Rows {
+		b.modelAggregate(i, row.BucketStart, row.ModelAggregate)
+	}
+	b.append([]byte(`],"models":[`))
+	for i, model := range r.Models {
+		b.modelAggregate(i, "", model)
+	}
+	b.append([]byte(`],"total":`))
+	b.value(aggregateForWire(r.Total))
+	b.append([]byte("}"))
+}
+
+func (b *boundedJSON) modelAggregate(i int, bucket string, model report.ModelAggregate) {
+	if b.err != nil {
+		return
+	}
+	if i > 0 {
+		b.append([]byte(","))
+	}
+	b.model(wireModelAggregate{
+		BucketStart:   bucket,
+		wireIdentity:  wireIdentity{Model: model.Model, PricingMatch: new(wirePricingMatch(model.PricingMatch))},
+		wireAggregate: aggregateForWire(model.Aggregate),
+	})
 }
 
 type wirePricing struct {
@@ -117,9 +176,13 @@ type wireTotal struct {
 	Cost  *wireCost                `json:"cost,omitempty"`
 }
 
-type wireModelTotal struct {
+type wireIdentity struct {
 	Model        string            `json:"model"`
 	PricingMatch *wirePricingMatch `json:"pricing_match,omitempty"`
+}
+
+type wireModelTotal struct {
+	wireIdentity
 	wireTotal
 }
 
@@ -148,44 +211,30 @@ func validatePricingProvenance(provenance *report.PricingProvenance) error {
 	return nil
 }
 
-func pricingForWire(value *report.PricingProvenance) *wirePricing {
-	if value == nil {
-		return nil
+func costForWire(cost report.Cost) *wireCost {
+	var amount *string
+	if cost.Amount != nil {
+		text := cost.Amount.String()
+		amount = &text
 	}
-	return &wirePricing{
-		Dataset: value.Dataset, Currency: value.Currency, Basis: value.Basis,
-		CacheWritePolicy: value.CacheWritePolicy, Version: value.Version,
-		Source: value.Source, LastSuccess: value.LastSuccess,
+	return &wireCost{
+		Amount: amount, PricedTurns: cost.PricedTurns,
+		Unpriced: wireUnpricedCoverage(cost.Unpriced),
 	}
 }
 
 func totalForWire(value report.Total, pricingPresent bool) wireTotal {
 	wire := wireTotal{Turns: value.Turns, Usage: value.Usage}
 	if pricingPresent {
-		var amount *string
-		if value.Cost.Amount != nil {
-			text := value.Cost.Amount.String()
-			amount = &text
-		}
-		wire.Cost = &wireCost{
-			Amount: amount, PricedTurns: value.Cost.PricedTurns,
-			Unpriced: wireUnpricedCoverage{
-				UnknownModel: value.Cost.Unpriced.UnknownModel, AmbiguousModel: value.Cost.Unpriced.AmbiguousModel,
-				MissingRate: value.Cost.Unpriced.MissingRate, MissingUsage: value.Cost.Unpriced.MissingUsage,
-				InconsistentUsage: value.Cost.Unpriced.InconsistentUsage,
-			},
-		}
+		wire.Cost = costForWire(value.Cost)
 	}
 	return wire
 }
 
 func modelTotalForWire(value report.ModelTotal, pricingPresent bool) wireModelTotal {
-	wire := wireModelTotal{Model: value.Model, wireTotal: totalForWire(value.Total, pricingPresent)}
+	wire := wireModelTotal{wireIdentity: wireIdentity{Model: value.Model}, wireTotal: totalForWire(value.Total, pricingPresent)}
 	if pricingPresent {
-		wire.PricingMatch = &wirePricingMatch{
-			Status: value.PricingMatch.Status, Provider: value.PricingMatch.Provider,
-			Model: value.PricingMatch.Model, Method: value.PricingMatch.Method,
-		}
+		wire.PricingMatch = new(wirePricingMatch(value.PricingMatch))
 	}
 	return wire
 }
@@ -204,7 +253,7 @@ func (b *boundedJSON) append(fragment []byte) {
 		return
 	}
 	if len(fragment) > MaxBodyBytes-len(b.body) {
-		b.err = &report.Error{Code: report.TooLarge, Message: "Encoded report exceeds 8 MiB; narrow the range or model/Surface selection."}
+		b.err = &report.Error{Code: report.TooLarge, Message: "Encoded report exceeds 8 MiB; narrow the range or model selection."}
 		return
 	}
 	b.body = append(b.body, fragment...)
@@ -223,17 +272,21 @@ func (b *boundedJSON) value(value any) {
 	}
 	b.append(fragment)
 }
-func (b *boundedJSON) model(model wireModelTotal, value any) {
+func (b *boundedJSON) model(value interface{ checkIdentity() error }) {
 	if b.err != nil {
 		return
 	}
-	if len(model.Model) > report.MaxModelBytes {
-		b.err = &report.Error{Code: report.TooLarge, Message: "Model exceeds the report size limit."}
-		return
+	if b.err = value.checkIdentity(); b.err == nil {
+		b.value(value)
 	}
-	if match := model.PricingMatch; match != nil && (len(match.Provider) > 1024 || len(match.Model) > 1024) {
-		b.err = &report.Error{Code: report.TooLarge, Message: "Pricing identity exceeds the report size limit."}
-		return
+}
+
+func (id wireIdentity) checkIdentity() error {
+	if len(id.Model) > report.MaxModelBytes {
+		return &report.Error{Code: report.TooLarge, Message: "Model exceeds the report size limit."}
 	}
-	b.value(value)
+	if match := id.PricingMatch; match != nil && (len(match.Provider) > 1024 || len(match.Model) > 1024) {
+		return &report.Error{Code: report.TooLarge, Message: "Pricing identity exceeds the report size limit."}
+	}
+	return nil
 }

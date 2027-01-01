@@ -21,11 +21,16 @@ import (
 
 type controlledWriter struct {
 	*httptest.ResponseRecorder
-	deadline time.Time
-	entered  chan struct{}
-	release  <-chan struct{}
+	deadline     time.Time
+	readDeadline time.Time
+	entered      chan struct{}
+	release      <-chan struct{}
 }
 
+func (w *controlledWriter) SetReadDeadline(deadline time.Time) error {
+	w.readDeadline = deadline
+	return nil
+}
 func (w *controlledWriter) SetWriteDeadline(deadline time.Time) error {
 	w.deadline = deadline
 	return nil
@@ -358,27 +363,37 @@ func TestHandlerBoundsEncodingAndEveryWrite(t *testing.T) {
 }
 
 func TestHandlerRetainsAdmissionWhileResponseWriteBlocks(t *testing.T) {
-	handler := reporthttp.Handler(nil)
-	handler = reporthttp.Handler(func(context.Context, report.Query) (report.Report, error) { return report.Report{}, nil })
-	entered := make(chan struct{}, 2)
-	release := make(chan struct{})
-	var workers sync.WaitGroup
-	for range 2 {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
+	checkBlockedWrites(t, reporthttp.Path, reporthttp.Path)
+}
+
+func checkBlockedWrites(t *testing.T, first, second string) {
+	t.Helper()
+	handler := unifiedHandler(t)
+	entered, release := make(chan struct{}, 2), make(chan struct{})
+	var wg sync.WaitGroup
+	defer func() { close(release); wg.Wait() }()
+	for _, path := range []string{first, second} {
+		wg.Go(func() {
 			w := &controlledWriter{ResponseRecorder: httptest.NewRecorder(), entered: entered, release: release}
-			handler.ServeHTTP(w, httptest.NewRequest("GET", reporthttp.Path+"?timezone=UTC", nil))
-		}()
+			handler.ServeHTTP(w, httptest.NewRequest("GET", path+v2Range, nil))
+			if w.Code != 200 || w.readDeadline.IsZero() || w.readDeadline != w.deadline || time.Until(w.deadline) > reporthttp.WriteTimeout {
+				t.Errorf("%s status=%d read=%v write=%v", path, w.Code, w.readDeadline, w.deadline)
+			}
+		})
 	}
-	<-entered
-	<-entered
-	rr := httptest.NewRecorder()
-	handler.ServeHTTP(rr, httptest.NewRequest("GET", reporthttp.Path+"?timezone=UTC", nil))
-	close(release)
-	workers.Wait()
-	if rr.Code != 429 {
-		t.Fatalf("slow-write admission status=%d", rr.Code)
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing write")
+		}
+	}
+	for path, want := range map[string]string{reporthttp.Path: `"schema_version":1`, v2Path: `"schema_version":2`} {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, httptest.NewRequest("GET", path+v2Range, nil))
+		if rr.Code != 429 || rr.Header().Get("Retry-After") != "1" || !strings.Contains(rr.Body.String(), want+`,"error":{"code":"report_busy"`) {
+			t.Errorf("%s busy: %d %s", path, rr.Code, rr.Body.String())
+		}
 	}
 }
 
