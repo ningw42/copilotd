@@ -20,7 +20,7 @@ func TestCommandPricingJSONPreservesLiteralWireBytesIndependentOfDetails(t *test
 	}
 }
 
-func TestCommandExplainsOlderDaemonWithoutInventingCostCoverage(t *testing.T) {
+func TestCommandPropagatesDaemonUpgradeErrorWithoutOutput(t *testing.T) {
 	assertFetchFailure(t, errors.New("upgrade the copilotd daemon to serve /usage/v2/report"))
 }
 

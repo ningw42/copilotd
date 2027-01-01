@@ -48,7 +48,7 @@ func TestQueryCapturesPricingBeforeCalendarFilesystemWork(t *testing.T) {
 	during := reporttest.Prices(t, `{"mixed":{"id":"mixed","cost":{"input":10,"output":10}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:during-calendar"})
 	source := &mutablePricingSource{current: before}
 	zero := int64(0)
-	history := reporttest.History(turn("2026-09-01T12:00:00Z", "mixed", usage.OpenAIUsage{
+	history := reporttest.History(turn("2026-09-01T12:00:00Z", "mixed", usage.ResponsesUsage{
 		InputTokens: 10, OutputTokens: 2, CachedTokens: &zero, CacheWriteTokens: &zero,
 	}))
 	reader := report.New(history, source)

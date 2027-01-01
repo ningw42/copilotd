@@ -81,7 +81,7 @@ func TestStoreCreatesCurrentSchemaAndRoundTripsBothProtocols(t *testing.T) {
 	store.Record(usage.Turn{
 		At: at, RequestID: "same-correlation", CompletionID: "msg-reused", TurnIndex: 0,
 		Model: "claude-reported", Transport: usage.TransportBuffered,
-		Usage: usage.AnthropicUsage{
+		Usage: usage.MessagesUsage{
 			InputTokens: 12, OutputTokens: 9, CacheCreationInputTokens: ptr(0),
 			CacheReadInputTokens: nil, Ephemeral5mInputTokens: ptr(0),
 			Ephemeral1hInputTokens: nil, ThinkingTokens: ptr(4),
@@ -90,7 +90,7 @@ func TestStoreCreatesCurrentSchemaAndRoundTripsBothProtocols(t *testing.T) {
 	store.Record(usage.Turn{
 		At: at, RequestID: "same-correlation", CompletionID: "resp-reused", TurnIndex: 0,
 		Model: "gpt-reported", Transport: usage.TransportBuffered,
-		Usage: usage.OpenAIUsage{
+		Usage: usage.ResponsesUsage{
 			InputTokens: 8012, OutputTokens: 9, CachedTokens: ptr(6000),
 			CacheWriteTokens: ptr(2000), ReasoningTokens: ptr(0), TotalTokens: nil,
 		},
@@ -99,7 +99,7 @@ func TestStoreCreatesCurrentSchemaAndRoundTripsBothProtocols(t *testing.T) {
 	store.Record(usage.Turn{
 		At: at, RequestID: "same-correlation", CompletionID: "resp-reused", TurnIndex: 0,
 		Model: "gpt-reported", Transport: usage.TransportBuffered,
-		Usage: usage.OpenAIUsage{InputTokens: 0, OutputTokens: 0},
+		Usage: usage.ResponsesUsage{InputTokens: 0, OutputTokens: 0},
 	})
 
 	report := closeStore(t, store)
@@ -195,7 +195,7 @@ func TestStoreConcurrentFreshOpenersShareOneMigratedDatabase(t *testing.T) {
 		if err != nil {
 			t.Fatalf("opener %d: %v", index, err)
 		}
-		stores[index].Record(usage.Turn{At: time.UnixMilli(int64(index + 1)), CompletionID: fmt.Sprintf("opener-%d", index), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+		stores[index].Record(usage.Turn{At: time.UnixMilli(int64(index + 1)), CompletionID: fmt.Sprintf("opener-%d", index), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	}
 	for index, store := range stores {
 		if report := closeStore(t, store); !report.DriverCleanupCompleted || report.RuntimeWriteLosses != 0 || report.FinalFlushLosses != 0 {
@@ -266,7 +266,7 @@ func TestStoreStartupContentionBudgetExhaustionAndNonContentionFailure(t *testin
 
 func TestStoreReopenIsNoOpAndFutureSchemaFailsClosed(t *testing.T) {
 	path, first := openStore(t, io.Discard)
-	first.Record(usage.Turn{At: time.UnixMilli(1), CompletionID: "preserved", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2}})
+	first.Record(usage.Turn{At: time.UnixMilli(1), CompletionID: "preserved", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2}})
 	if report := closeStore(t, first); !report.DriverCleanupCompleted {
 		t.Fatal(report)
 	}
@@ -343,7 +343,7 @@ func TestStoreFlushesOnTimerAndShutdown(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path, store := openStore(t, io.Discard)
 			for i := range tc.count {
-				store.Record(usage.Turn{At: time.UnixMilli(int64(i + 1)), CompletionID: fmt.Sprintf("resp-%d", i), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2}})
+				store.Record(usage.Turn{At: time.UnixMilli(int64(i + 1)), CompletionID: fmt.Sprintf("resp-%d", i), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2}})
 			}
 			if tc.wait {
 				db := openExternal(t, path)
@@ -374,7 +374,7 @@ func TestStoreFlushesOnTimerAndShutdown(t *testing.T) {
 
 func TestStoreWALAllowsExternalReadSnapshotWhileWriterCommits(t *testing.T) {
 	path, store := openStore(t, io.Discard)
-	store.Record(usage.Turn{At: time.UnixMilli(1), CompletionID: "first", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+	store.Record(usage.Turn{At: time.UnixMilli(1), CompletionID: "first", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	reader := openExternal(t, path)
 	deadline := time.Now().Add(2 * time.Second)
 	var snapshotCount int
@@ -396,7 +396,7 @@ func TestStoreWALAllowsExternalReadSnapshotWhileWriterCommits(t *testing.T) {
 		t.Fatalf("initial reader snapshot = %d, %v; want 1", snapshotCount, err)
 	}
 	for i := range 128 {
-		store.Record(usage.Turn{At: time.UnixMilli(int64(i + 2)), CompletionID: fmt.Sprintf("later-%d", i), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+		store.Record(usage.Turn{At: time.UnixMilli(int64(i + 2)), CompletionID: fmt.Sprintf("later-%d", i), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	}
 	observer := openExternal(t, path)
 	deadline = time.Now().Add(2 * time.Second)
@@ -437,7 +437,7 @@ func TestStoreRuntimeContentionLosesOneBatchThenRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 128 {
-		store.Record(usage.Turn{At: time.UnixMilli(int64(i + 1)), CompletionID: fmt.Sprintf("lost-%d", i), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+		store.Record(usage.Turn{At: time.UnixMilli(int64(i + 1)), CompletionID: fmt.Sprintf("lost-%d", i), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	}
 	// Release only after the writer reports that the real bounded attempt
 	// exhausted; elapsed sleep is not evidence that the batch settled.
@@ -455,7 +455,7 @@ func TestStoreRuntimeContentionLosesOneBatchThenRecovers(t *testing.T) {
 	if _, err := otherWriter.Exec("ROLLBACK"); err != nil {
 		t.Fatal(err)
 	}
-	store.Record(usage.Turn{At: time.UnixMilli(1000), CompletionID: "recovered-after-contention", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 2, OutputTokens: 3}})
+	store.Record(usage.Turn{At: time.UnixMilli(1000), CompletionID: "recovered-after-contention", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 2, OutputTokens: 3}})
 	report := closeStore(t, store)
 	if report.RuntimeWriteLosses != 128 || report.FinalFlushLosses != 0 || !report.DriverCleanupCompleted {
 		t.Fatalf("Close report = %+v, want exactly one exhausted runtime batch", report)
@@ -482,7 +482,7 @@ func TestStoreDeadlineEdgeBeginCleanupAllowsLaterBatchAndOtherWriter(t *testing.
 		released <- err
 	})
 	for index := range 128 {
-		store.Record(usage.Turn{At: time.UnixMilli(int64(index + 1)), CompletionID: fmt.Sprintf("edge-%d", index), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+		store.Record(usage.Turn{At: time.UnixMilli(int64(index + 1)), CompletionID: fmt.Sprintf("edge-%d", index), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	}
 	if err := <-released; err != nil {
 		t.Fatal(err)
@@ -504,7 +504,7 @@ func TestStoreDeadlineEdgeBeginCleanupAllowsLaterBatchAndOtherWriter(t *testing.
 		t.Fatal(err)
 	}
 
-	store.Record(usage.Turn{At: time.UnixMilli(1000), CompletionID: "edge-recovered", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 2, OutputTokens: 3}})
+	store.Record(usage.Turn{At: time.UnixMilli(1000), CompletionID: "edge-recovered", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 2, OutputTokens: 3}})
 	report := closeStore(t, store)
 	if report.FinalFlushLosses != 0 || !report.DriverCleanupCompleted || (report.RuntimeWriteLosses != 0 && report.RuntimeWriteLosses != 128) {
 		t.Fatalf("deadline-edge report = %+v", report)
@@ -530,14 +530,14 @@ func TestStoreFullQueueDropsPromptlyWithoutSynchronousLogging(t *testing.T) {
 		t.Fatalf("hold external write lock: %v", err)
 	}
 	for i := range 128 {
-		store.Record(usage.Turn{At: time.UnixMilli(int64(i + 1)), CompletionID: fmt.Sprintf("initial-%d", i), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+		store.Record(usage.Turn{At: time.UnixMilli(int64(i + 1)), CompletionID: fmt.Sprintf("initial-%d", i), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	}
 	waitForStoreQueueToDrain(t, store)
 	for i := range 1024 {
-		store.Record(usage.Turn{At: time.UnixMilli(int64(i + 1000)), CompletionID: fmt.Sprintf("queued-%d", i), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+		store.Record(usage.Turn{At: time.UnixMilli(int64(i + 1000)), CompletionID: fmt.Sprintf("queued-%d", i), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	}
 	started := time.Now()
-	store.Record(usage.Turn{CompletionID: "must-drop", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+	store.Record(usage.Turn{CompletionID: "must-drop", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	if elapsed := time.Since(started); elapsed > 50*time.Millisecond {
 		t.Errorf("full-queue Record took %v, want prompt non-blocking return", elapsed)
 	}
@@ -604,10 +604,10 @@ func TestStoreFailedBatchIsLostAndWriterContinuesWithoutReplay(t *testing.T) {
 	}
 	// A real INSERT error rolls back even the earlier valid peer.
 	rejectInsert(t, path, "failed-invalid")
-	store.Record(usage.Turn{At: time.UnixMilli(1), CompletionID: "failed-valid", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
-	store.Record(usage.Turn{At: time.UnixMilli(2), CompletionID: "failed-invalid", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+	store.Record(usage.Turn{At: time.UnixMilli(1), CompletionID: "failed-valid", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
+	store.Record(usage.Turn{At: time.UnixMilli(2), CompletionID: "failed-invalid", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	waitForStoreLog(t, handler, "usage observations lost", 3*time.Second)
-	store.Record(usage.Turn{At: time.UnixMilli(3), CompletionID: "recovered", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 2, OutputTokens: 3}})
+	store.Record(usage.Turn{At: time.UnixMilli(3), CompletionID: "recovered", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 2, OutputTokens: 3}})
 	waitForStoreLog(t, handler, "usage storage recovered", 3*time.Second)
 	report := closeStore(t, store)
 	if report.RuntimeWriteLosses != 2 || report.FinalFlushLosses != 0 || !report.DriverCleanupCompleted {
@@ -640,7 +640,7 @@ func TestStoreRecordRacingWithCloseIsSafe(t *testing.T) {
 			defer producers.Done()
 			<-start
 			for sequence := range 200 {
-				store.Record(usage.Turn{At: time.Now(), CompletionID: fmt.Sprintf("race-%d-%d", worker, sequence), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+				store.Record(usage.Turn{At: time.Now(), CompletionID: fmt.Sprintf("race-%d-%d", worker, sequence), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 			}
 		}()
 	}
@@ -668,7 +668,7 @@ func TestStoreConcurrentSettlementNeverDoubleCountsInFlightAdmissions(t *testing
 			go func() {
 				defer producers.Done()
 				<-start
-				store.Record(usage.Turn{At: time.UnixMilli(int64(index + 1)), CompletionID: fmt.Sprintf("overtake-%d", index), Model: "m", Transport: usage.Transport("invalid"), Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+				store.Record(usage.Turn{At: time.UnixMilli(int64(index + 1)), CompletionID: fmt.Sprintf("overtake-%d", index), Model: "m", Transport: usage.Transport("invalid"), Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 			}()
 		}
 		close(start)
@@ -704,7 +704,7 @@ func TestStoreFinalSettlementCountsEveryCompletedRecordExactlyOnce(t *testing.T)
 			const admitted = 17
 			store.Record(usage.Turn{})
 			for index := range admitted {
-				store.Record(usage.Turn{At: time.UnixMilli(int64(index + 1)), CompletionID: fmt.Sprintf("held-%d", index), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+				store.Record(usage.Turn{At: time.UnixMilli(int64(index + 1)), CompletionID: fmt.Sprintf("held-%d", index), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 			}
 			store.StopAdmission()
 			const late = 3
@@ -736,7 +736,7 @@ func TestStoreFinalFlushUsesNativeTimeoutAndBoundsCoordinatorWait(t *testing.T) 
 	if _, err := locker.Exec("BEGIN IMMEDIATE"); err != nil {
 		t.Fatal(err)
 	}
-	store.Record(usage.Turn{At: time.Now(), CompletionID: "contended-final", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+	store.Record(usage.Turn{At: time.Now(), CompletionID: "contended-final", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	store.StopAdmission()
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	started := time.Now()
@@ -755,7 +755,7 @@ func TestStoreFinalFlushUsesNativeTimeoutAndBoundsCoordinatorWait(t *testing.T) 
 func TestStoreRecordsImmutableValuesWithConcurrentProducersAndCutoff(t *testing.T) {
 	path, store := openStore(t, io.Discard)
 	optional := int64(7)
-	store.Record(usage.Turn{At: time.UnixMilli(1), CompletionID: "immutable", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1, CachedTokens: &optional}})
+	store.Record(usage.Turn{At: time.UnixMilli(1), CompletionID: "immutable", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1, CachedTokens: &optional}})
 
 	var producers sync.WaitGroup
 	for worker := range 8 {
@@ -763,7 +763,7 @@ func TestStoreRecordsImmutableValuesWithConcurrentProducersAndCutoff(t *testing.
 		go func() {
 			defer producers.Done()
 			for sequence := range 50 {
-				store.Record(usage.Turn{At: time.UnixMilli(int64(sequence + 2)), CompletionID: fmt.Sprintf("worker-%d-%d", worker, sequence), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+				store.Record(usage.Turn{At: time.UnixMilli(int64(sequence + 2)), CompletionID: fmt.Sprintf("worker-%d-%d", worker, sequence), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 			}
 		}()
 	}
@@ -772,7 +772,7 @@ func TestStoreRecordsImmutableValuesWithConcurrentProducersAndCutoff(t *testing.
 	// Calls after cutoff must be prompt and panic-free; none can be sent to a
 	// closed channel because the Store never closes its admission queue.
 	for range 20 {
-		store.Record(usage.Turn{CompletionID: "late", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+		store.Record(usage.Turn{CompletionID: "late", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	}
 	report := closeStore(t, store)
 	if report.LateAfterCutoffDrops != 20 || report.QueueFullDrops != 0 || report.RuntimeWriteLosses != 0 || report.FinalFlushLosses != 0 || !report.DriverCleanupCompleted {
@@ -801,7 +801,7 @@ func TestStoreCreatesPrivateArtifactsAndRejectsUnsafeDestinations(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		store.Record(usage.Turn{At: time.Now(), CompletionID: "sidecars", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+		store.Record(usage.Turn{At: time.Now(), CompletionID: "sidecars", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 		for _, sidecar := range []string{path + "-wal", path + "-shm"} {
 			deadline := time.Now().Add(2 * time.Second)
 			for {

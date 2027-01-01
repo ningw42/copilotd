@@ -32,7 +32,7 @@ func TestStoreBatchFillFlushesBeforeTimer(t *testing.T) {
 	}()
 
 	for i := range 128 {
-		store.Record(usage.Turn{At: time.UnixMilli(int64(i + 1)), CompletionID: fmt.Sprintf("fill-%d", i), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2}})
+		store.Record(usage.Turn{At: time.UnixMilli(int64(i + 1)), CompletionID: fmt.Sprintf("fill-%d", i), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2}})
 	}
 	db, err := sql.Open("sqlite", path)
 	if err != nil {

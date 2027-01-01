@@ -112,7 +112,3 @@ func (ResponsesUsage) isUsage() {}
 
 func (MessagesUsage) Protocol() Protocol  { return ProtocolMessages }
 func (ResponsesUsage) Protocol() Protocol { return ProtocolResponses }
-
-// Temporary aliases for existing usage fixtures during #342.
-type AnthropicUsage = MessagesUsage
-type OpenAIUsage = ResponsesUsage

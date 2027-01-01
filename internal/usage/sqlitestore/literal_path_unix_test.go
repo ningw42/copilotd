@@ -59,7 +59,7 @@ func TestStoreOpensPunctuationFilenameAsLiteralDestination(t *testing.T) {
 			store.Record(usage.Turn{
 				At: time.UnixMilli(int64(index + 1)), CompletionID: "literal-" + strconv.Itoa(index),
 				Model: "m", Transport: usage.TransportBuffered,
-				Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1},
+				Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1},
 			})
 			report := closeStore(t, store)
 			if !report.DriverCleanupCompleted || report.FinalFlushLosses != 0 {
@@ -106,7 +106,7 @@ func TestStoreLiteralQueryFilenameCannotRedirectToNeighborSymlink(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Open literal query filename: %v", err)
 	}
-	store.Record(usage.Turn{At: time.UnixMilli(1), CompletionID: "literal", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+	store.Record(usage.Turn{At: time.UnixMilli(1), CompletionID: "literal", Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	report := closeStore(t, store)
 	if !report.DriverCleanupCompleted || report.FinalFlushLosses != 0 {
 		t.Fatalf("Close literal query filename: %+v", report)

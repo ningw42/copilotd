@@ -77,8 +77,7 @@ func hasTableRow(text string, want ...string) bool {
 	return false
 }
 
-// Keep the release inventory's historical test names until #348.
-func TestCommandPlacesEstimatedCostOnlyInBothPrimarySurfaceTables(t *testing.T) {
+func TestCommandShowsEstimatedCostInOneUnifiedTable(t *testing.T) {
 	r := commandReport(t)
 	text := run(t, stubClient{r: r}, false, false)
 	if strings.Count(text, "╭") != 1 || strings.Count(text, "╯") != 1 ||

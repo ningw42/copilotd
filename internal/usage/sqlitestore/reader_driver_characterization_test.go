@@ -79,8 +79,8 @@ func TestPinnedDriverFirstReadOnlyWALConnections(t *testing.T) {
 func TestPinnedDriverEvidenceCandidates(t *testing.T) {
 	// Synthetic values characterize the prescribed SQL expression at the real
 	// driver boundary. This is NOT the production-query regression oracle:
-	// TestQueryBoundsUnrecognizedOpenAIServiceTierBeforeLookup measures actual
-	// report transfer allocations, and TestQueryIgnoresNonTextOpenAIServiceTierCandidate
+	// TestQueryBoundsUnrecognizedServiceTierBeforeLookup measures actual
+	// report transfer allocations, and TestQueryIgnoresNonTextServiceTierCandidate
 	// detects loss of its type guard through actual report valuation.
 	db, err := sql.Open("sqlite", sqlitestore.LiteralFileURL(filepath.Join(t.TempDir(), "tier-candidates.db")).String())
 	if err != nil {

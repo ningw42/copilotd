@@ -194,7 +194,7 @@ func TestUsageIncompleteRequestBodiesReleaseReportSlotsWithinWriteBudget(t *test
 			}
 			// Legal, small enough not to exhaust TCP buffers, but larger than
 			// net/http's response buffer: Write must flush while holding its slot.
-			store.Record(usage.Turn{At: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), Model: strings.Repeat("m", 3072), Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2}})
+			store.Record(usage.Turn{At: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), Model: strings.Repeat("m", 3072), Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2}})
 			closeReportBodyFixtureStore(t, store)
 			reader := report.New(sqlitestore.NewReader(path), reporttest.EmptyPrices(t))
 			completed := make(chan struct{}, 2)

@@ -30,10 +30,19 @@ layer rather than merging across layers.
 
 ## `usage`
 
-One-shot HTTP client that queries a running daemon's `GET /usage/v1/report`
+One-shot HTTP client that queries a running daemon's `GET /usage/v2/report`
 handler rather than reading SQLite directly. It ignores unrelated keys in a
 shared `--config` file, takes no positional arguments, and exits `0` on a
 complete report (including empty) or `1` on error.
+
+**Upgrading from v1?** [Back up the database](#--usage-db-path) before
+starting the new daemon. Upgrade the CLI too: `/usage/v1/report` now returns
+`410 Gone` with upgrade instructions. A new CLI that gets `404` on v2 asks you
+to upgrade the daemon or check `--endpoint`; it never falls back to v1.
+Replace `--surface anthropic` with `--protocol messages` and `--surface openai`
+with `--protocol responses`. The removed `--surface` flag is an error;
+`COPILOTD_SURFACE` and TOML `surface` are ignored, so update them too or the
+report may include both Protocols.
 
 | CLI flag | Environment variable | TOML key | Default |
 | --- | --- | --- | --- |
@@ -42,7 +51,7 @@ complete report (including empty) or `1` on error.
 | `--since <DATE>` | `COPILOTD_SINCE` | `since` | Omitted |
 | `--until <DATE>` | `COPILOTD_UNTIL` | `until` | Omitted |
 | `--timezone <NAME>` | `COPILOTD_TIMEZONE` | `timezone` | Omitted |
-| `--surface <SURFACE>` | `COPILOTD_SURFACE` | `surface` | `all` |
+| `--protocol <PROTOCOL>` | `COPILOTD_PROTOCOL` | `protocol` | `all` |
 | `--model <MODEL>` | `COPILOTD_MODEL` | `model` | Omitted |
 | `--details=<BOOL>` | `COPILOTD_DETAILS` | `details` | `false` |
 | `--json=<BOOL>` | `COPILOTD_JSON` | `json` | `false` |
@@ -55,20 +64,20 @@ Start the daemon with metering enabled, then query it from another terminal:
 copilotd serve --shim-usage-meter-enabled
 
 copilotd usage                         # Current month, daily groups, local timezone
-copilotd usage --timezone Europe/Berlin --surface openai --details
+copilotd usage --timezone Europe/Berlin --protocol responses --details
 copilotd usage --timezone UTC --period month --since 2026-01-01 --until 2027-01-01 --json
 ```
 
-- **Selection (`--surface`, `--period`, `--since`, `--until`, `--model`)**:
-  `--surface` accepts `all` (default), `anthropic`, or `openai` (Chat
+- **Selection (`--protocol`, `--period`, `--since`, `--until`, `--model`)**:
+  `--protocol` accepts `all` (default), `messages`, or `responses` (Chat
   Completions and Google Interactions are unmetered). `--period` accepts `day`,
   `week` (Monday-start), `month`, or `year` and changes grouping only.
   `--since` (inclusive) and `--until` (exclusive) use `YYYY-MM-DD`; each omitted
   bound independently defaults to the first day of the current or next month in
   the requested timezone, so pass both bounds for historical ranges. `--model`
   is an exact, case-sensitive **Reported model** filter (verbatim UTF-8,
-  independent of Requested model or Catalog aliases); unknown models return
-  empty sections.
+  independent of Requested model or Catalog aliases); no matches give an
+  empty report.
 - **Timezone (`--timezone`)**: accepts `UTC` or an IANA slash-style name (e.g.
   `Europe/Berlin`, `US/Eastern`); `Local`, bare abbreviations, and numeric
   offsets are rejected. When omitted, the CLI detects the local process timezone
@@ -77,19 +86,30 @@ copilotd usage --timezone UTC --period month --since 2026-01-01 --until 2027-01-
   detection fails, pass `--timezone Area/City` or `--timezone UTC`.
 - **Endpoint and timeout (`--endpoint`, `--timeout`)**: absolute HTTP(S) base
   URL (optional path prefix preserved, e.g. `https://host/copilotd/` →
-  `https://host/copilotd/usage/v1/report`). Set it explicitly when `serve --addr`
+  `https://host/copilotd/usage/v2/report`). Set it explicitly when `serve --addr`
   changes. No credentials, cookies, redirects, or retries are used. `--timeout`
   must be positive.
-- **Output (`--details`, `--json`)**: counts stay native per Surface
-  (Anthropic `input_tokens` is uncached remainder; OpenAI `input_tokens`
-  includes cached tokens; no cross-Surface total is added). `—` marks
-  unreported/unpriced cells; `*` marks partial coverage among stored Turns.
-  `--details` adds secondary native columns (Anthropic thinking and 5m/1h cache
-  creation; OpenAI reasoning and reported total) plus Reported-model →
-  Pricing-model match outcomes. `--json` emits the validated raw JSON report
-  (all metrics included; `--details` has no effect).
-- **HTTP handler**: served on `serve --addr` at `GET`/`HEAD /usage/v1/report`
-  without authentication ([ADR-0019](docs/adr/0019-serve-unauthenticated-usage-reports.md)).
+- **Output**: one table groups Turns by calendar period and exact Reported
+  model across Protocols and Transports. The daemon supplies period subtotals
+  and the grand total. **Input** is complete input. For Messages, the
+  daemon adds cache reads and writes to uncached input. Responses already
+  includes both. Don't add the cache columns to Input. Estimated cost is rounded to three decimal
+  places only for display.
+- **Coverage**: `—` means no stored Turn in a nonempty group covers that cell;
+  `*` marks a partial sum. Notes give the number of covered or priced Turns
+  and reasons for exclusions. Missing counts are not zeros. For example, a
+  Messages Turn missing either cache count still contributes to Output but
+  not to Input or Estimated cost.
+- **Details and JSON**: `--details` appends the Protocol and Transport mix,
+  uncached input, native counts for each Protocol present (including Messages
+  thinking and 5m/1h cache creation, Responses reasoning and reported total),
+  and Reported → Pricing model resolutions. `--json` emits the validated v2
+  response verbatim plus a newline, regardless of `--details`. In
+  `schema_version: 2`, counts and exact USD amounts are decimal strings.
+- **HTTP handler**: `GET`/`HEAD /usage/v2/report` on `serve --addr` is
+  [unauthenticated](docs/adr/0019-serve-unauthenticated-usage-reports.md).
+  Direct queries require `timezone`; `period`, `since`, `until`, `protocol` and
+  `model` are optional. The old `surface` parameter returns `400 invalid_query`.
   Disabled metering returns `503 usage_meter_disabled` (not empty history).
   Fixed query, concurrency, timeout, and response-size caps apply (`400`, `422`,
   `429`, `503`, `504`). Reports reflect committed best-effort SQLite history,
@@ -279,23 +299,23 @@ Enables best-effort recording of native token counts to
 [`--usage-db-path`](#--usage-db-path) and loads models.dev pricing in memory.
 Off by default (no database files, writer, hooks, or pricing fetches).
 
-**Enabling this flag exposes unauthenticated aggregate Usage reports on
-both `/usage/v1/report` and `/usage/v2/report` (`GET`/`HEAD`). This includes
-non-loopback `serve --addr` bindings** ([ADR-0019](docs/adr/0019-serve-unauthenticated-usage-reports.md)).
-Inference API keys and SQLite permissions do not protect these paths; restrict
-access via bind address, firewall, or reverse proxy.
+**Anyone who can reach `serve --addr` can read aggregate Usage reports at
+`/usage/v2/report` (`GET`/`HEAD`) when metering is enabled.** Inference API keys
+and SQLite permissions do not protect this path. Restrict access via bind
+address, firewall or reverse proxy.
 
-- **Coverage**: meters Anthropic Messages (buffered/SSE) and OpenAI Responses
+- **Coverage**: meters Messages (buffered/SSE) and Responses
   (buffered/SSE/WebSocket). Chat Completions, Google Interactions, Count Tokens,
-  and Catalogs are unmetered. Stores completion metadata (`at_utc`,
-  `request_id`, `transport`, Reported `model`, HTTP `requested_model`, and
-  OpenAI `service_tier`) plus native token counts — never prompts, output, or
-  secrets ([ADR-0018](docs/adr/0018-store-per-surface-native-usage.md)).
-- **Valuation**: reports estimate current original-provider USD cost using the
-  in-memory `models.dev/api.json` snapshot (OpenAI, Anthropic, Google, xAI
-  namespaces; OpenAI `service_tier` of `fast`/`priority` selects Fast rates when
-  published). Estimates are not Copilot billing
-  ([ADR-0022](docs/adr/0022-value-usage-at-report-time.md)).
+  and Catalogs are unmetered. The private [Turn history](docs/adr/0024-account-by-protocol-report-by-model.md)
+  includes native counts and completion metadata, never prompts, output or
+  credentials. Reports omit request and completion IDs, the HTTP Requested
+  model and raw `service_tier` evidence.
+- **Valuation**: the daemon matches each Reported model to current original-provider
+  rates in the in-memory `models.dev/api.json` snapshot (OpenAI, Anthropic,
+  Google, xAI). Grok over Responses uses xAI rates. Only an OpenAI Pricing
+  model with a Fast schedule and a Reported service tier of `fast` or
+  `priority` uses Fast rates. [Estimated cost](docs/adr/0022-value-usage-at-report-time.md)
+  can change when prices refresh; it is not Copilot billing.
 - **Forwarding & accuracy**: non-SSE identity-encoded responses on metered
   Endpoints are buffered under `--max-buffered-response-bytes` before
   forwarding. The meter observes upstream completions before writing to the
@@ -304,13 +324,18 @@ access via bind address, firewall, or reverse proxy.
   crashes, full queues, or downstream write failures can cause recorded Turns
   to differ from delivered completions.
 
-External read-only SQLite tools can inspect `anthropic_turn` and `openai_turn`
-directly:
+To inspect recent Turns, set `USAGE_DB` to the database path. In schema v4,
+`turn` replaces `anthropic_turn` and `openai_turn` without compatibility views.
+These are **native** counts, not the comparable Input column above:
 
 ```sh
-sqlite3 "$USAGE_DB" \
-  'SELECT at_utc, quote(requested_model) AS requested_model, model, input_tokens, output_tokens FROM anthropic_turn ORDER BY at_ms DESC;
-   SELECT at_utc, quote(requested_model) AS requested_model, model, quote(service_tier) AS service_tier, input_tokens, output_tokens FROM openai_turn ORDER BY at_ms DESC;'
+sqlite3 -readonly -header "$USAGE_DB" <<'SQL'
+SELECT at_utc, protocol, transport, model, json_quote(requested_model) AS requested_model,
+       json_extract(native_usage, '$.input_tokens') AS native_input,
+       json_extract(native_usage, '$.output_tokens') AS output,
+       json_quote(json_extract(evidence, '$.service_tier')) AS service_tier
+FROM turn ORDER BY at_ms DESC, id DESC LIMIT 20;
+SQL
 ```
 
 ### `--usage-db-path`
@@ -328,10 +353,18 @@ files at `0600`; symlinks and permissive permissions are rejected.
 
 The store uses WAL with `synchronous=NORMAL` and batched asynchronous writes
 ([ADR-0017](docs/adr/0017-persist-usage-in-local-sqlite.md)). External readers
-are safe while serving, but **stop all writers before schema upgrades, backups,
-or pruning**. Back up a stopped database (or use SQLite-aware backup tooling)
-and keep the main, `-wal`, and `-shm` files together. No down-migrations or
-automatic retention exist.
+are safe while serving. There is no automatic retention.
+
+**Before upgrading, stop all writers and back up the database.** Use SQLite's
+backup tooling or copy the stopped database together with any `-wal` and
+`-shm` sidecars. Keep the backup private. Stop writers before pruning too.
+
+On first metered startup, schema versions 1–3 upgrade to v4 automatically.
+Allow extra disk space for the copy and WAL. Copying and verifying the full
+history can take longer than the five-second lock acquisition budget. The
+upgrade is atomic: if it fails before commit, correct the reported problem
+and retry. There is no down-migration. To return to an older binary, restore
+the pre-upgrade backup; it will not include Turns recorded since then.
 
 ### `--usage-pricing-refresh-interval`
 

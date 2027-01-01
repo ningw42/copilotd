@@ -14,7 +14,7 @@ import (
 )
 
 func TestQueryDeniedDatabaseReadIsGenericUnavailable(t *testing.T) {
-	path := stored(t, turn("2026-09-01T00:00:00Z", "permission", usage.OpenAIUsage{InputTokens: 1}))
+	path := stored(t, turn("2026-09-01T00:00:00Z", "permission", usage.ResponsesUsage{InputTokens: 1}))
 	if _, err := newReporter(t, path).Query(context.Background(), selection()); err != nil {
 		t.Fatalf("query closed writer fixture: %v", err)
 	}

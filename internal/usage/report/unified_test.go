@@ -19,7 +19,7 @@ func TestUnifiedQueryAccountsBeforeMergingProtocols(t *testing.T) {
   "anthropic":{"id":"anthropic","models":{}},
   "xai":{"id":"xai","models":{"grok":{"id":"grok","cost":{"input":4,"output":7,"cache_read":1}}}}
  }`, pricing.SnapshotStatus{Source: "fallback"})
-	message := anthropicTurn("2026-09-01T01:00:00Z", "grok", usage.MessagesUsage{
+	message := turn("2026-09-01T01:00:00Z", "grok", usage.MessagesUsage{
 		InputTokens: 10, OutputTokens: 5, CacheReadInputTokens: ptr(3), CacheCreationInputTokens: ptr(0), ThinkingTokens: ptr(2),
 	})
 	response := turn("2026-09-01T02:00:00Z", "grok", usage.ResponsesUsage{
@@ -27,7 +27,7 @@ func TestUnifiedQueryAccountsBeforeMergingProtocols(t *testing.T) {
 	})
 	response.Transport = usage.TransportWebSocket
 	response.Evidence.ServiceTier = new("priority")
-	partial := anthropicTurn("2026-09-01T03:00:00Z", "grok", usage.MessagesUsage{InputTokens: 7, OutputTokens: 1})
+	partial := turn("2026-09-01T03:00:00Z", "grok", usage.MessagesUsage{InputTokens: 7, OutputTokens: 1})
 	partial.Transport = usage.TransportSSE
 	q := report.Query{Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-02", Protocol: "all"}
 	got, err := report.New(reporttest.History(response, partial, message), source).Query(t.Context(), q)
@@ -62,7 +62,7 @@ func TestUnifiedPeriodsAndModelsKeepUnknownCountsDistinctFromZero(t *testing.T) 
 	history := reporttest.History(
 		turn("2026-09-01T02:00:00Z", "m", usage.ResponsesUsage{InputTokens: 5, CachedTokens: ptr(4), CacheWriteTokens: ptr(2)}),
 		turn("2026-09-01T01:00:00Z", "m-fast", usage.ResponsesUsage{InputTokens: 2, CachedTokens: ptr(0)}),
-		anthropicTurn("2026-09-02T01:00:00Z", "m", usage.MessagesUsage{InputTokens: 3, CacheReadInputTokens: ptr(0), CacheCreationInputTokens: ptr(1), Ephemeral5mInputTokens: ptr(1)}),
+		turn("2026-09-02T01:00:00Z", "m", usage.MessagesUsage{InputTokens: 3, CacheReadInputTokens: ptr(0), CacheCreationInputTokens: ptr(1), Ephemeral5mInputTokens: ptr(1)}),
 	)
 	source := reporttest.Prices(t, `{"m":{"id":"m","cost":{"input":1,"output":2,"cache_read":2,"cache_write":3}}}`, pricing.SnapshotStatus{})
 	reader := report.New(history, source)
@@ -104,9 +104,9 @@ func TestUnifiedPeriodsAndModelsKeepUnknownCountsDistinctFromZero(t *testing.T) 
 func TestUnifiedOverflowRejectsEntireReport(t *testing.T) {
 	const first, second = "2026-09-01T01:00:00Z", "2026-09-02T01:00:00Z"
 	for name, history := range map[string]report.HistoryReader{
-		"complete input over int64":  reporttest.History(anthropicTurn(first, "m", usage.MessagesUsage{InputTokens: math.MaxInt64, CacheCreationInputTokens: ptr(0), CacheReadInputTokens: ptr(1)})),
-		"complete input over uint64": reporttest.History(anthropicTurn(first, "m", usage.MessagesUsage{InputTokens: math.MaxInt64, CacheCreationInputTokens: ptr(2), CacheReadInputTokens: ptr(math.MaxInt64)})),
-		"cross protocol range":       reporttest.History(turn(first, "a", usage.ResponsesUsage{OutputTokens: math.MaxInt64}), anthropicTurn(second, "b", usage.MessagesUsage{OutputTokens: 1})),
+		"complete input over int64":  reporttest.History(turn(first, "m", usage.MessagesUsage{InputTokens: math.MaxInt64, CacheCreationInputTokens: ptr(0), CacheReadInputTokens: ptr(1)})),
+		"complete input over uint64": reporttest.History(turn(first, "m", usage.MessagesUsage{InputTokens: math.MaxInt64, CacheCreationInputTokens: ptr(2), CacheReadInputTokens: ptr(math.MaxInt64)})),
+		"cross protocol range":       reporttest.History(turn(first, "a", usage.ResponsesUsage{OutputTokens: math.MaxInt64}), turn(second, "b", usage.MessagesUsage{OutputTokens: 1})),
 		"native only":                reporttest.History(turn(first, "a", usage.ResponsesUsage{TotalTokens: ptr(math.MaxInt64)}), turn(second, "a", usage.ResponsesUsage{TotalTokens: ptr(1)})),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -122,7 +122,7 @@ func TestUnifiedOverflowRejectsEntireReport(t *testing.T) {
 func TestUnifiedQueryBoundsGroupsAndTransportMix(t *testing.T) {
 	const at = "2026-09-01T01:00:00Z"
 	q := report.Query{Protocol: "all", Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-03"}
-	m := anthropicTurn(at, "m", usage.MessagesUsage{})
+	m := turn(at, "m", usage.MessagesUsage{})
 	r := turn(at, "m", usage.ResponsesUsage{})
 	query := func(turns ...usage.Turn) (report.Report, error) {
 		return report.NewReadLimitsForTest(reporttest.History(turns...), reporttest.EmptyPrices(t), 3, 1, 1).Query(t.Context(), q)
@@ -154,7 +154,7 @@ func TestUnifiedValuesEachTurnAcrossFallBack(t *testing.T) {
   "input":1,"output":2,"cache_read":1,"cache_write":1,
   "tiers":[{"input":2,"output":4,"cache_read":2,"cache_write":2,"tier":{"type":"context","size":100}}]
  },"experimental":{"modes":{"fast":{"cost":{"input":3,"output":6,"cache_read":3,"cache_write":3}}}}}}`, pricing.SnapshotStatus{})
-	m := anthropicTurn("2026-11-01T05:30:00Z", "gpt", usage.MessagesUsage{InputTokens: 90, CacheReadInputTokens: ptr(10), CacheCreationInputTokens: ptr(0)})
+	m := turn("2026-11-01T05:30:00Z", "gpt", usage.MessagesUsage{InputTokens: 90, CacheReadInputTokens: ptr(10), CacheCreationInputTokens: ptr(0)})
 	r := turn("2026-11-01T06:30:00Z", "gpt", usage.ResponsesUsage{InputTokens: 101, CachedTokens: ptr(1), CacheWriteTokens: ptr(0)})
 	r.Evidence.ServiceTier = new("PRIORITY")
 	got, err := report.New(reporttest.History(m, r), source).Query(t.Context(), report.Query{Protocol: "all", Timezone: "America/New_York", Since: "2026-11-01", Until: "2026-11-02"})
@@ -174,10 +174,10 @@ func TestUnifiedGroupsInterleavedModelsAcrossPeriods(t *testing.T) {
 	history := reporttest.History(
 		turn(first, "b", usage.ResponsesUsage{OutputTokens: 1}),
 		turn(first, "a", usage.ResponsesUsage{OutputTokens: 2}),
-		anthropicTurn(first, "b", usage.MessagesUsage{OutputTokens: 4}),
+		turn(first, "b", usage.MessagesUsage{OutputTokens: 4}),
 		turn(second, "a", usage.ResponsesUsage{OutputTokens: 8}),
 		turn(second, "b", usage.ResponsesUsage{OutputTokens: 16}),
-		anthropicTurn(second, "a", usage.MessagesUsage{OutputTokens: 32}),
+		turn(second, "a", usage.MessagesUsage{OutputTokens: 32}),
 	)
 	reader := report.NewReadLimitsForTest(history, reporttest.EmptyPrices(t), 6, 4, 2)
 	got, err := reader.Query(t.Context(), report.Query{Protocol: "all", Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-03"})

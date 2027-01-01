@@ -20,7 +20,7 @@ func (c calendarClient) FetchReport(ctx context.Context, q report.Query) (report
 	return r, nil, err
 }
 
-func TestCommandPresentsPricingEnabledEmptySectionWithoutInventedRows(t *testing.T) {
+func TestCommandShowsZeroTotalWithoutInventingRowsForEmptyReport(t *testing.T) {
 	text := run(t, calendarClient{report.New(reporttest.History(), reporttest.EmptyPrices(t))}, true, false)
 	if !strings.Contains(text, "No stored Turns in the selected range.") || !hasTableRow(text, "Total", "All", "$0.000", "0", "0", "0", "0", "0") {
 		t.Fatal(text)

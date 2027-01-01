@@ -87,11 +87,11 @@ func TestHistoryReaderRejectsInvalidTransport(t *testing.T) {
 	check(reporttest.History(row))
 }
 
-func TestQueryBoundsUnrecognizedOpenAIServiceTierBeforeLookup(t *testing.T) {
+func TestQueryBoundsUnrecognizedServiceTierBeforeLookup(t *testing.T) {
 	source := reporttest.Prices(t, `{"gpt-long":{"id":"gpt-long","cost":{
 		"input":1,"output":2,"tiers":[{"input":2,"output":3,"tier":{"type":"context","size":100}}]
 	},"experimental":{"modes":{"fast":{"cost":{"input":2,"output":4}}}}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:bounded-tier"})
-	storedTurn := turn("2026-09-01T12:00:00Z", "gpt-long", usage.OpenAIUsage{
+	storedTurn := turn("2026-09-01T12:00:00Z", "gpt-long", usage.ResponsesUsage{
 		InputTokens: 150, OutputTokens: 10, CachedTokens: ptr(0), CacheWriteTokens: ptr(0),
 	})
 	path := stored(t, storedTurn)
@@ -153,10 +153,10 @@ func TestQueryBoundsUnrecognizedOpenAIServiceTierBeforeLookup(t *testing.T) {
 	}
 }
 
-func TestQueryIgnoresNonTextOpenAIServiceTierCandidate(t *testing.T) {
+func TestQueryIgnoresNonTextServiceTierCandidate(t *testing.T) {
 	source := reporttest.Prices(t, `{"gpt-typed":{"id":"gpt-typed","cost":{"input":1,"output":2},"experimental":{"modes":{"fast":{"cost":{"input":2,"output":4}}}}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:synthetic-nontext-tier"})
 	tier := "priority"
-	storedTurn := turn("2026-09-01T12:00:00Z", "gpt-typed", usage.OpenAIUsage{InputTokens: 50, OutputTokens: 10, CachedTokens: ptr(0), CacheWriteTokens: ptr(0)})
+	storedTurn := turn("2026-09-01T12:00:00Z", "gpt-typed", usage.ResponsesUsage{InputTokens: 50, OutputTokens: 10, CachedTokens: ptr(0), CacheWriteTokens: ptr(0)})
 	storedTurn.Evidence.ServiceTier = &tier
 	path := stored(t, storedTurn)
 	// Without the typeof guard, sql.NullString would accept a BLOB as priority.

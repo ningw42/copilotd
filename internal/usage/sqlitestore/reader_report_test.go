@@ -50,20 +50,20 @@ func turn(date, model string, counts usage.Usage) usage.Turn {
 }
 
 func TestQueryCombinedHistoryPreservesAttributionAndCoverage(t *testing.T) {
-	first := turn("2026-09-01T00:00:00Z", "Claude", usage.AnthropicUsage{InputTokens: 12, OutputTokens: 9, CacheCreationInputTokens: ptr(2000), CacheReadInputTokens: ptr(6000), Ephemeral5mInputTokens: ptr(750), Ephemeral1hInputTokens: ptr(1250), ThinkingTokens: ptr(4)})
-	second := turn("2026-09-01T12:00:00Z", "Claude", usage.AnthropicUsage{InputTokens: 10, OutputTokens: 3})
+	first := turn("2026-09-01T00:00:00Z", "Claude", usage.MessagesUsage{InputTokens: 12, OutputTokens: 9, CacheCreationInputTokens: ptr(2000), CacheReadInputTokens: ptr(6000), Ephemeral5mInputTokens: ptr(750), Ephemeral1hInputTokens: ptr(1250), ThinkingTokens: ptr(4)})
+	second := turn("2026-09-01T12:00:00Z", "Claude", usage.MessagesUsage{InputTokens: 10, OutputTokens: 3})
 	requested1, requested2 := "alias-one", "alias-two"
 	first.RequestedModel, second.RequestedModel = &requested1, &requested2
 	first.CompletionID, second.CompletionID = "repeated", "repeated"
 	second.Transport = usage.TransportSSE
-	path := stored(t, first, second, turn("2026-09-02T00:00:00Z", "claude", usage.AnthropicUsage{CacheCreationInputTokens: ptr(0), CacheReadInputTokens: ptr(0)}))
+	path := stored(t, first, second, turn("2026-09-02T00:00:00Z", "claude", usage.MessagesUsage{CacheCreationInputTokens: ptr(0), CacheReadInputTokens: ptr(0)}))
 	// A later writer/process run contributes to the same database, not a
 	// reporter-owned cache or current-writer attribution scope.
 	writer, err := sqlitestore.Open(path, logging.ForComponent(slog.New(slog.NewTextHandler(io.Discard, nil)), "internal/usage/sqlitestore"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	writer.Record(turn("2026-09-01T00:00:00Z", "Claude", usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9}))
+	writer.Record(turn("2026-09-01T00:00:00Z", "Claude", usage.ResponsesUsage{InputTokens: 8012, OutputTokens: 9}))
 	if result := writer.Close(context.Background()); !result.DriverCleanupCompleted || result.FinalFlushLosses != 0 {
 		t.Fatalf("second writer: %+v", result)
 	}
@@ -77,23 +77,23 @@ func TestQueryCombinedHistoryPreservesAttributionAndCoverage(t *testing.T) {
 		if got.Protocol != "all" || len(got.Total.ByProtocol) != 2 {
 			t.Fatalf("combined selection: %+v", got)
 		}
-		a, o := got, got.Total.ByProtocol["responses"]
+		responses := got.Total.ByProtocol["responses"]
 		want := &report.NativeTotal{Turns: 3, Usage: map[string]report.Count{
 			"input_tokens": {Sum: ptr(22), CoveredTurns: 3}, "output_tokens": {Sum: ptr(12), CoveredTurns: 3},
 			"cache_creation_input_tokens": {Sum: ptr(2000), CoveredTurns: 2}, "cache_read_input_tokens": {Sum: ptr(6000), CoveredTurns: 2},
 			"ephemeral_5m_input_tokens": {Sum: ptr(750), CoveredTurns: 1}, "ephemeral_1h_input_tokens": {Sum: ptr(1250), CoveredTurns: 1}, "thinking_tokens": {Sum: ptr(4), CoveredTurns: 1},
 		}}
-		if !reflect.DeepEqual(a.Total.ByProtocol["messages"], want) || a.Total.Cost.Unpriced.UnknownModel != 4 || len(a.Rows) != 2 || len(a.Models) != 2 || a.Models[0].Model != "Claude" || a.Models[1].Model != "claude" || a.Rows[1].BucketStart != "2026-09-02" {
-			t.Fatalf("attribution/total: %+v", a)
+		if !reflect.DeepEqual(got.Total.ByProtocol["messages"], want) || got.Total.Cost.Unpriced.UnknownModel != 4 || len(got.Rows) != 2 || len(got.Models) != 2 || got.Models[0].Model != "Claude" || got.Models[1].Model != "claude" || got.Rows[1].BucketStart != "2026-09-02" {
+			t.Fatalf("attribution/total: %+v", got)
 		}
-		if a.Rows[0].Turns != 3 || a.Rows[0].Usage.Input.CoveredTurns != 2 || *a.Rows[0].Usage.Input.Sum != 16024 || a.Rows[0].ByProtocol["messages"].Usage["cache_read_input_tokens"].CoveredTurns != 1 || *a.Rows[0].ByProtocol["messages"].Usage["cache_read_input_tokens"].Sum != 6000 || !reflect.DeepEqual(a.Rows[0].Aggregate, a.Models[0].Aggregate) {
-			t.Fatalf("mixed coverage: %+v", a.Rows[0])
+		if got.Rows[0].Turns != 3 || got.Rows[0].Usage.Input.CoveredTurns != 2 || *got.Rows[0].Usage.Input.Sum != 16024 || got.Rows[0].ByProtocol["messages"].Usage["cache_read_input_tokens"].CoveredTurns != 1 || *got.Rows[0].ByProtocol["messages"].Usage["cache_read_input_tokens"].Sum != 6000 || !reflect.DeepEqual(got.Rows[0].Aggregate, got.Models[0].Aggregate) {
+			t.Fatalf("mixed coverage: %+v", got.Rows[0])
 		}
-		if a.Rows[1].ByProtocol["messages"].Usage["cache_read_input_tokens"].CoveredTurns != 1 || *a.Rows[1].ByProtocol["messages"].Usage["cache_read_input_tokens"].Sum != 0 || a.Rows[1].ByProtocol["messages"].Usage["thinking_tokens"].Sum != nil || a.Rows[1].ByProtocol["messages"].Usage["thinking_tokens"].CoveredTurns != 0 {
-			t.Fatalf("zero vs NULL: %+v", a.Rows[1])
+		if got.Rows[1].ByProtocol["messages"].Usage["cache_read_input_tokens"].CoveredTurns != 1 || *got.Rows[1].ByProtocol["messages"].Usage["cache_read_input_tokens"].Sum != 0 || got.Rows[1].ByProtocol["messages"].Usage["thinking_tokens"].Sum != nil || got.Rows[1].ByProtocol["messages"].Usage["thinking_tokens"].CoveredTurns != 0 {
+			t.Fatalf("zero vs NULL: %+v", got.Rows[1])
 		}
-		if o.Turns != 1 || *o.Usage["input_tokens"].Sum != 8012 || *o.Usage["output_tokens"].Sum != 9 {
-			t.Fatalf("Responses counts: %+v", o)
+		if responses.Turns != 1 || *responses.Usage["input_tokens"].Sum != 8012 || *responses.Usage["output_tokens"].Sum != 9 {
+			t.Fatalf("Responses counts: %+v", responses)
 		}
 	}
 }
@@ -164,7 +164,7 @@ func TestQueryFailsWholeReportOnUnavailableOrExcessiveData(t *testing.T) {
 		{name: "partial timestamp index", sql: "DROP INDEX turn_at; CREATE INDEX turn_at ON turn(at_ms) WHERE at_ms>0", code: report.Unavailable},
 		{name: "unusable timestamp index", sql: "DROP INDEX turn_at; CREATE INDEX turn_at ON turn(model)", code: report.Unavailable},
 		{name: "missing turn table", sql: "DROP TABLE turn", code: report.Unavailable},
-		{name: "missing evidence for Anthropic-only query", sql: "ALTER TABLE turn DROP COLUMN evidence", protocol: "messages", code: report.Unavailable},
+		{name: "missing evidence for Messages-only query", sql: "ALTER TABLE turn DROP COLUMN evidence", protocol: "messages", code: report.Unavailable},
 		{name: "negative", sql: "UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',-1)", code: report.Unavailable},
 		{name: "invalid UTF8", sql: "UPDATE turn SET model=CAST(x'ff' AS TEXT)", code: report.Unavailable},
 		{name: "huge model", sql: "UPDATE turn SET model=printf('%.*c',1048577,'x')", code: report.TooLarge},
@@ -172,7 +172,7 @@ func TestQueryFailsWholeReportOnUnavailableOrExcessiveData(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			path := stored(t, turn("2026-09-01T00:00:00Z", "x", usage.OpenAIUsage{InputTokens: 1}), turn("2026-09-01T00:00:00Z", "x", usage.OpenAIUsage{InputTokens: 1}))
+			path := stored(t, turn("2026-09-01T00:00:00Z", "x", usage.ResponsesUsage{InputTokens: 1}), turn("2026-09-01T00:00:00Z", "x", usage.ResponsesUsage{InputTokens: 1}))
 			mutateHistory(t, path, tc.sql)
 			for _, period := range []string{"day", "week", "month", "year"} {
 				for _, zone := range []string{"UTC", "Europe/Berlin"} {
@@ -202,7 +202,7 @@ func TestQueryFailsWholeReportOnUnavailableOrExcessiveData(t *testing.T) {
 	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
 		t.Fatalf("created missing path: %v", err)
 	}
-	path = stored(t, turn("2026-09-01T00:00:00Z", "max", usage.OpenAIUsage{InputTokens: math.MaxInt64}))
+	path = stored(t, turn("2026-09-01T00:00:00Z", "max", usage.ResponsesUsage{InputTokens: math.MaxInt64}))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	got, err := newReporter(t, path).Query(ctx, selection())
@@ -211,29 +211,29 @@ func TestQueryFailsWholeReportOnUnavailableOrExcessiveData(t *testing.T) {
 	}
 }
 
-func TestQueryFailsAtomicallyForEitherSelectedNativeSection(t *testing.T) {
+func TestQueryFailsAtomicallyForEitherSelectedProtocol(t *testing.T) {
 	for _, tc := range []struct {
 		name, protocol, change string
 		code                   report.Code
 	}{
-		{"Anthropic negative optional", "messages", "native_usage=json_set(native_usage,'$.thinking_tokens',-1)", report.Unavailable},
-		{"Anthropic invalid UTF8", "messages", "model=CAST(x'ff' AS TEXT)", report.Unavailable},
-		{"Anthropic oversized model", "messages", "model=printf('%.*c',1048577,'x')", report.TooLarge},
-		{"Anthropic input overflow", "messages", "native_usage=json_set(native_usage,'$.input_tokens',9223372036854775807)", report.Overflow},
-		{"Anthropic output overflow", "messages", "native_usage=json_set(native_usage,'$.output_tokens',9223372036854775807)", report.Overflow},
-		{"Anthropic cache creation overflow", "messages", "native_usage=json_set(native_usage,'$.cache_creation_input_tokens',9223372036854775807)", report.Overflow},
-		{"Anthropic cache read overflow", "messages", "native_usage=json_set(native_usage,'$.cache_read_input_tokens',9223372036854775807)", report.Overflow},
-		{"Anthropic five-minute overflow", "messages", "native_usage=json_set(native_usage,'$.ephemeral_5m_input_tokens',9223372036854775807)", report.Overflow},
-		{"Anthropic one-hour overflow", "messages", "native_usage=json_set(native_usage,'$.ephemeral_1h_input_tokens',9223372036854775807)", report.Overflow},
-		{"Anthropic thinking overflow", "messages", "native_usage=json_set(native_usage,'$.thinking_tokens',9223372036854775807)", report.Overflow},
-		{"OpenAI negative", "responses", "native_usage=json_set(native_usage,'$.input_tokens',-1)", report.Unavailable},
-		{"OpenAI overflow", "responses", "native_usage=json_set(native_usage,'$.input_tokens',9223372036854775807)", report.Overflow},
-		{"OpenAI oversized model", "responses", "model=printf('%.*c',1048577,'x')", report.TooLarge},
+		{"Messages negative optional", "messages", "native_usage=json_set(native_usage,'$.thinking_tokens',-1)", report.Unavailable},
+		{"Messages invalid UTF8", "messages", "model=CAST(x'ff' AS TEXT)", report.Unavailable},
+		{"Messages oversized model", "messages", "model=printf('%.*c',1048577,'x')", report.TooLarge},
+		{"Messages input overflow", "messages", "native_usage=json_set(native_usage,'$.input_tokens',9223372036854775807)", report.Overflow},
+		{"Messages output overflow", "messages", "native_usage=json_set(native_usage,'$.output_tokens',9223372036854775807)", report.Overflow},
+		{"Messages cache creation overflow", "messages", "native_usage=json_set(native_usage,'$.cache_creation_input_tokens',9223372036854775807)", report.Overflow},
+		{"Messages cache read overflow", "messages", "native_usage=json_set(native_usage,'$.cache_read_input_tokens',9223372036854775807)", report.Overflow},
+		{"Messages five-minute overflow", "messages", "native_usage=json_set(native_usage,'$.ephemeral_5m_input_tokens',9223372036854775807)", report.Overflow},
+		{"Messages one-hour overflow", "messages", "native_usage=json_set(native_usage,'$.ephemeral_1h_input_tokens',9223372036854775807)", report.Overflow},
+		{"Messages thinking overflow", "messages", "native_usage=json_set(native_usage,'$.thinking_tokens',9223372036854775807)", report.Overflow},
+		{"Responses negative", "responses", "native_usage=json_set(native_usage,'$.input_tokens',-1)", report.Unavailable},
+		{"Responses overflow", "responses", "native_usage=json_set(native_usage,'$.input_tokens',9223372036854775807)", report.Overflow},
+		{"Responses oversized model", "responses", "model=printf('%.*c',1048577,'x')", report.TooLarge},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := turn("2026-09-01T00:00:00Z", "a", usage.AnthropicUsage{InputTokens: 12, OutputTokens: 9})
-			o := turn("2026-09-01T00:00:00Z", "o", usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9})
-			path := stored(t, a, o, a, o)
+			messages := turn("2026-09-01T00:00:00Z", "a", usage.MessagesUsage{InputTokens: 12, OutputTokens: 9})
+			responses := turn("2026-09-01T00:00:00Z", "o", usage.ResponsesUsage{InputTokens: 8012, OutputTokens: 9})
+			path := stored(t, messages, responses, messages, responses)
 			mutateHistory(t, path, "UPDATE turn SET "+tc.change+" WHERE protocol=?", tc.protocol)
 			q := selection()
 			q.Protocol = "all"
@@ -259,7 +259,7 @@ func TestQueryFailsAtomicallyForEitherSelectedNativeSection(t *testing.T) {
 // Paired with reader_driver_characterization_test.go: Query exposes only the selected
 // identity and exact native totals; an unfiltered scan rejects, never omits it.
 func TestQueryExactFilterExcludesOversizedUnrelatedIdentity(t *testing.T) {
-	path := stored(t, turn("2026-09-01T12:00:00Z", "模型", usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9}))
+	path := stored(t, turn("2026-09-01T12:00:00Z", "模型", usage.ResponsesUsage{InputTokens: 8012, OutputTokens: 9}))
 	db, err := sql.Open("sqlite", sqlitestore.LiteralFileURL(path).String())
 	if err != nil {
 		t.Fatal(err)

@@ -46,14 +46,14 @@ func TestUsageExecutableAcceptance(t *testing.T) {
 	number := func(n int64) *int64 { return &n }
 	for _, model := range []string{"Model", " model ", "模型"} {
 		for _, counts := range []usage.Usage{
-			usage.AnthropicUsage{InputTokens: 12, OutputTokens: 9, CacheCreationInputTokens: number(2000), CacheReadInputTokens: number(6000), Ephemeral5mInputTokens: number(750), Ephemeral1hInputTokens: number(1250), ThinkingTokens: number(4)},
-			usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9, CacheWriteTokens: number(2000), CachedTokens: number(6000), ReasoningTokens: number(4), TotalTokens: number(8021)},
+			usage.MessagesUsage{InputTokens: 12, OutputTokens: 9, CacheCreationInputTokens: number(2000), CacheReadInputTokens: number(6000), Ephemeral5mInputTokens: number(750), Ephemeral1hInputTokens: number(1250), ThinkingTokens: number(4)},
+			usage.ResponsesUsage{InputTokens: 8012, OutputTokens: 9, CacheWriteTokens: number(2000), CachedTokens: number(6000), ReasoningTokens: number(4), TotalTokens: number(8021)},
 		} {
 			store.Record(usage.Turn{At: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), Model: model, Transport: usage.TransportBuffered, Usage: counts})
 		}
 	}
 	for _, cached := range []*int64{number(0), nil} {
-		store.Record(usage.Turn{At: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), Model: "partial", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1, CachedTokens: cached}})
+		store.Record(usage.Turn{At: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), Model: "partial", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1, CachedTokens: cached}})
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -574,17 +574,17 @@ func TestUsageCostExecutableAcceptance(t *testing.T) {
 	priority := "priority"
 	path := filepath.Join(t.TempDir(), "usage", "usage.db")
 	seedUsageHistory(t, path,
-		usage.Turn{At: at, Model: "gpt-tiered", Transport: usage.TransportBuffered, Evidence: usage.Evidence{ServiceTier: &priority}, Usage: usage.OpenAIUsage{InputTokens: 3 * million, OutputTokens: million, CachedTokens: &million, CacheWriteTokens: &million}},
+		usage.Turn{At: at, Model: "gpt-tiered", Transport: usage.TransportBuffered, Evidence: usage.Evidence{ServiceTier: &priority}, Usage: usage.ResponsesUsage{InputTokens: 3 * million, OutputTokens: million, CachedTokens: &million, CacheWriteTokens: &million}},
 		// This short-context Turn resolves to the same Pricing model but must use
 		// its base vector rather than either structured context tier.
-		usage.Turn{At: at, Model: "gpt-tiered-fast", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 100, CachedTokens: &zero, CacheWriteTokens: &zero}},
-		usage.Turn{At: at, Model: "rematch", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: million, OutputTokens: million, CachedTokens: &zero, CacheWriteTokens: &zero}},
-		usage.Turn{At: at, Model: "shared", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: million, OutputTokens: million, CachedTokens: &zero, CacheWriteTokens: &zero}},
-		usage.Turn{At: at, Model: "unknown", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: million, OutputTokens: million, CachedTokens: &zero, CacheWriteTokens: &zero}},
-		usage.Turn{At: at, Model: "claude-tiered", Transport: usage.TransportBuffered, Usage: usage.AnthropicUsage{InputTokens: million, OutputTokens: million, CacheCreationInputTokens: &million, CacheReadInputTokens: &million, Ephemeral5mInputTokens: usageInt64(400_000), Ephemeral1hInputTokens: usageInt64(600_000)}},
+		usage.Turn{At: at, Model: "gpt-tiered-fast", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 100, CachedTokens: &zero, CacheWriteTokens: &zero}},
+		usage.Turn{At: at, Model: "rematch", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: million, OutputTokens: million, CachedTokens: &zero, CacheWriteTokens: &zero}},
+		usage.Turn{At: at, Model: "shared", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: million, OutputTokens: million, CachedTokens: &zero, CacheWriteTokens: &zero}},
+		usage.Turn{At: at, Model: "unknown", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: million, OutputTokens: million, CachedTokens: &zero, CacheWriteTokens: &zero}},
+		usage.Turn{At: at, Model: "claude-tiered", Transport: usage.TransportBuffered, Usage: usage.MessagesUsage{InputTokens: million, OutputTokens: million, CacheCreationInputTokens: &million, CacheReadInputTokens: &million, Ephemeral5mInputTokens: usageInt64(400_000), Ephemeral1hInputTokens: usageInt64(600_000)}},
 		// Protocol does not select the benchmark provider: this Messages Turn
 		// intentionally resolves the OpenAI original-provider identity.
-		usage.Turn{At: at, Model: "gpt-tiered", Transport: usage.TransportBuffered, Usage: usage.AnthropicUsage{InputTokens: million, OutputTokens: million, CacheCreationInputTokens: &million, CacheReadInputTokens: &million}},
+		usage.Turn{At: at, Model: "gpt-tiered", Transport: usage.TransportBuffered, Usage: usage.MessagesUsage{InputTokens: million, OutputTokens: million, CacheCreationInputTokens: &million, CacheReadInputTokens: &million}},
 	)
 
 	h := startUsageMeterServeHarnessWithEdges(t, "http://127.0.0.1:1", discardLogger(t), func(cfg *config.ServeConfig) {

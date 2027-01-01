@@ -132,11 +132,11 @@ func TestUsageExactModelConfigurationThroughProductionListener(t *testing.T) {
 	var history []usage.Turn
 	for _, model := range []string{"Model", "model", " model ", "é", "e\u0301", "模型", " ", "model\x00suffix"} {
 		requested := "requested-only"
-		for _, counts := range []usage.Usage{usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9, ReasoningTokens: number(4), TotalTokens: number(8021)}, usage.AnthropicUsage{InputTokens: 12, OutputTokens: 9, ThinkingTokens: number(4), CacheCreationInputTokens: number(2000), Ephemeral5mInputTokens: number(750), Ephemeral1hInputTokens: number(1250)}} {
+		for _, counts := range []usage.Usage{usage.ResponsesUsage{InputTokens: 8012, OutputTokens: 9, ReasoningTokens: number(4), TotalTokens: number(8021)}, usage.MessagesUsage{InputTokens: 12, OutputTokens: 9, ThinkingTokens: number(4), CacheCreationInputTokens: number(2000), Ephemeral5mInputTokens: number(750), Ephemeral1hInputTokens: number(1250)}} {
 			history = append(history, usage.Turn{At: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), Model: model, RequestedModel: &requested, Transport: usage.TransportBuffered, Usage: counts})
 		}
 	}
-	for _, counts := range []usage.Usage{usage.OpenAIUsage{InputTokens: 1}, usage.AnthropicUsage{InputTokens: 1}} {
+	for _, counts := range []usage.Usage{usage.ResponsesUsage{InputTokens: 1}, usage.MessagesUsage{InputTokens: 1}} {
 		history = append(history, usage.Turn{At: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), Model: strings.Repeat("x", report.MaxModelBytes+1), Transport: usage.TransportBuffered, Usage: counts})
 	}
 	// Persist the static history before start; the reporter itself never flushes.
@@ -237,7 +237,7 @@ func TestUsageExactModelConfigurationThroughProductionListener(t *testing.T) {
 					}
 				}
 				if (protocol == "responses" && strings.Contains(text, "Messages native counts")) || (protocol == "messages" && strings.Contains(text, "Responses native counts")) {
-					t.Fatal("unselected section")
+					t.Fatal("unselected Protocol")
 				}
 			}
 		}

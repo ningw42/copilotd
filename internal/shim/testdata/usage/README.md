@@ -7,8 +7,8 @@ not affect retained fields. Keep prompts, output, headers and credentials out
 of fixtures.
 
 All `*.synthetic.*` files illustrate parser contracts, not provider behavior.
-No Anthropic completion was available during capture. [ADR-0018](../../../../docs/adr/0018-store-per-surface-native-usage.md)
-accepts the official [Messages Create contract](https://platform.claude.com/docs/en/api/messages/create)
+No Anthropic completion was available during capture. [ADR-0024](../../../../docs/adr/0024-account-by-protocol-report-by-model.md)
+retains the use of the official [Messages Create contract](https://platform.claude.com/docs/en/api/messages/create)
 and generated examples instead. They do not establish live Copilot compatibility.
 
 Schema references at capture: [OpenAI Go SDK 3.56.0](https://github.com/openai/openai-go/blob/65785ca59ffea26f592920b5aae7bbe302cf30cc/responses/response.go#L23694-L23764)
