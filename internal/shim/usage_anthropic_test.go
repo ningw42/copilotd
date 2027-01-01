@@ -342,10 +342,9 @@ func TestAnthropicUsageMeterRecordsGeneratedBufferedMessageWithoutChangingBody(t
 	sink := &memoryUsageSink{}
 	constructionCtx := logging.WithRequestID(context.Background(), "anthropic-inbound-correlation")
 	chain := enabledAnthropicUsageChain(constructionCtx, sink)
-	body := append([]byte(nil), fixture...)
 	before := time.Now()
 
-	observeBufferedUnchanged(t, chain, body)
+	observeBufferedUnchanged(t, chain, fixture)
 	turns := sink.snapshot()
 	if len(turns) != 1 {
 		t.Fatalf("recorded Turns = %d, want 1", len(turns))

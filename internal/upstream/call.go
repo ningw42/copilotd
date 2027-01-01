@@ -35,8 +35,8 @@ type Call struct {
 // Prepare builds the authenticated request for an upstream call without
 // executing it.
 func (c *Caller) Prepare(ctx context.Context, call Call) (*http.Request, *Failure) {
-	if rejected := CheckQuery(call.Route, call.Query); rejected != nil {
-		return nil, c.classifyByContext(ctx, rejected.Kind, rejected.Msg, rejected)
+	if failure := CheckQuery(call.Route, call.Query); failure != nil {
+		return nil, c.classifyByContext(ctx, failure.Kind, failure.Message, failure.Err)
 	}
 	credential, err := c.provider.Current(ctx)
 	if err != nil {

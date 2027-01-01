@@ -378,7 +378,7 @@ func TestOpenAIUsageMeterRecordsRecordedBufferedCompletionWithoutChangingBody(t 
 	chain := enabledOpenAIUsageHTTP(ctx, sink)
 	before := time.Now()
 
-	observeBufferedUnchanged(t, chain, bytes.Clone(fixture))
+	observeBufferedUnchanged(t, chain, fixture)
 	turns := sink.snapshot()
 	if len(turns) != 1 {
 		t.Fatalf("recorded Turns = %d, want 1", len(turns))
@@ -599,9 +599,7 @@ func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITr
 	case usage.TransportBuffered:
 		chain := enabledOpenAIUsageHTTP(ctx, sink)
 		observe = func(response []byte) {
-			input := bytes.Clone(response)
-			observeBufferedUnchanged(t, chain, input)
-			clear(input)
+			observeBufferedUnchanged(t, chain, response)
 		}
 	case usage.TransportSSE:
 		stream := enabledOpenAIUsageStream(ctx, sink)

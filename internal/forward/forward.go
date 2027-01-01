@@ -103,8 +103,8 @@ func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 	surface := ep.Surface()
 	plan := f.registry.BindHTTP(ep)
 	return func(w http.ResponseWriter, r *http.Request) {
-		if rejected := upstream.CheckQuery(upstreamRoute, r.URL.RawQuery); rejected != nil {
-			apierror.Write(w, surface, rejected.Kind, rejected.Msg)
+		if failure := upstream.CheckQuery(upstreamRoute, r.URL.RawQuery); failure != nil {
+			failure.RespondTo(w, surface)
 			return
 		}
 		body, ok := f.readBody(w, r, surface)
@@ -113,8 +113,8 @@ func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 		}
 		chain := plan.NewChain(r.Context())
 		body = chain.RunRequest(body)
-		if rejected := checkBackground(ep, body); rejected != nil {
-			apierror.Write(w, surface, rejected.Kind, rejected.Msg)
+		if message := checkBackground(ep, body); message != "" {
+			apierror.Write(w, surface, apierror.BackgroundUnsupported, message)
 			return
 		}
 		f.forward(w, r, body, ep, chain)
@@ -182,11 +182,12 @@ func (f *Forwarder) readBody(w http.ResponseWriter, r *http.Request, surface end
 	return body, true
 }
 
-// checkBackground applies the foreground-only policy after Request Shims.
+// checkBackground returns the rejection message for a background request,
+// or an empty string if the request can be forwarded.
 // Keep the matching rule and rejection message together for each Surface.
-func checkBackground(ep endpoint.HTTPForward, body []byte) *apierror.Error {
+func checkBackground(ep endpoint.HTTPForward, body []byte) string {
 	if !ep.RejectsBackground() {
-		return nil
+		return ""
 	}
 	var message string
 	var ignoreCase bool
@@ -200,9 +201,9 @@ func checkBackground(ep endpoint.HTTPForward, body []byte) *apierror.Error {
 		panic("forward: missing background policy for foreground-only Endpoint")
 	}
 	if peekBackground(body, ignoreCase) {
-		return apierror.Reject(apierror.BackgroundUnsupported, message)
+		return message
 	}
-	return nil
+	return ""
 }
 
 // peekBackground checks only the last top-level background value. RawMessage
@@ -252,18 +253,7 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, body []byte,
 		_ = resp.Body.Close()
 	}()
 
-	// A synchronous completion keeps the existing total-duration backstop. SSE
-	// responses deliberately do not have a total-duration cap.
-	eventStream := ep.AllowsSSE(resp.StatusCode) && isEventStream(resp.Header.Get("Content-Type"))
-	var outboundTimer *time.Timer
-	if !eventStream {
-		outboundTimer = time.AfterFunc(f.outboundTimeout, func() {
-			cancelCause(context.DeadlineExceeded)
-		})
-		defer outboundTimer.Stop()
-	}
-
-	if eventStream {
+	if ep.AllowsSSE(resp.StatusCode) && isEventStream(resp.Header.Get("Content-Type")) {
 		if !identityContentEncoding(resp.Header) {
 			apierror.Write(w, surface, apierror.BadGateway, "upstream returned unsupported Content-Encoding for an event stream")
 			return
@@ -284,6 +274,13 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, body []byte,
 		})
 		return
 	}
+
+	// Only synchronous responses have a total-duration cap after headers.
+	outboundTimer := time.AfterFunc(f.outboundTimeout, func() {
+		cancelCause(context.DeadlineExceeded)
+	})
+	defer outboundTimer.Stop()
+
 	if !chain.HasBufferedObserver() || !identityContentEncoding(resp.Header) {
 		upstream.CopyResponseHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)

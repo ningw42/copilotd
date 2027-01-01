@@ -62,11 +62,12 @@ var (
 
 func observeBufferedUnchanged(t *testing.T, chain *shim.Chain, body []byte) {
 	t.Helper()
-	want := bytes.Clone(body)
-	chain.ObserveBuffered(body)
-	if !bytes.Equal(body, want) {
-		t.Fatalf("buffered response changed: got %q, want %q", body, want)
+	input := bytes.Clone(body)
+	chain.ObserveBuffered(input)
+	if !bytes.Equal(input, body) {
+		t.Fatalf("buffered observation changed %q to %q", body, input)
 	}
+	clear(input)
 }
 
 func assertNoTransportHooks(t *testing.T, chain *shim.Chain) {

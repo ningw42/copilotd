@@ -12,18 +12,6 @@ import (
 	"github.com/ningw42/copilotd/internal/endpoint"
 )
 
-// Error carries a deliberate surface-native pre-commit rejection.
-type Error struct {
-	Kind Kind
-	Msg  string
-}
-
-// Error implements error.
-func (e *Error) Error() string { return e.Msg }
-
-// Reject constructs a deliberate surface-native pre-commit rejection.
-func Reject(kind Kind, msg string) *Error { return &Error{Kind: kind, Msg: msg} }
-
 // StreamReason identifies why copilotd must originate a terminal SSE error
 // after the HTTP response has already been committed.
 type StreamReason int

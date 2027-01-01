@@ -327,7 +327,7 @@ func TestForwardObservesBufferedCompletionBeforeCommit(t *testing.T) {
 	if !reflect.DeepEqual(callbacks, []string{"rewrite", "requested", "completion"}) {
 		t.Errorf("pre-commit callbacks = %v, want rewrite, requested, completion", callbacks)
 	}
-	if clock.timer != nil || strings.Contains(logs.String(), "shim hook overrun") {
+	if clock.timer != nil || strings.Contains(logs.String(), logging.HookStateKey+"=") {
 		t.Errorf("pre-commit hooks were monitored: timer=%v logs=%s", clock.timer, logs.String())
 	}
 	assertHookOverruns(t, summary.Finish(requestsummary.ResponseResult{}), 0)
@@ -601,24 +601,6 @@ func TestForwardStartsBufferedReadTimerOnlyAfterResponse(t *testing.T) {
 	}
 }
 
-type firstWriteRecorder struct {
-	*deadlineRecorder
-	firstStatus int
-	firstHeader http.Header
-}
-
-func newFirstWriteRecorder() *firstWriteRecorder {
-	return &firstWriteRecorder{deadlineRecorder: newDeadlineRecorder()}
-}
-
-func (r *firstWriteRecorder) Write(p []byte) (int, error) {
-	if r.firstHeader == nil {
-		r.firstStatus = r.Code
-		r.firstHeader = r.Header().Clone()
-	}
-	return r.ResponseRecorder.Write(p)
-}
-
 func TestForwardCommitsUpstreamStatusAndHeadersBeforeBody(t *testing.T) {
 	const bufferedBody = `{"ok":true}`
 	const streamBody = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
@@ -646,15 +628,16 @@ func TestForwardCommitsUpstreamStatusAndHeadersBeforeBody(t *testing.T) {
 			})
 			registry := failOnCompletionObservers(t)
 			f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
-			rec := newFirstWriteRecorder()
+			rec := newDeadlineRecorder()
 
 			f.Handler(endpoint.AnthropicMessages())(rec, httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{}`)))
 
-			if rec.firstStatus != http.StatusCreated {
-				t.Errorf("status at first body byte = %d, want upstream 201", rec.firstStatus)
+			result := rec.Result()
+			if result.StatusCode != http.StatusCreated {
+				t.Errorf("committed status = %d, want upstream 201", result.StatusCode)
 			}
-			if rec.firstHeader.Get("Content-Type") != tc.contentType || rec.firstHeader.Get("X-Proof") != "upstream" {
-				t.Errorf("headers at first body byte = %v, want upstream headers", rec.firstHeader)
+			if result.Header.Get("Content-Type") != tc.contentType || result.Header.Get("X-Proof") != "upstream" {
+				t.Errorf("committed headers = %v, want upstream headers", result.Header)
 			}
 			if got := rec.Body.String(); got != tc.body {
 				t.Errorf("body = %q, want verbatim %q", got, tc.body)

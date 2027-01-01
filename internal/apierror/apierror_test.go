@@ -153,16 +153,6 @@ func kindName(kind Kind) string {
 	}[kind]
 }
 
-func TestRejectCarriesKindAndMessageAsAnError(t *testing.T) {
-	err := Reject(InvalidRequest, "unsupported option")
-	if err.Kind != InvalidRequest {
-		t.Errorf("Kind = %v, want InvalidRequest", err.Kind)
-	}
-	if err.Msg != "unsupported option" || err.Error() != "unsupported option" {
-		t.Errorf("message = %q / %q, want unsupported option", err.Msg, err.Error())
-	}
-}
-
 func TestWriteStreamErrorInteractions(t *testing.T) {
 	for _, tc := range []struct {
 		reason        StreamReason
