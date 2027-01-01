@@ -77,7 +77,7 @@ func (r *Reporter) aggregate(ctx context.Context, result *Report, budget *readBu
 		return r.aggregateV1(ctx, result, budget, valuation, scan)
 	}
 	if result.Protocol != AllProtocols {
-		scan.Protocol = result.Protocol
+		scan.Protocol = usage.Protocol(result.Protocol)
 	}
 	builder := newUnified(result, budget)
 	if err := r.scan(ctx, result.Buckets, scan, budget, valuation, builder.add); err != nil {

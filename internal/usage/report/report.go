@@ -13,11 +13,14 @@ import (
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 )
 
-// AllProtocols is the explicit v2 selection for an unfiltered history scan.
-const AllProtocols usage.Protocol = "all"
+// ProtocolFilter admits the report-only "all" selection. A stored Turn
+// and a HistoryScan never carry this sentinel as a Protocol.
+type ProtocolFilter string
 
-func ValidProtocolFilter(p usage.Protocol) bool {
-	return p == AllProtocols || p == usage.ProtocolMessages || p == usage.ProtocolResponses
+const AllProtocols ProtocolFilter = "all"
+
+func (f ProtocolFilter) Valid() bool {
+	return f == AllProtocols || f == ProtocolFilter(usage.ProtocolMessages) || f == ProtocolFilter(usage.ProtocolResponses)
 }
 
 // Query selects daemon-owned calendar aggregation in a named timezone.
@@ -29,7 +32,7 @@ type Query struct {
 	Timezone string
 	// Protocol selects unified reporting (all, messages or responses). Until
 	// the CLI cuts over, an omitted Protocol selects the v1 Surface report.
-	Protocol usage.Protocol
+	Protocol ProtocolFilter
 	Surface  string
 	Model    *string
 }
@@ -147,7 +150,7 @@ type Report struct {
 	Scope         string           `json:"scope"`
 	Collection    string           `json:"collection"`
 	Surface       string           `json:"surface,omitempty"`
-	Protocol      usage.Protocol   `json:"protocol,omitempty"`
+	Protocol      ProtocolFilter   `json:"protocol,omitempty"`
 	Rows          []ModelRow       `json:"-"`
 	Models        []ModelAggregate `json:"-"`
 	Total         Aggregate        `json:"-"`
@@ -247,7 +250,7 @@ func (r *Reporter) Query(ctx context.Context, q Query) (result Report, err error
 	}
 	version := 2
 	switch {
-	case ValidProtocolFilter(q.Protocol):
+	case q.Protocol.Valid():
 		if q.Surface != "" {
 			return Report{}, invalid("Select a Protocol, not a Surface.")
 		}

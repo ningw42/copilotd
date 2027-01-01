@@ -64,11 +64,16 @@ func (r ModelRow) Less(other ModelRow) bool {
 	return r.BucketStart < other.BucketStart || r.BucketStart == other.BucketStart && r.Model < other.Model
 }
 
+// The chronological scan never revisits a finished bucket. Only the latest
+// row for each model can receive another Turn, even across a local clock fold.
+type modelPosition struct {
+	rollup, latestRow int
+}
+
 type unifiedBuilder struct {
 	result *Report
 	budget *readBudget
-	rows   map[groupKey]int
-	models map[string]int
+	models map[string]modelPosition
 }
 
 func newUnified(result *Report, budget *readBudget) *unifiedBuilder {
@@ -77,26 +82,26 @@ func newUnified(result *Report, budget *readBudget) *unifiedBuilder {
 	for i := range result.Buckets {
 		result.Buckets[i].Total = new(Aggregate)
 	}
-	return &unifiedBuilder{result: result, budget: budget, rows: map[groupKey]int{}, models: map[string]int{}}
+	return &unifiedBuilder{result: result, budget: budget, models: map[string]modelPosition{}}
 }
 
 func (b *unifiedBuilder) add(bucket int, turn StoredTurn, valued valuedTurn) error {
 	r, key := b.result, valued.key
-	row, exists := b.rows[key]
-	if !exists {
-		if len(b.rows) >= b.budget.limits.maxGroups {
+	pos, exists := b.models[key.model]
+	if !exists || r.Rows[pos.latestRow].BucketStart != key.bucket {
+		if len(r.Rows) >= b.budget.limits.maxGroups {
 			return tooLarge()
 		}
 		model := ModelAggregate{Model: key.model, PricingMatch: valued.match}
-		if _, ok := b.models[key.model]; !ok {
-			b.models[key.model] = len(r.Models)
+		if !exists {
+			pos.rollup = len(r.Models)
 			r.Models = append(r.Models, model)
 		}
-		row = len(r.Rows)
-		b.rows[key] = row
+		pos.latestRow = len(r.Rows)
 		r.Rows = append(r.Rows, ModelRow{BucketStart: key.bucket, ModelAggregate: model})
+		b.models[key.model] = pos
 	}
-	totals := [...]*Aggregate{&r.Rows[row].Aggregate, r.Buckets[bucket].Total, &r.Models[b.models[key.model]].Aggregate, &r.Total}
+	totals := [...]*Aggregate{&r.Rows[pos.latestRow].Aggregate, r.Buckets[bucket].Total, &r.Models[pos.rollup].Aggregate, &r.Total}
 	switch native := turn.Usage.(type) {
 	case usage.MessagesUsage:
 		// HistoryReader has ruled out negative counts. With both cache

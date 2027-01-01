@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/report"
 )
 
@@ -126,7 +125,7 @@ func parseQuery(raw string, version int) (report.Query, error) {
 	}
 	q := report.Query{Period: values.Get("period"), Since: values.Get("since"), Until: values.Get("until"), Timezone: values.Get("timezone"), Surface: values.Get("surface")}
 	if version == 2 {
-		q.Protocol = cmp.Or(usage.Protocol(values.Get("protocol")), report.AllProtocols)
+		q.Protocol = cmp.Or(report.ProtocolFilter(values.Get("protocol")), report.AllProtocols)
 	}
 	if model, ok := values["model"]; ok {
 		q.Model = &model[0]

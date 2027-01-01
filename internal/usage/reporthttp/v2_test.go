@@ -5,11 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -140,7 +140,7 @@ func v2Body(t *testing.T, filter string) string {
 	return rr.Body.String()
 }
 
-func rejectV2(t *testing.T, body string, protocol usage.Protocol) {
+func rejectV2(t *testing.T, body string, protocol report.ProtocolFilter) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -157,32 +157,61 @@ func rejectV2(t *testing.T, body string, protocol usage.Protocol) {
 	}
 }
 
-func TestV2ClientRejectsImpossibleAccounting(t *testing.T) {
-	cases := []struct{ name, protocol, from, to string }{
-		{"price despite missing usage", "all", `"priced_turns":"1"`, `"priced_turns":"2"`},
-		{"inconsistent input", "responses", `"input":{"sum":"9007199254740993"`, `"input":{"sum":"0"`},
-		{"absent uncached", "responses", `"uncached_input":{"sum":"9007199254740992","covered_turns":"1"`, `"uncached_input":{"sum":null,"covered_turns":"0"`},
-		{"wrong uncached", "responses", `"uncached_input":{"sum":"9007199254740992"`, `"uncached_input":{"sum":"1"`},
-		{"missing Messages remainder", "messages", `"uncached_input":{"sum":"4"`, `"uncached_input":{"sum":"5"`},
-	}
+type invalidReport struct{ name, from, to string }
+
+func checkInvalidReports(t *testing.T, valid string, protocol report.ProtocolFilter, cases ...invalidReport) {
+	t.Helper()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			valid := v2Body(t, "&protocol="+tc.protocol)
 			body := strings.Replace(valid, tc.from, tc.to, 1)
-			if tc.name == "price despite missing usage" {
-				body = strings.Replace(body, `"missing_usage":"1"`, `"missing_usage":"0"`, 1)
-			}
 			if valid == body || !json.Valid([]byte(body)) {
 				t.Fatal("bad mutation")
 			}
-			rejectV2(t, body, usage.Protocol(tc.protocol))
+			rejectV2(t, body, protocol)
 		})
 	}
 }
 
+func TestV2ClientRejectsImpossibleAccounting(t *testing.T) {
+	// Keep the partition balanced so this tests the impossible priced count.
+	balanced := strings.Replace(v2Body(t, ""), `"missing_usage":"1"`, `"missing_usage":"0"`, 1)
+	checkInvalidReports(t, balanced, "all", invalidReport{"price despite missing usage", `"priced_turns":"1"`, `"priced_turns":"2"`})
+	checkInvalidReports(t, v2Body(t, "&protocol=responses"), "responses",
+		invalidReport{"inconsistent input", `"input":{"sum":"9007199254740993"`, `"input":{"sum":"0"`},
+		invalidReport{"wrong uncached", `"uncached_input":{"sum":"9007199254740992"`, `"uncached_input":{"sum":"1"`},
+	)
+	checkInvalidReports(t, v2Body(t, "&protocol=messages"), "messages",
+		invalidReport{"missing Messages remainder", `"uncached_input":{"sum":"4"`, `"uncached_input":{"sum":"5"`},
+	)
+}
+
+func TestV2ClientRejectsImpossiblePartialSums(t *testing.T) {
+	at := time.Date(2026, 9, 1, 1, 0, 0, 0, time.UTC)
+	// No model is priced. In particular, zero priced Turns cannot explain
+	// away an absent uncached count on a complete, consistent Response.
+	body := func(turns ...usage.Usage) string {
+		var history []usage.Turn
+		for _, native := range turns {
+			history = append(history, usage.Turn{At: at, Model: "m", Transport: usage.TransportSSE, Usage: native})
+		}
+		rr := httptest.NewRecorder()
+		reporthttp.Handler(report.New(reporttest.History(history...), reporttest.EmptyPrices(t)).Query).ServeHTTP(rr, httptest.NewRequest("GET", v2Path+v2Range, nil))
+		if rr.Code != 200 {
+			t.Fatal(rr.Body.String())
+		}
+		return rr.Body.String()
+	}
+	r := usage.ResponsesUsage{InputTokens: 8, CachedTokens: new(int64(3)), CacheWriteTokens: new(int64(1))}
+	m := usage.MessagesUsage{InputTokens: 8, CacheReadInputTokens: new(int64(3)), CacheCreationInputTokens: new(int64(1))}
+	checkInvalidReports(t, body(r), "all", invalidReport{"absent uncached", `"uncached_input":{"sum":"4","covered_turns":"1"`, `"uncached_input":{"sum":null,"covered_turns":"0"`})
+	checkInvalidReports(t, body(r, usage.ResponsesUsage{InputTokens: 2}), "all", invalidReport{"partial uncached exceeds input", `"uncached_input":{"sum":"4"`, `"uncached_input":{"sum":"11"`})
+	checkInvalidReports(t, body(m, usage.MessagesUsage{InputTokens: 2}), "all", invalidReport{"partial input exceeds native sums", `"input":{"sum":"12"`, `"input":{"sum":"15"`})
+}
+
 func TestV2ClientRejectsMalformedReportsAtomically(t *testing.T) {
 	valid := v2Body(t, "")
-	for _, tc := range []struct{ name, from, to string }{
+	t.Run("trailing document", func(t *testing.T) { rejectV2(t, valid+"{}", "all") })
+	checkInvalidReports(t, valid, "all", []invalidReport{
 		{"old schema", `"schema_version":2`, `"schema_version":1`},
 		{"duplicate decoded key", `"schema_version":2`, `"schema_version":2,"schema_\u0076ersion":2`},
 		{"invalid Unicode", `"model":"m"`, `"model":"\ud800"`},
@@ -209,16 +238,7 @@ func TestV2ClientRejectsMalformedReportsAtomically(t *testing.T) {
 		{"unknown period", `"bucket_start":"2026-09-01"`, `"bucket_start":"2026-09-03"`},
 		{"missing rows", `"rows":[`, `"rows":[],"extra":[`},
 		{"missing model rollups", `"models":[`, `"models":[],"extra":[`},
-		{"trailing document", valid, valid + "{}"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			body := strings.Replace(valid, tc.from, tc.to, 1)
-			if body == valid || tc.name != "trailing document" && !json.Valid([]byte(body)) {
-				t.Fatalf("bad mutation %s", tc.name)
-			}
-			rejectV2(t, body, "all")
-		})
-	}
+	}...)
 }
 
 func TestV2ClientFiltersAndReportsVersionedErrors(t *testing.T) {
@@ -246,39 +266,8 @@ func TestV2ClientFiltersAndReportsVersionedErrors(t *testing.T) {
 	}
 }
 
-type deadlineRecorder struct {
-	*controlledWriter
-	read time.Time
-}
-
-func (w *deadlineRecorder) SetReadDeadline(deadline time.Time) error { w.read = deadline; return nil }
-
 func TestV2SharesAdmissionAndHoldsThroughWrite(t *testing.T) {
-	handler := unifiedHandler(t)
-	entered, release := make(chan struct{}, 2), make(chan struct{})
-	var wg sync.WaitGroup
-	defer func() { close(release); wg.Wait() }()
-	for _, path := range []string{reporthttp.Path, v2Path} {
-		wg.Go(func() {
-			w := &deadlineRecorder{controlledWriter: &controlledWriter{ResponseRecorder: httptest.NewRecorder(), entered: entered, release: release}}
-			handler.ServeHTTP(w, httptest.NewRequest("GET", path+v2Range, nil))
-			if w.Code != 200 || w.read.IsZero() || w.read != w.deadline || time.Until(w.deadline) > 5*time.Second {
-				t.Errorf("%s status=%d read=%v write=%v", path, w.Code, w.read, w.deadline)
-			}
-		})
-	}
-	for range 2 {
-		select {
-		case <-entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("missing write")
-		}
-	}
-	rr := httptest.NewRecorder()
-	handler.ServeHTTP(rr, httptest.NewRequest("GET", v2Path+v2Range, nil))
-	if rr.Code != 429 || rr.Header().Get("Retry-After") != "1" || !strings.Contains(rr.Body.String(), `"schema_version":2,"error":{"code":"report_busy"`) {
-		t.Fatalf("busy: %d %s", rr.Code, rr.Body.String())
-	}
+	checkBlockedWrites(t, reporthttp.Path, v2Path)
 }
 
 func TestV2HandlerBoundsWorkAndFragmentEncoding(t *testing.T) {
@@ -333,5 +322,68 @@ func TestV2ClientPreservesPartialAggregatesWithoutInferringPerTurnCounts(t *test
 	}
 	if a := r.Models[1]; a.Turns != 4 || a.Usage.Input.CoveredTurns != 3 || *a.Usage.Input.Sum != 30 || a.Usage.UncachedInput.CoveredTurns != 3 || *a.Usage.UncachedInput.Sum != 19 {
 		t.Fatalf("coverage: %+v", a)
+	}
+}
+
+func TestV2HandlerRejectsMissingRequiredFragments(t *testing.T) {
+	reader := report.New(reporttest.History(), reporttest.EmptyPrices(t))
+	for name, remove := range map[string]func(*report.Report){
+		"pricing":       func(r *report.Report) { r.Pricing = nil },
+		"last subtotal": func(r *report.Report) { r.Buckets[len(r.Buckets)-1].Total = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			handler := reporthttp.Handler(func(ctx context.Context, q report.Query) (report.Report, error) {
+				result, err := reader.Query(ctx, q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				remove(&result)
+				return result, nil
+			})
+			for _, method := range []string{"GET", "HEAD"} {
+				rr := httptest.NewRecorder()
+				handler.ServeHTTP(rr, httptest.NewRequest(method, v2Path+v2Range, nil))
+				if rr.Code != 503 || method == "HEAD" && rr.Body.Len() != 0 || method == "GET" && (!strings.Contains(rr.Body.String(), `"code":"usage_unavailable"`) || strings.Contains(rr.Body.String(), "buckets")) {
+					t.Fatalf("%s status=%d, body=%s", method, rr.Code, rr.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestV2HandlerInstallsWorkDeadline(t *testing.T) {
+	var called bool
+	handler := reporthttp.Handler(func(ctx context.Context, q report.Query) (report.Report, error) {
+		called = true
+		deadline, ok := ctx.Deadline()
+		if remaining := time.Until(deadline); !ok || remaining <= 0 || remaining > reporthttp.WorkTimeout {
+			t.Errorf("handler work deadline: %v, remaining %v", ok, remaining)
+		}
+		return report.Report{}, report.ErrHistoryUnavailable
+	})
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", v2Path+v2Range, nil))
+	if !called {
+		t.Fatal("query was not admitted")
+	}
+}
+
+func TestV2ClientAcceptsPartialInputWithWideNativeUpperBound(t *testing.T) {
+	at := time.Date(2026, 9, 1, 1, 0, 0, 0, time.UTC)
+	history := reporttest.History(
+		usage.Turn{At: at, Model: "m", Transport: usage.TransportSSE, Usage: usage.MessagesUsage{InputTokens: 1, CacheReadInputTokens: new(int64(1)), CacheCreationInputTokens: new(int64(0))}},
+		usage.Turn{At: at, Model: "m", Transport: usage.TransportSSE, Usage: usage.MessagesUsage{InputTokens: math.MaxInt64 - 1}},
+	)
+	server := httptest.NewServer(reporthttp.Handler(report.New(history, reporttest.EmptyPrices(t)).Query))
+	defer server.Close()
+	client, err := reporthttp.NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := client.FetchReport(t.Context(), report.Query{Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-02"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if input := got.Total.Usage.Input; input.CoveredTurns != 1 || input.Sum == nil || *input.Sum != 2 {
+		t.Fatalf("partial input: %+v", input)
 	}
 }

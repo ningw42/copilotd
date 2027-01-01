@@ -135,7 +135,7 @@ func TestUnifiedQueryBoundsGroupsAndTransportMix(t *testing.T) {
 	if _, err := query(m, r, next); !errors.As(err, &failure) || failure.Code != report.TooLarge {
 		t.Fatalf("second group: %v", err)
 	}
-	q.Protocol = usage.ProtocolMessages
+	q.Protocol = "messages"
 	if got, err := query(m, r, next); err != nil || got.Total.Turns != 1 || got.Total.ByProtocol["responses"] != nil {
 		t.Fatalf("filtered groups: %+v %v", got, err)
 	}
@@ -166,4 +166,30 @@ func TestUnifiedValuesEachTurnAcrossFallBack(t *testing.T) {
 	}
 	// 100 at normal base plus 101 at the derived Fast context rate (3 × 2 / 1).
 	assertCostEqual(t, got.Total.Cost, report.Cost{Amount: amount(t, "0.000706"), PricedTurns: 2})
+}
+
+func TestUnifiedGroupsInterleavedModelsAcrossPeriods(t *testing.T) {
+	const first = "2026-09-01T01:00:00Z"
+	const second = "2026-09-02T01:00:00Z"
+	history := reporttest.History(
+		turn(first, "b", usage.ResponsesUsage{OutputTokens: 1}),
+		turn(first, "a", usage.ResponsesUsage{OutputTokens: 2}),
+		anthropicTurn(first, "b", usage.MessagesUsage{OutputTokens: 4}),
+		turn(second, "a", usage.ResponsesUsage{OutputTokens: 8}),
+		turn(second, "b", usage.ResponsesUsage{OutputTokens: 16}),
+		anthropicTurn(second, "a", usage.MessagesUsage{OutputTokens: 32}),
+	)
+	reader := report.NewReadLimitsForTest(history, reporttest.EmptyPrices(t), 6, 4, 2)
+	got, err := reader.Query(t.Context(), report.Query{Protocol: "all", Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-03"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Rows) != 4 || len(got.Models) != 2 || *got.Models[0].Usage.Output.Sum != 42 || *got.Models[1].Usage.Output.Sum != 21 {
+		t.Fatalf("groups: %+v", got)
+	}
+	for i, want := range []int64{2, 5, 40, 16} {
+		if row := got.Rows[i]; *row.Usage.Output.Sum != want {
+			t.Fatalf("row %d %s %s: output=%d, want %d", i, row.BucketStart, row.Model, *row.Usage.Output.Sum, want)
+		}
+	}
 }

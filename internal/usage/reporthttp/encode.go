@@ -19,6 +19,9 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if result.SchemaVersion == 2 && result.Pricing == nil {
+		return nil, errInvalidPricingProvenance
+	}
 	if err := validatePricingProvenance(result.Pricing); err != nil {
 		return nil, err
 	}
@@ -33,7 +36,7 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 		Pricing   *wirePricing `json:"pricing,omitempty"`
 		Anthropic *int         `json:"anthropic,omitempty"`
 		OpenAI    *int         `json:"openai,omitempty"`
-	}{Report: &result, Pricing: pricingForWire(result.Pricing)})
+	}{Report: &result, Pricing: (*wirePricing)(result.Pricing)})
 	if err != nil {
 		return nil, err
 	}
@@ -44,6 +47,9 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 			out.append([]byte(","))
 		}
 		if result.SchemaVersion == 2 {
+			if bucket.Total == nil {
+				return nil, errors.New("missing report bucket total")
+			}
 			out.value(struct {
 				report.Bucket
 				Total wireAggregate `json:"total"`
@@ -128,7 +134,7 @@ func (b *boundedJSON) modelAggregate(i int, bucket string, model report.ModelAgg
 	}
 	b.model(wireModelAggregate{
 		BucketStart:   bucket,
-		wireIdentity:  wireIdentity{Model: model.Model, PricingMatch: matchForWire(model.PricingMatch)},
+		wireIdentity:  wireIdentity{Model: model.Model, PricingMatch: new(wirePricingMatch(model.PricingMatch))},
 		wireAggregate: aggregateForWire(model.Aggregate),
 	})
 }
@@ -205,17 +211,6 @@ func validatePricingProvenance(provenance *report.PricingProvenance) error {
 	return nil
 }
 
-func pricingForWire(value *report.PricingProvenance) *wirePricing {
-	if value == nil {
-		return nil
-	}
-	return &wirePricing{
-		Dataset: value.Dataset, Currency: value.Currency, Basis: value.Basis,
-		CacheWritePolicy: value.CacheWritePolicy, Version: value.Version,
-		Source: value.Source, LastSuccess: value.LastSuccess,
-	}
-}
-
 func costForWire(cost report.Cost) *wireCost {
 	var amount *string
 	if cost.Amount != nil {
@@ -224,18 +219,7 @@ func costForWire(cost report.Cost) *wireCost {
 	}
 	return &wireCost{
 		Amount: amount, PricedTurns: cost.PricedTurns,
-		Unpriced: wireUnpricedCoverage{
-			UnknownModel: cost.Unpriced.UnknownModel, AmbiguousModel: cost.Unpriced.AmbiguousModel,
-			MissingRate: cost.Unpriced.MissingRate, MissingUsage: cost.Unpriced.MissingUsage,
-			InconsistentUsage: cost.Unpriced.InconsistentUsage,
-		},
-	}
-}
-
-func matchForWire(match report.PricingMatch) *wirePricingMatch {
-	return &wirePricingMatch{
-		Status: match.Status, Provider: match.Provider,
-		Model: match.Model, Method: match.Method,
+		Unpriced: wireUnpricedCoverage(cost.Unpriced),
 	}
 }
 
@@ -250,7 +234,7 @@ func totalForWire(value report.Total, pricingPresent bool) wireTotal {
 func modelTotalForWire(value report.ModelTotal, pricingPresent bool) wireModelTotal {
 	wire := wireModelTotal{wireIdentity: wireIdentity{Model: value.Model}, wireTotal: totalForWire(value.Total, pricingPresent)}
 	if pricingPresent {
-		wire.PricingMatch = matchForWire(value.PricingMatch)
+		wire.PricingMatch = new(wirePricingMatch(value.PricingMatch))
 	}
 	return wire
 }
