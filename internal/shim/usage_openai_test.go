@@ -378,10 +378,7 @@ func TestOpenAIUsageMeterRecordsRecordedBufferedCompletionWithoutChangingBody(t 
 	chain := enabledOpenAIUsageHTTP(ctx, sink)
 	before := time.Now()
 
-	got, err := chain.RunBuffered(t.Context(), bytes.Clone(fixture))
-	if err != nil || !bytes.Equal(got, fixture) {
-		t.Fatalf("buffered payload = %q, %v; want %q", got, err, fixture)
-	}
+	observeBufferedUnchanged(t, chain, bytes.Clone(fixture))
 	turns := sink.snapshot()
 	if len(turns) != 1 {
 		t.Fatalf("recorded Turns = %d, want 1", len(turns))
@@ -602,11 +599,8 @@ func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITr
 	case usage.TransportBuffered:
 		chain := enabledOpenAIUsageHTTP(ctx, sink)
 		observe = func(response []byte) {
-			input, want := bytes.Clone(response), bytes.Clone(response)
-			got, err := chain.RunBuffered(ctx, input)
-			if err != nil || !bytes.Equal(got, want) || &got[0] != &input[0] {
-				t.Fatalf("buffered completion changed: got=%q want=%q err=%v", got, want, err)
-			}
+			input := bytes.Clone(response)
+			observeBufferedUnchanged(t, chain, input)
 			clear(input)
 		}
 	case usage.TransportSSE:

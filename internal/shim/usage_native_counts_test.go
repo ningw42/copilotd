@@ -435,10 +435,7 @@ func observeAnthropicBufferedUsage(t *testing.T, message string) []usage.Turn {
 	sink := &memoryUsageSink{}
 	chain := enabledAnthropicUsageChain(context.Background(), sink)
 	raw := []byte(message)
-	got, err := chain.RunBuffered(context.Background(), raw)
-	if err != nil || !reflect.DeepEqual(got, raw) || &got[0] != &raw[0] {
-		t.Fatalf("RunBuffered = %v body %q, want nil and the same unchanged slice %q", err, got, raw)
-	}
+	observeBufferedUnchanged(t, chain, raw)
 	return sink.snapshot()
 }
 

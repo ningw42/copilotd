@@ -1,17 +1,8 @@
 package shim
 
-// Only HTTP transport test probes still need hook discovery.
+// Only SSE test probes still need hook discovery.
 func bridgeHTTP(instance any) hooks {
 	var h hooks
-	if t, ok := instance.(RequestTransformer); ok {
-		h.request = t.TransformRequest
-	}
-	if t, ok := instance.(PreludeTransformer); ok {
-		h.prelude = t.TransformPrelude
-	}
-	if t, ok := instance.(BufferedTransformer); ok {
-		h.buffered = t.TransformBuffered
-	}
 	if t, ok := instance.(EventTransformer); ok {
 		h.event = t.TransformEvent
 	}

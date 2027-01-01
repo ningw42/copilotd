@@ -15,14 +15,17 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
-	"github.com/ningw42/copilotd/internal/apierror"
 	"github.com/ningw42/copilotd/internal/config"
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/identity"
 	"github.com/ningw42/copilotd/internal/logging"
+	"github.com/ningw42/copilotd/internal/protocol/interactions"
+	"github.com/ningw42/copilotd/internal/protocol/messages"
+	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/shim/shimtest"
@@ -53,30 +56,21 @@ func newStubCaller(provider identity.Provider, transport http.RoundTripper, outb
 	return upstreampolicy.New(provider, 0, outboundTimeout, maxBufferedResponseBytes, logger, upstreampolicy.WithTransport(transport))
 }
 
-func newMonitoredStreamTestForwarder(provider identity.Provider, transport http.RoundTripper, logger *slog.Logger, registry shim.Registry, threshold time.Duration, clock shim.Clock) *Forwarder {
+func newMonitoredTestForwarder(provider identity.Provider, transport http.RoundTripper, logger *slog.Logger, registry shim.Registry, threshold time.Duration, clock shim.Clock) *Forwarder {
 	caller := newStubCaller(provider, transport, time.Second, 1<<20, logger)
 	return New(caller, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, registry,
 		logger, logger, threshold, WithShimMonitorClock(clock))
 }
 
-type requestMutationShim struct {
-	query string
-}
-
-var _ shim.RequestTransformer = (*requestMutationShim)(nil)
-
-func (s *requestMutationShim) TransformRequest(_ context.Context, r *shim.Request) error {
-	s.query = r.Query()
-	r.Body = []byte(`{"shimmed":true}`)
-	r.Header = http.Header{
-		"Content-Type":   {"application/shim+json"},
-		"Editor-Version": {"shim-must-lose"},
-		"X-Shim":         {"applied"},
+func modelOverrideRegistry() shim.Registry {
+	registry := shimregistry.Canonical(nil, map[string]string{"A": "longer-target"})
+	for i := range registry {
+		registry[i].Enabled = registry[i].Name == "model-override"
 	}
-	return nil
+	return registry
 }
 
-func TestForwardRequestShimMutationsReachUpstreamAndQueryStaysCoreOwned(t *testing.T) {
+func TestForwardModelReplacementPreservesQueryAndHeaderPolicy(t *testing.T) {
 	ep := endpoint.AnthropicMessages()
 	var gotBody []byte
 	var gotContentLength int64
@@ -93,19 +87,18 @@ func TestForwardRequestShimMutationsReachUpstreamAndQueryStaysCoreOwned(t *testi
 	}))
 	defer upstream.Close()
 
-	instance := &requestMutationShim{}
-	registry := shim.Registry{shimtest.HTTP("request-mutation", func(context.Context) any { return instance }, ep)}
+	registry := modelOverrideRegistry()
 	f := newTestForwarder(readyStub(upstream.URL), 5*time.Second, 5*time.Second, 5*time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
-	req := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages?tag=first&escaped=%2f%2F&flag", strings.NewReader(`{"original":true}`))
+	req := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages?tag=first&escaped=%2f%2F&flag", strings.NewReader(`{ "model":"A", "original":true }`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Editor-Version", "client")
+	req.Header.Set("X-Proof", "original")
 	rec := newDeadlineRecorder()
 
 	f.Handler(ep)(rec, req)
 
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, want upstream 204", rec.Code)
-	}
-	if instance.query != "tag=first&escaped=%2f%2F&flag" {
-		t.Errorf("shim Query() = %q, want exact inbound raw query", instance.query)
 	}
 	wantRequestURI := string(ep.Upstream()) + "?tag=first&escaped=%2f%2F&flag"
 	if gotRequestURI != wantRequestURI {
@@ -114,39 +107,70 @@ func TestForwardRequestShimMutationsReachUpstreamAndQueryStaysCoreOwned(t *testi
 	if gotMethod != http.MethodPost {
 		t.Errorf("upstream method = %q, want POST", gotMethod)
 	}
-	if string(gotBody) != `{"shimmed":true}` {
+	if string(gotBody) != `{ "model":"longer-target", "original":true }` {
 		t.Errorf("upstream body = %q, want shimmed body", gotBody)
 	}
 	if gotContentLength != int64(len(gotBody)) {
 		t.Errorf("upstream ContentLength = %d, want sized shimmed body length %d", gotContentLength, len(gotBody))
 	}
-	if gotHeader.Get("Content-Type") != "application/shim+json" || gotHeader.Get("X-Shim") != "applied" {
-		t.Errorf("upstream headers = %v, want shim mutations", gotHeader)
+	if gotHeader.Get("Content-Type") != "application/json" || gotHeader.Get("X-Proof") != "original" {
+		t.Errorf("upstream headers = %v, want permitted client headers", gotHeader)
 	}
 	if gotHeader.Get("Editor-Version") != "vscode/1.104.1" {
-		t.Errorf("Editor-Version = %q, want impersonation to override shim", gotHeader.Get("Editor-Version"))
+		t.Errorf("Editor-Version = %q, want impersonation to override client", gotHeader.Get("Editor-Version"))
 	}
 	if gotHeader.Get("Accept-Encoding") != "identity" {
 		t.Errorf("Accept-Encoding = %q, want identity", gotHeader.Get("Accept-Encoding"))
 	}
 }
 
-func TestGoogleQueryRejectedBeforeBodyLimitAndShimConstruction(t *testing.T) {
-	registry := shim.Registry{shimtest.HTTP("unexpected", func(context.Context) any {
-		t.Error("constructed a Shim for a rejected query")
-		return nil
-	}, endpoint.GoogleInteractions())}
-	f := newTestForwarder(readyStub("https://upstream.invalid"), time.Second, time.Second, time.Second, 0, 0, 2, 1024, registry)
-	for _, body := range []string{"{}", "larger than the body limit"} {
-		req := httptest.NewRequest(http.MethodPost, "/google/v1/interactions?alt=sse;%6bey=secret", strings.NewReader(body))
-		rec := newDeadlineRecorder()
-		f.Handler(endpoint.GoogleInteractions())(rec, req)
-		if rec.Code != 400 || !strings.Contains(rec.Body.String(), `"code":"invalid_request"`) || strings.Contains(rec.Body.String(), "secret") {
-			t.Errorf("got %d %s, want secret-free Google invalid_request", rec.Code, rec.Body.String())
-		}
-		if remaining, _ := io.ReadAll(req.Body); string(remaining) != body {
-			t.Error("read the request body before rejecting the query")
-		}
+func TestForwardRequestGuardOrder(t *testing.T) {
+	const background = `{"model":"A","background":true}`
+	const oversized = background + " "
+	var calls []string
+	registry := shim.Registry{{Name: "probe", Enabled: true, Interactions: func(context.Context) interactions.Hooks {
+		calls = append(calls, "constructed")
+		return interactions.Hooks{RewriteRequestModel: func(model string) (string, bool) {
+			calls = append(calls, model)
+			return "longer-target", true
+		}}
+	}}}
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("rejected request reached upstream")
+		return nil, nil
+	})
+	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 0, 0, int64(len(background)), 1024, registry)
+	handler := f.Handler(endpoint.GoogleInteractions())
+	const badQuery = "?alt=sse;%6bey=secret"
+	for _, tc := range []struct {
+		name, query, body string
+		status            int
+		message           string
+		wantCalls         []string
+	}{
+		{"query", badQuery, "{}", 400, "invalid query parameters", nil},
+		{"query before limit", badQuery, oversized, 400, "invalid query parameters", nil},
+		{"limit before construction", "", oversized, 413, "request body exceeds", nil},
+		{"background after rewrite", "", background, 400, "background interactions are not supported", []string{"constructed", "A"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls = nil
+			req := httptest.NewRequest(http.MethodPost, "/google/v1/interactions"+tc.query, strings.NewReader(tc.body))
+			rec := newDeadlineRecorder()
+			handler(rec, req)
+			body := rec.Body.String()
+			if rec.Code != tc.status || !strings.Contains(body, `"code":"invalid_request"`) || !strings.Contains(body, tc.message) || strings.Contains(body, "secret") {
+				t.Errorf("got %d %s, want secret-free Google %d %q", rec.Code, body, tc.status, tc.message)
+			}
+			if !reflect.DeepEqual(calls, tc.wantCalls) {
+				t.Errorf("Shim calls = %v, want %v", calls, tc.wantCalls)
+			}
+			if tc.query != "" {
+				if remaining, _ := io.ReadAll(req.Body); string(remaining) != tc.body {
+					t.Error("read the request body before rejecting the query")
+				}
+			}
+		})
 	}
 }
 
@@ -250,66 +274,68 @@ func TestForwardDoCorrelatesThroughConfiguredCallerLogger(t *testing.T) {
 	}
 }
 
-type preludeMutationShim struct{}
-
-var _ shim.PreludeTransformer = (*preludeMutationShim)(nil)
-
-func (*preludeMutationShim) TransformPrelude(_ context.Context, p *shim.Prelude) error {
-	p.Status = http.StatusMultiStatus
-	p.Header.Set("X-Prelude", "applied")
-	p.Header.Del("X-Remove")
-	return nil
+// Both bindings must buffer even when no completion qualifies.
+func failOnCompletionObservers(t *testing.T) shim.Registry {
+	t.Helper()
+	return shim.Registry{{Name: "probe", Enabled: true,
+		Messages: func(context.Context) messages.Hooks {
+			return messages.Hooks{ObserveCompletion: func(messages.Completion) { t.Error("unexpected Messages completion") }}
+		},
+		ResponsesHTTP: func(context.Context) responses.HTTPHooks {
+			return responses.HTTPHooks{ObserveCompletion: func(responses.Completion) { t.Error("unexpected Responses completion") }}
+		},
+	}}
 }
 
-type bufferedResponseShim struct {
-	calls int
-	body  []byte
-	err   error
-}
-
-var _ shim.BufferedTransformer = (*bufferedResponseShim)(nil)
-
-func (s *bufferedResponseShim) TransformBuffered(_ context.Context, b *shim.Body) error {
-	s.calls++
-	if s.err != nil {
-		return s.err
+func TestForwardObservesBufferedCompletionBeforeCommit(t *testing.T) {
+	const completion = `{"id":"r","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}`
+	rec := newDeadlineRecorder()
+	rec.Code = 0 // distinguish an unwritten recorder from a committed 200
+	clock := newManualHookClock()
+	var callbacks []string
+	advance := func(name string) {
+		callbacks = append(callbacks, name)
+		clock.Advance(2 * time.Second)
 	}
-	b.Bytes = append([]byte(nil), s.body...)
-	return nil
-}
-
-func TestForwardBufferedShimTransformsBodyAndRecomputesContentLength(t *testing.T) {
-	instance := &bufferedResponseShim{body: []byte(`{"transformed":true}`)}
+	registry := shim.Registry{{Name: "probe", Enabled: true, ResponsesHTTP: func(context.Context) responses.HTTPHooks {
+		return responses.HTTPHooks{
+			RewriteRequestModel:   func(string) (string, bool) { advance("rewrite"); return "", false },
+			ObserveRequestedModel: func(*string) { advance("requested") },
+			ObserveCompletion: func(c responses.Completion) {
+				advance("completion")
+				if c.ResponseID != "r" || rec.Code != 0 || rec.Header().Get("X-Upstream") != "" || rec.Body.Len() != 0 {
+					t.Errorf("observed %q after downstream output: %d %v %q", c.ResponseID, rec.Code, rec.Header(), rec.Body)
+				}
+			},
+		}
+	}}}
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusAccepted,
-			Header: http.Header{
-				"Content-Type":   {"application/json"},
-				"Content-Length": {"8"},
-			},
-			Body:    io.NopCloser(strings.NewReader(`{"ok":1}`)),
-			Request: r,
+			Header:     http.Header{"Content-Type": {"application/json"}, "X-Upstream": {"present"}},
+			Body:       io.NopCloser(strings.NewReader(completion)),
+			Request:    r,
 		}, nil
 	})
-	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
-		return instance
-	}, endpoint.OpenAIResponsesHTTP())}
-	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
-	rec := newDeadlineRecorder()
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	f := newMonitoredTestForwarder(readyStub("https://upstream.invalid"), transport, logger, registry, time.Second, clock)
+	ctx, summary := requestsummary.Begin(t.Context(), &recordingStreamOutcomeObserver{})
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/openai/v1/responses", strings.NewReader(`{"model":"m"}`))
+	f.Handler(endpoint.OpenAIResponsesHTTP())(rec, req)
 
-	f.Handler(endpoint.OpenAIResponsesHTTP())(rec, httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{}`)))
-
-	if rec.Code != http.StatusAccepted {
-		t.Errorf("status = %d, want 202", rec.Code)
+	if !reflect.DeepEqual(callbacks, []string{"rewrite", "requested", "completion"}) {
+		t.Errorf("pre-commit callbacks = %v, want rewrite, requested, completion", callbacks)
 	}
-	if got, want := rec.Body.String(), `{"transformed":true}`; got != want {
-		t.Errorf("body = %q, want %q", got, want)
+	if clock.timer != nil || strings.Contains(logs.String(), "shim hook overrun") {
+		t.Errorf("pre-commit hooks were monitored: timer=%v logs=%s", clock.timer, logs.String())
 	}
-	if got, want := rec.Header().Get("Content-Length"), "20"; got != want {
-		t.Errorf("Content-Length = %q, want transformed length %q", got, want)
+	assertHookOverruns(t, summary.Finish(requestsummary.ResponseResult{}), 0)
+	if rec.Code != http.StatusAccepted || rec.Body.String() != completion || rec.Header().Get("X-Upstream") != "present" {
+		t.Errorf("downstream %d %v %q, want verbatim response", rec.Code, rec.Header(), rec.Body)
 	}
-	if instance.calls != 1 {
-		t.Errorf("TransformBuffered calls = %d, want 1", instance.calls)
+	if got := rec.Result().ContentLength; got != int64(len(completion)) {
+		t.Errorf("Content-Length = %d, want %d", got, len(completion))
 	}
 }
 
@@ -326,39 +352,52 @@ func (r *commitObservingRecorder) WriteHeader(status int) {
 
 func TestForwardWithoutBufferedHookCommitsBeforeReadingVerbatimBody(t *testing.T) {
 	const upstream = `{"opaque":true}`
-	body := &observedReadCloser{reader: strings.NewReader(upstream)}
-	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusAccepted,
-			Header: http.Header{
-				"Content-Type":   {"application/json"},
-				"Content-Length": {strconv.Itoa(len(upstream))},
-			},
-			Body:    body,
-			Request: r,
-		}, nil
-	})
-	registry := shimregistry.Canonical(nil, nil)
-	registry[0].Enabled = true
-	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1, registry)
-	rec := &commitObservingRecorder{deadlineRecorder: newDeadlineRecorder(), body: body}
+	nop := shimregistry.Canonical(nil, nil)
+	nop[0].Enabled = true
+	for _, tc := range []struct {
+		name     string
+		registry shim.Registry
+	}{
+		{"disabled", nil},
+		{"nop", nop},
+		{"override only", modelOverrideRegistry()},
+		{"requested model only", shim.Registry{{Name: "probe", Enabled: true, Messages: func(context.Context) messages.Hooks {
+			return messages.Hooks{ObserveRequestedModel: func(*string) {}}
+		}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &observedReadCloser{reader: strings.NewReader(upstream)}
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusAccepted,
+					Header: http.Header{
+						"Content-Type":   {"application/json"},
+						"Content-Length": {strconv.Itoa(len(upstream))},
+					},
+					Body:    body,
+					Request: r,
+				}, nil
+			})
+			f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1, tc.registry)
+			rec := &commitObservingRecorder{deadlineRecorder: newDeadlineRecorder(), body: body}
 
-	f.Handler(endpoint.AnthropicMessages())(rec, httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{}`)))
+			f.Handler(endpoint.AnthropicMessages())(rec, httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"model":"A"}`)))
 
-	if rec.readsAtCommit != 0 {
-		t.Errorf("upstream body reads at commit = %d, want zero for unbuffered path", rec.readsAtCommit)
-	}
-	if got := rec.Body.String(); got != upstream {
-		t.Errorf("body = %q, want byte-exact %q", got, upstream)
-	}
-	if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(upstream)) {
-		t.Errorf("Content-Length = %q, want untouched %d", got, len(upstream))
+			if rec.Code != http.StatusAccepted || rec.readsAtCommit != 0 {
+				t.Errorf("status = %d, upstream reads at commit = %d, want 202 before reads", rec.Code, rec.readsAtCommit)
+			}
+			if got := rec.Body.String(); got != upstream {
+				t.Errorf("body = %q, want byte-exact %q", got, upstream)
+			}
+			if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(upstream)) {
+				t.Errorf("Content-Length = %q, want untouched %d", got, len(upstream))
+			}
+		})
 	}
 }
 
-func TestForwardBufferedShimSkipsNonIdentityEncodedResponse(t *testing.T) {
+func TestForwardBufferedObserverSkipsNonIdentityEncodedResponse(t *testing.T) {
 	upstream := []byte("\x1f\x8bopaque")
-	instance := &bufferedResponseShim{body: []byte("must-not-appear")}
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusOK,
@@ -371,17 +410,12 @@ func TestForwardBufferedShimSkipsNonIdentityEncodedResponse(t *testing.T) {
 			Request: r,
 		}, nil
 	})
-	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
-		return instance
-	}, endpoint.OpenAIResponsesHTTP())}
+	registry := failOnCompletionObservers(t)
 	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1, registry)
 	rec := newDeadlineRecorder()
 
 	f.Handler(endpoint.OpenAIResponsesHTTP())(rec, httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{}`)))
 
-	if instance.calls != 0 {
-		t.Errorf("TransformBuffered calls = %d, want zero for encoded response", instance.calls)
-	}
 	if !bytes.Equal(rec.Body.Bytes(), upstream) {
 		t.Errorf("body = %q, want encoded bytes %q", rec.Body.Bytes(), upstream)
 	}
@@ -393,8 +427,25 @@ func TestForwardBufferedShimSkipsNonIdentityEncodedResponse(t *testing.T) {
 	}
 }
 
+func TestForwardDirectReadFailureKeepsCommittedPrefix(t *testing.T) {
+	const prefix = "upstream error prefix"
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Content-Length": {"100"}},
+			Body:       io.NopCloser(io.MultiReader(strings.NewReader(prefix), iotest.ErrReader(io.ErrUnexpectedEOF))),
+			Request:    r,
+		}, nil
+	})
+	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 0, 0, 1<<20, 1, modelOverrideRegistry())
+	rec := newDeadlineRecorder()
+	f.Handler(endpoint.OpenAIResponsesHTTP())(rec, httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{"model":"A"}`)))
+	if rec.Code != http.StatusTooManyRequests || rec.Result().ContentLength != 100 || rec.Body.String() != prefix {
+		t.Errorf("response = %d %v %q, want original 429 and only the received prefix", rec.Code, rec.Header(), rec.Body)
+	}
+}
+
 func TestForwardBufferedResponseOverCapRendersBeforeCommit(t *testing.T) {
-	instance := &bufferedResponseShim{body: []byte("must-not-appear")}
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusAccepted,
@@ -406,9 +457,7 @@ func TestForwardBufferedResponseOverCapRendersBeforeCommit(t *testing.T) {
 			Request: r,
 		}, nil
 	})
-	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
-		return instance
-	}, endpoint.OpenAIResponsesHTTP())}
+	registry := failOnCompletionObservers(t)
 	provider := readyStub("https://upstream.invalid")
 	caller := newStubCaller(provider, transport, time.Second, 8, slog.Default())
 	// The inference path must use the cap owned by the shared Caller.
@@ -423,9 +472,6 @@ func TestForwardBufferedResponseOverCapRendersBeforeCommit(t *testing.T) {
 	const wantBody = `{"error":{"message":"upstream response body exceeds the maximum allowed size","type":"api_error","code":null,"param":null}}`
 	if got := rec.Body.String(); got != wantBody {
 		t.Errorf("body = %q, want native cap error %q", got, wantBody)
-	}
-	if instance.calls != 0 {
-		t.Errorf("TransformBuffered calls = %d, want zero for over-cap body", instance.calls)
 	}
 	if got := rec.Header().Get("X-Upstream"); got != "" {
 		t.Errorf("X-Upstream = %q, want no upstream header committed", got)
@@ -469,9 +515,7 @@ func TestForwardClientCancelDuringBufferedReadIsSilent(t *testing.T) {
 			Request:    r,
 		}, nil
 	})
-	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
-		return &bufferedResponseShim{}
-	}, endpoint.AnthropicMessages())}
+	registry := failOnCompletionObservers(t)
 	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
 	ctx, cancel := context.WithCancel(context.Background())
 	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{}`)).WithContext(ctx)
@@ -509,9 +553,7 @@ func TestForwardBufferedReadTimeoutRendersClassifiedGatewayTimeout(t *testing.T)
 			Request:    r,
 		}, nil
 	})
-	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
-		return &bufferedResponseShim{}
-	}, endpoint.OpenAIResponsesHTTP())}
+	registry := failOnCompletionObservers(t)
 	f := newStubForwarderWithLogger(readyStub("https://upstream.invalid"), transport, 20*time.Millisecond, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, logger, registry)
 	recorder := newDeadlineRecorder()
 
@@ -536,7 +578,6 @@ func TestForwardBufferedReadTimeoutRendersClassifiedGatewayTimeout(t *testing.T)
 
 func TestForwardStartsBufferedReadTimerOnlyAfterResponse(t *testing.T) {
 	const outboundTimeout = 10 * time.Millisecond
-	instance := &bufferedResponseShim{body: []byte(`{"transformed":true}`)}
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		time.Sleep(4 * outboundTimeout)
 		if err := r.Context().Err(); err != nil {
@@ -549,49 +590,14 @@ func TestForwardStartsBufferedReadTimerOnlyAfterResponse(t *testing.T) {
 			Request:    r,
 		}, nil
 	})
-	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
-		return instance
-	}, endpoint.OpenAIResponsesHTTP())}
+	registry := failOnCompletionObservers(t)
 	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, outboundTimeout, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
 	recorder := newDeadlineRecorder()
 
 	f.Handler(endpoint.OpenAIResponsesHTTP())(recorder, httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{}`)))
 
-	if recorder.Code != http.StatusOK || recorder.Body.String() != `{"transformed":true}` {
-		t.Errorf("response = status %d body %q, want transformed response after delayed headers", recorder.Code, recorder.Body.String())
-	}
-}
-
-func TestForwardBufferedShimFailureRendersBeforeCommit(t *testing.T) {
-	instance := &bufferedResponseShim{err: errors.New("private transform failure")}
-	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusAccepted,
-			Header: http.Header{
-				"Content-Type": {"application/json"},
-				"X-Upstream":   {"must-not-leak"},
-			},
-			Body:    io.NopCloser(strings.NewReader(`{"ok":true}`)),
-			Request: r,
-		}, nil
-	})
-	registry := shim.Registry{shimtest.HTTP("buffered", func(context.Context) any {
-		return instance
-	}, endpoint.AnthropicMessages())}
-	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
-	rec := newDeadlineRecorder()
-
-	f.Handler(endpoint.AnthropicMessages())(rec, httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{}`)))
-
-	if rec.Code != http.StatusInternalServerError {
-		t.Errorf("status = %d, want 500", rec.Code)
-	}
-	const wantBody = `{"type":"error","error":{"type":"api_error","message":"copilotd: shim failed"}}`
-	if got := rec.Body.String(); got != wantBody {
-		t.Errorf("body = %q, want native shim error %q", got, wantBody)
-	}
-	if got := rec.Header().Get("X-Upstream"); got != "" {
-		t.Errorf("X-Upstream = %q, want no upstream header committed", got)
+	if recorder.Code != http.StatusOK || recorder.Body.String() != `{"ok":true}` || recorder.Result().ContentLength != 11 {
+		t.Errorf("response = status %d headers %v body %q, want buffered response after delayed headers", recorder.Code, recorder.Header(), recorder.Body.String())
 	}
 }
 
@@ -613,7 +619,7 @@ func (r *firstWriteRecorder) Write(p []byte) (int, error) {
 	return r.ResponseRecorder.Write(p)
 }
 
-func TestForwardPreludeShimCommitsMutationsBeforeBodyOnBothPaths(t *testing.T) {
+func TestForwardCommitsUpstreamStatusAndHeadersBeforeBody(t *testing.T) {
 	const bufferedBody = `{"ok":true}`
 	const streamBody = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 	tests := []struct {
@@ -632,141 +638,28 @@ func TestForwardPreludeShimCommitsMutationsBeforeBodyOnBothPaths(t *testing.T) {
 					StatusCode: http.StatusCreated,
 					Header: http.Header{
 						"Content-Type": {tc.contentType},
-						"X-Remove":     {"upstream"},
+						"X-Proof":      {"upstream"},
 					},
 					Body:    io.NopCloser(strings.NewReader(tc.body)),
 					Request: r,
 				}, nil
 			})
-			registry := shim.Registry{shimtest.HTTP("prelude-mutation", func(context.Context) any {
-				return &preludeMutationShim{}
-			}, endpoint.AnthropicMessages())}
+			registry := failOnCompletionObservers(t)
 			f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
 			rec := newFirstWriteRecorder()
 
 			f.Handler(endpoint.AnthropicMessages())(rec, httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{}`)))
 
-			if rec.firstStatus != http.StatusMultiStatus {
-				t.Errorf("status at first body byte = %d, want prelude-mutated 207", rec.firstStatus)
+			if rec.firstStatus != http.StatusCreated {
+				t.Errorf("status at first body byte = %d, want upstream 201", rec.firstStatus)
 			}
-			if rec.firstHeader.Get("X-Prelude") != "applied" || rec.firstHeader.Get("X-Remove") != "" {
-				t.Errorf("headers at first body byte = %v, want prelude mutations", rec.firstHeader)
+			if rec.firstHeader.Get("Content-Type") != tc.contentType || rec.firstHeader.Get("X-Proof") != "upstream" {
+				t.Errorf("headers at first body byte = %v, want upstream headers", rec.firstHeader)
 			}
 			if got := rec.Body.String(); got != tc.body {
 				t.Errorf("body = %q, want verbatim %q", got, tc.body)
 			}
 		})
-	}
-}
-
-type rejectingRequestShim struct {
-	err error
-}
-
-var _ shim.RequestTransformer = (*rejectingRequestShim)(nil)
-
-func (s *rejectingRequestShim) TransformRequest(context.Context, *shim.Request) error {
-	return s.err
-}
-
-func TestForwardRequestShimRejectionUsesNativeShapeWithoutCallingUpstream(t *testing.T) {
-	tests := []struct {
-		name       string
-		ep         endpoint.HTTPForward
-		err        error
-		wantStatus int
-		wantType   string
-		wantBody   string
-	}{
-		{
-			name:       "bare Anthropic failure defaults to shim error",
-			ep:         endpoint.AnthropicMessages(),
-			err:        errors.New("private implementation detail"),
-			wantStatus: http.StatusInternalServerError,
-			wantType:   "api_error",
-			wantBody:   `{"type":"error","error":{"type":"api_error","message":"copilotd: shim failed"}}`,
-		},
-		{
-			name:       "deliberate OpenAI rejection keeps selected kind and message",
-			ep:         endpoint.OpenAIResponsesHTTP(),
-			err:        apierror.Reject(apierror.InvalidRequest, "unsupported option"),
-			wantStatus: http.StatusBadRequest,
-			wantType:   "invalid_request_error",
-			wantBody:   `{"error":{"message":"unsupported option","type":"invalid_request_error","code":null,"param":null}}`,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			upstreamCalls := 0
-			transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
-				upstreamCalls++
-				return nil, errors.New("must not be called")
-			})
-			registry := shim.Registry{shimtest.HTTP("reject", func(context.Context) any {
-				return &rejectingRequestShim{err: tc.err}
-			}, tc.ep)}
-			f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
-			rec := newDeadlineRecorder()
-
-			f.Handler(tc.ep)(rec, httptest.NewRequest(http.MethodPost, "/provider/route", strings.NewReader(`{}`)))
-
-			if rec.Code != tc.wantStatus {
-				t.Errorf("status = %d, want %d", rec.Code, tc.wantStatus)
-			}
-			if got := rec.Body.String(); got != tc.wantBody {
-				t.Errorf("body = %q, want native shape %q", got, tc.wantBody)
-			}
-			if upstreamCalls != 0 {
-				t.Errorf("upstream calls = %d, want zero", upstreamCalls)
-			}
-			if tc.ep.Surface() == endpoint.Anthropic {
-				if got := anthropicErrorType(t, rec.Body.Bytes()); got != tc.wantType {
-					t.Errorf("error.type = %q, want %q", got, tc.wantType)
-				}
-			}
-		})
-	}
-}
-
-type rejectingPreludeShim struct{}
-
-var _ shim.PreludeTransformer = (*rejectingPreludeShim)(nil)
-
-func (*rejectingPreludeShim) TransformPrelude(context.Context, *shim.Prelude) error {
-	return apierror.Reject(apierror.InvalidRequest, "response envelope rejected")
-}
-
-func TestForwardPreludeShimRejectionReplacesUpstreamResponseBeforeCommit(t *testing.T) {
-	upstreamBody := &observedReadCloser{reader: strings.NewReader("must-not-leak")}
-	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": {"application/json"}, "X-Upstream": {"must-not-leak"}},
-			Body:       upstreamBody,
-			Request:    r,
-		}, nil
-	})
-	registry := shim.Registry{shimtest.HTTP("reject-prelude", func(context.Context) any {
-		return &rejectingPreludeShim{}
-	}, endpoint.OpenAIResponsesHTTP())}
-	f := newStubForwarder(readyStub("https://upstream.invalid"), transport, time.Second, time.Second, 90*time.Second, 15*time.Second, 1<<20, 1<<20, registry)
-	rec := newDeadlineRecorder()
-
-	f.Handler(endpoint.OpenAIResponsesHTTP())(rec, httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{}`)))
-
-	if rec.Code != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", rec.Code)
-	}
-	const wantBody = `{"error":{"message":"response envelope rejected","type":"invalid_request_error","code":null,"param":null}}`
-	if got := rec.Body.String(); got != wantBody {
-		t.Errorf("body = %q, want %q", got, wantBody)
-	}
-	if got := rec.Header().Get("X-Upstream"); got != "" {
-		t.Errorf("X-Upstream = %q, want prelude rejection before upstream headers commit", got)
-	}
-	if upstreamBody.reads != 0 || !upstreamBody.closed {
-		t.Errorf("upstream body reads/closed = %d/%t, want 0/true", upstreamBody.reads, upstreamBody.closed)
 	}
 }
 
@@ -1106,6 +999,23 @@ func assertHookOverrunPair(t *testing.T, logText, shimName, hook string) {
 	}
 }
 
+func assertHookOverruns(t *testing.T, publication requestsummary.Publication, count int) {
+	t.Helper()
+	want := slog.Int(logging.HookOverrunsKey, count)
+	matches := 0
+	for _, attr := range publication.Attrs {
+		if attr.Key == logging.HookOverrunsKey {
+			if !attr.Equal(want) {
+				t.Fatalf("Hook overrun attribute = %#v, want %#v", attr, want)
+			}
+			matches++
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("publication attributes = %#v, want exactly one %#v", publication.Attrs, want)
+	}
+}
+
 func TestForwardUsesConfiguredHookOverrunThresholdAndCorrelatedContext(t *testing.T) {
 	const (
 		terminal          = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
@@ -1155,19 +1065,7 @@ func TestForwardUsesConfiguredHookOverrunThresholdAndCorrelatedContext(t *testin
 	if got := recorder.Body.String(); got != terminal {
 		t.Fatalf("body = %q, want unchanged terminal %q", got, terminal)
 	}
-	wantOverruns := slog.Int(logging.HookOverrunsKey, 1)
-	foundOverruns := false
-	for _, attr := range publication.Attrs {
-		if attr.Key == logging.HookOverrunsKey {
-			foundOverruns = true
-			if !attr.Equal(wantOverruns) {
-				t.Fatalf("Hook overrun attribute = %#v, want %#v", attr, wantOverruns)
-			}
-		}
-	}
-	if !foundOverruns {
-		t.Fatalf("publication attributes = %#v, want %#v", publication.Attrs, wantOverruns)
-	}
+	assertHookOverruns(t, publication, 1)
 	overrunLines := []string{}
 	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
 		if strings.Contains(line, `msg="shim hook overrun"`) {
@@ -1211,7 +1109,7 @@ func TestForwardStreamShimPanicRendersNativeTerminalAndReleasesUpstream(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := newMonitoredStreamTestForwarder(readyStub("https://upstream.invalid"), transport, logger, registry, threshold, clock)
+	f := newMonitoredTestForwarder(readyStub("https://upstream.invalid"), transport, logger, registry, threshold, clock)
 	req := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
 	ctx, stream := beginStreamPublication(req.Context())
 	req = req.WithContext(ctx)
@@ -1263,7 +1161,7 @@ func TestForwardSuppressesPostTerminalShimPanicAndRecordsIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := newMonitoredStreamTestForwarder(readyStub("https://upstream.invalid"), transport, logger, registry, threshold, clock)
+	f := newMonitoredTestForwarder(readyStub("https://upstream.invalid"), transport, logger, registry, threshold, clock)
 	req := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
 	ctx, stream := beginStreamPublication(logging.WithRequestID(req.Context(), requestID))
 	req = req.WithContext(ctx)
@@ -1353,7 +1251,7 @@ func TestForwardFinalizePanicRendersNativeTerminalAndReleasesUpstream(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := newMonitoredStreamTestForwarder(readyStub("https://upstream.invalid"), transport, logger, registry, threshold, clock)
+	f := newMonitoredTestForwarder(readyStub("https://upstream.invalid"), transport, logger, registry, threshold, clock)
 	req := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
 	ctx, stream := beginStreamPublication(req.Context())
 	req = req.WithContext(ctx)

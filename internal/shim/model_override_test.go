@@ -2,7 +2,6 @@ package shim_test
 
 import (
 	"context"
-	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -34,11 +33,7 @@ func enableOnly(t *testing.T, registry shim.Registry, names ...string) shim.Regi
 func overrideHTTPBody(t *testing.T, rules map[string]string, ep endpoint.HTTPForward, body string) string {
 	t.Helper()
 	chain := enableOnly(t, shimregistry.Canonical(nil, rules), "model-override").BindHTTP(ep).NewChain(t.Context())
-	_, got, err := chain.RunRequest(context.Background(), "", http.Header{}, []byte(body))
-	if err != nil {
-		t.Fatalf("RunRequest() error = %v, want the Model override to never reject", err)
-	}
-	return string(got)
+	return string(chain.RunRequest([]byte(body)))
 }
 
 var modelOverrideHTTPEndpoints = []endpoint.HTTPForward{
@@ -254,16 +249,14 @@ func TestModelOverrideRegistrationIsDisabledAndScopedToInferenceRequests(t *test
 	ctx := t.Context()
 	for _, ep := range modelOverrideHTTPEndpoints {
 		chain := registry.BindHTTP(ep).NewChain(ctx)
-		if chain.WSClientAdapter(ctx, nil) != nil || chain.HasBufferedTransformer() || chain.StreamAdapter(ctx, nil) != nil || chain.WSServerAdapter(ctx, nil) != nil {
-			t.Errorf("%s: Model override installed more than a request hook", ep.Upstream())
-		}
+		assertNoTransportHooks(t, chain)
 	}
 	ws := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
-	if ws.WSClientAdapter(ctx, nil) == nil || ws.WSServerAdapter(ctx, nil) != nil || ws.HasBufferedTransformer() || ws.StreamAdapter(ctx, nil) != nil {
+	if ws.WSClientAdapter(ctx, nil) == nil || ws.WSServerAdapter(ctx, nil) != nil || ws.HasBufferedObserver() || ws.StreamAdapter(ctx, nil) != nil {
 		t.Error("expected only a client Message hook")
 	}
-	if _, body, err := ws.RunRequest(ctx, "", nil, []byte(`{"model":"A"}`)); err != nil || string(body) != `{"model":"A"}` {
-		t.Errorf("WebSocket installed request hook: %s, %v", body, err)
+	if body := ws.RunRequest([]byte(`{"model":"A"}`)); string(body) != `{"model":"A"}` {
+		t.Errorf("WebSocket installed request hook: %s", body)
 	}
 }
 
@@ -279,9 +272,9 @@ func TestModelOverrideGoogleInteractionsPreservesSignedReplay(t *testing.T) {
 	ep := endpoint.GoogleInteractions()
 	chain := enableOnly(t, shimregistry.Canonical(nil, map[string]string{"A": "longer-target"}), "model-override").BindHTTP(ep).NewChain(t.Context())
 	input := []byte(body)
-	_, got, err := chain.RunRequest(t.Context(), "", nil, input)
-	if err != nil || string(got) != want || string(input) != body {
-		t.Fatalf("RunRequest() = %q, %v; want %q and unmodified input, got input %q", got, err, want, input)
+	got := chain.RunRequest(input)
+	if string(got) != want || string(input) != body {
+		t.Fatalf("RunRequest() = %q; want %q and unmodified input, got input %q", got, want, input)
 	}
 	if cap(got) != len(want) {
 		t.Errorf("rewritten capacity = %d, want exact replay size %d", cap(got), len(want))
@@ -320,8 +313,8 @@ func TestModelOverrideGoogleInteractionsAgent(t *testing.T) {
 func TestModelOverrideChangesNoTrafficWhenDisabledOrEmpty(t *testing.T) {
 	body := `{"model":"A"}`
 	disabled := shimregistry.Canonical(nil, map[string]string{"A": "B"}).BindHTTP(endpoint.AnthropicMessages()).NewChain(context.Background())
-	if _, got, err := disabled.RunRequest(context.Background(), "", nil, []byte(body)); err != nil || string(got) != body {
-		t.Errorf("disabled override request = %q, %v, want unchanged", got, err)
+	if got := disabled.RunRequest([]byte(body)); string(got) != body {
+		t.Errorf("disabled override request = %q, want unchanged", got)
 	}
 	ws := shimregistry.Canonical(nil, map[string]string{"A": "B"}).BindWS(endpoint.OpenAIResponsesWS()).NewChain(t.Context())
 	if ws.WSClientAdapter(t.Context(), nil) != nil {
@@ -347,13 +340,11 @@ func TestModelOverrideRunsBeforeUsageMeterSoRequestedModelIsSubstituted(t *testi
 	sink := recordFunc(func(turn usage.Turn) { turns = append(turns, turn) })
 	registry := enableOnly(t, shimregistry.Canonical(sink, map[string]string{"gpt-5.6-sol": "gpt-5.6-sol-fast"}), "model-override", "usage-meter")
 	chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
-	if _, got, err := chain.RunRequest(ctx, "", nil, []byte(`{"model":"gpt-5.6-sol","service_tier":"priority"}`)); err != nil || string(got) != `{"model":"gpt-5.6-sol-fast","service_tier":"priority"}` {
-		t.Fatalf("RunRequest() = %q, %v, want substituted model and preserved service_tier intent", got, err)
+	if got := chain.RunRequest([]byte(`{"model":"gpt-5.6-sol","service_tier":"priority"}`)); string(got) != `{"model":"gpt-5.6-sol-fast","service_tier":"priority"}` {
+		t.Fatalf("RunRequest() = %q, want substituted model and preserved service_tier intent", got)
 	}
 	response := []byte(`{"id":"resp","model":"gpt-5.6-sol-reported","status":"completed","service_tier":"default","usage":{"input_tokens":3,"output_tokens":2}}`)
-	if got, err := chain.RunBuffered(ctx, response); err != nil || string(got) != string(response) {
-		t.Fatalf("RunBuffered() = %q, %v, want unchanged", got, err)
-	}
+	observeBufferedUnchanged(t, chain, response)
 	if len(turns) != 1 || turns[0].RequestedModel == nil || *turns[0].RequestedModel != "gpt-5.6-sol-fast" ||
 		turns[0].Model != "gpt-5.6-sol-reported" || turns[0].OpenAIServiceTier == nil || *turns[0].OpenAIServiceTier != "default" {
 		t.Fatalf("Turns = %+v, want post-override Requested model with completion-derived model and tier", turns)
@@ -374,8 +365,8 @@ func TestModelOverrideCarriesNoStateAcrossConcurrentRequests(t *testing.T) {
 		for _, tc := range cases {
 			wg.Go(func() {
 				chain := registry.BindHTTP(ep).NewChain(ctx)
-				if _, got, err := chain.RunRequest(ctx, "", nil, []byte(tc.body)); err != nil || string(got) != tc.want {
-					t.Errorf("%s request %q = %q, %v, want %q", ep.Upstream(), tc.body, got, err, tc.want)
+				if got := chain.RunRequest([]byte(tc.body)); string(got) != tc.want {
+					t.Errorf("%s request %q = %q, want %q", ep.Upstream(), tc.body, got, tc.want)
 				}
 			})
 		}

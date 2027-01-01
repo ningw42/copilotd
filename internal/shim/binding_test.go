@@ -1,6 +1,7 @@
 package shim_test
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"testing"
@@ -24,6 +25,13 @@ import (
 type distinctHookTypes interface {
 	messages.Hooks | counttokens.Hooks | responses.HTTPHooks | responses.WSHooks | chatcompletions.Hooks | interactions.Hooks
 }
+
+// HTTP execution cannot reject a request, access its envelope or return
+// a replacement response to the Forwarder.
+var (
+	_ func(*shim.Chain, []byte) []byte = (*shim.Chain).RunRequest
+	_ func(*shim.Chain, []byte)        = (*shim.Chain).ObserveBuffered
+)
 
 var (
 	_ func(context.Context) messages.Hooks        = shim.Registration{}.Messages
@@ -52,6 +60,23 @@ var (
 	} = responses.WSHooks{}
 )
 
+func observeBufferedUnchanged(t *testing.T, chain *shim.Chain, body []byte) {
+	t.Helper()
+	want := bytes.Clone(body)
+	chain.ObserveBuffered(body)
+	if !bytes.Equal(body, want) {
+		t.Fatalf("buffered response changed: got %q, want %q", body, want)
+	}
+}
+
+func assertNoTransportHooks(t *testing.T, chain *shim.Chain) {
+	t.Helper()
+	ctx := t.Context()
+	if chain.HasBufferedObserver() || chain.StreamAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil || chain.WSServerAdapter(ctx, nil) != nil {
+		t.Fatal("unexpected buffered, SSE or WebSocket hook")
+	}
+}
+
 func TestBindingSnapshotsOnlyEnabledEndpointFactories(t *testing.T) {
 	var httpCalls, wsCalls int
 	registry := shim.Registry{
@@ -70,10 +95,7 @@ func TestBindingSnapshotsOnlyEnabledEndpointFactories(t *testing.T) {
 	}
 	ctx := t.Context()
 	for _, plan := range []shim.Plan{excluded, http, http, ws} {
-		chain := plan.NewChain(ctx)
-		if chain.HasBufferedTransformer() || chain.StreamAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil || chain.WSServerAdapter(ctx, nil) != nil {
-			t.Fatal("empty callbacks installed transport hooks")
-		}
+		assertNoTransportHooks(t, plan.NewChain(ctx))
 	}
 	if httpCalls != 2 || wsCalls != 1 {
 		t.Fatalf("constructed HTTP=%d WS=%d, want 2 and 1", httpCalls, wsCalls)
@@ -111,18 +133,18 @@ func TestEachHTTPBindingRunsOnlyItsOwnRewrite(t *testing.T) {
 		{endpoint.OpenAIResponsesHTTP(), "responses:A"},
 	} {
 		c := registry.BindHTTP(tc.ep).NewChain(ctx)
-		if c.HasBufferedTransformer() || c.StreamAdapter(ctx, nil) != nil {
+		if c.HasBufferedObserver() || c.StreamAdapter(ctx, nil) != nil {
 			t.Errorf("%s: rewrite installed response hooks", tc.ep.Upstream())
 		}
-		_, got, err := c.RunRequest(ctx, "", nil, []byte(`{ "model" : "A" }`))
-		if err != nil || string(got) != `{ "model" : "`+tc.want+`" }` {
-			t.Errorf("%s: got %s, %v, want model %s", tc.ep.Upstream(), got, err, tc.want)
+		got := c.RunRequest([]byte(`{ "model" : "A" }`))
+		if string(got) != `{ "model" : "`+tc.want+`" }` {
+			t.Errorf("%s: got %s, want model %s", tc.ep.Upstream(), got, tc.want)
 		}
 	}
 	const agent = `{"model":"A","agent":null}`
-	_, got, err := registry.BindHTTP(endpoint.GoogleInteractions()).NewChain(ctx).RunRequest(ctx, "", nil, []byte(agent))
-	if err != nil || string(got) != agent {
-		t.Errorf("rewrote agent request: %s %v", got, err)
+	got := registry.BindHTTP(endpoint.GoogleInteractions()).NewChain(ctx).RunRequest([]byte(agent))
+	if string(got) != agent {
+		t.Errorf("rewrote agent request: %s", got)
 	}
 }
 
@@ -154,14 +176,12 @@ func TestOrderedRequestStepsReadCurrentBytesAndSubmitOnce(t *testing.T) {
 		registry = slices.Insert(registry, index, probe)
 		ctx := t.Context()
 		c := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
-		_, got, err := c.RunRequest(ctx, "", nil, []byte(`{"model":"A"}`))
-		if err != nil || string(got) != `{"model":"BB"}` || !slices.Equal(seen, want) {
-			t.Errorf("outer=%v: got %s %v, saw %v, want %v", outer, got, err, seen, want)
+		got := c.RunRequest([]byte(`{"model":"A"}`))
+		if string(got) != `{"model":"BB"}` || !slices.Equal(seen, want) {
+			t.Errorf("outer=%v: got %s, saw %v, want %v", outer, got, seen, want)
 		}
 		const response = `{"id":"r","model":"reported","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}`
-		if got, err := c.RunBuffered(ctx, []byte(response)); err != nil || string(got) != response {
-			t.Errorf("response = %q %v", got, err)
-		}
+		observeBufferedUnchanged(t, c, []byte(response))
 		if len(turns) != 1 || turns[0].RequestedModel == nil || *turns[0].RequestedModel != "BB" || turns[0].Model != "reported" {
 			t.Errorf("outer=%v: Turns = %+v", outer, turns)
 		}
@@ -244,16 +264,14 @@ func TestMessagesBindingOnlyInstallsPresentObservers(t *testing.T) {
 			ctx := t.Context()
 			row := shim.Registration{Name: "probe", Enabled: true, Messages: tc.factory}
 			chain := shim.Registry{row}.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
-			if _, got, err := chain.RunRequest(ctx, "", nil, []byte(request)); err != nil || string(got) != request || observed != tc.wantModel {
-				t.Fatalf("request = %q, %v; observed %q", got, err, observed)
+			if got := chain.RunRequest([]byte(request)); string(got) != request || observed != tc.wantModel {
+				t.Fatalf("request = %q; observed %q", got, observed)
 			}
 			stream := chain.StreamAdapter(ctx, nil)
-			if chain.HasBufferedTransformer() != tc.wantCompletion || (stream != nil) != tc.wantCompletion {
+			if chain.HasBufferedObserver() != tc.wantCompletion || (stream != nil) != tc.wantCompletion {
 				t.Fatalf("buffered and SSE participation must match completion observer = %v", tc.wantCompletion)
 			}
-			if got, err := chain.RunBuffered(ctx, []byte(message)); err != nil || string(got) != message {
-				t.Fatalf("buffered = %q, %v", got, err)
-			}
+			observeBufferedUnchanged(t, chain, []byte(message))
 			if stream != nil {
 				sendMessageFrame(t, stream, "message_start", `{"type":"message_start","message":`+message+`}`)
 				sendMessageFrame(t, stream, "message_stop", `{"type":"message_stop"}`)
@@ -287,9 +305,7 @@ func TestMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 			ctx := t.Context()
 			chain := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
 			if transport == usage.TransportBuffered {
-				if got, err := chain.RunBuffered(ctx, []byte(message)); err != nil || string(got) != message {
-					t.Fatalf("buffered = %q, %v", got, err)
-				}
+				observeBufferedUnchanged(t, chain, []byte(message))
 			} else {
 				stream := chain.StreamAdapter(ctx, nil)
 				sendMessageFrame(t, stream, "message_start", `{"type":"message_start","message":`+message+`}`)
@@ -331,9 +347,7 @@ func TestResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 			switch transport {
 			case usage.TransportBuffered:
 				c := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
-				if got, err := c.RunBuffered(ctx, []byte(response)); err != nil || string(got) != response {
-					t.Fatalf("buffered response = %q, %v", got, err)
-				}
+				observeBufferedUnchanged(t, c, []byte(response))
 			case usage.TransportSSE:
 				stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, nil)
 				const raw = "event: response.completed\ndata: " + event + "\n\n"
@@ -379,18 +393,14 @@ func TestMessagesObserversKeepRequestAndStreamStatePerInstance(t *testing.T) {
 	ctx := t.Context()
 	start := func(model string) *shim.Chain {
 		c := plan.NewChain(ctx)
-		if _, _, err := c.RunRequest(ctx, "", nil, []byte(`{"model":"`+model+`"}`)); err != nil {
-			t.Fatal(err)
-		}
-		if !c.HasBufferedTransformer() {
+		c.RunRequest([]byte(`{"model":"` + model + `"}`))
+		if !c.HasBufferedObserver() {
 			t.Fatal("completion observer did not request buffering")
 		}
 		return c
 	}
 	const buffered = `{"type":"message","id":"m","model":"model","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}`
-	if body, err := start("one").RunBuffered(ctx, []byte(buffered)); err != nil || string(body) != buffered {
-		t.Fatalf("body = %q, %v", body, err)
-	}
+	observeBufferedUnchanged(t, start("one"), []byte(buffered))
 	a, b := start("two").StreamAdapter(ctx, nil), start("three").StreamAdapter(ctx, nil)
 	sendMessageFrame(t, a, "message_start", `{"type":"message_start","message":{"id":"a","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`)
 	sendMessageFrame(t, b, "message_start", `{"type":"message_start","message":{"id":"b","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`)
@@ -418,8 +428,8 @@ func TestReplacingOneSlotDoesNotRunItsBridgeOrDisplaceAnotherBinding(t *testing.
 	registry := shim.Registry{row}
 	ctx := t.Context()
 	http := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
-	if _, got, err := http.RunRequest(ctx, "", nil, []byte(`{"model":"a"}`)); err != nil || string(got) != `{"model":"typed"}` {
-		t.Fatalf("HTTP: got %s, %v", got, err)
+	if got := http.RunRequest([]byte(`{"model":"a"}`)); string(got) != `{"model":"typed"}` {
+		t.Fatalf("HTTP: got %s", got)
 	}
 	client := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSClientAdapter(ctx, nil)
 	got := client.RewriteCreationModel(shim.MessageText, []byte(`{"type":"response.create","model":"a"}`))
