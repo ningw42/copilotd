@@ -3,6 +3,7 @@ package report_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -202,8 +203,8 @@ func sameCalendar(got, want []report.Bucket) bool {
 		return false
 	}
 	for i, b := range got {
-		b.Total = nil
-		if b != want[i] {
+		b.Total = report.Aggregate{}
+		if !reflect.DeepEqual(b, want[i]) {
 			return false
 		}
 	}

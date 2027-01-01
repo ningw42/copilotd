@@ -90,7 +90,7 @@ func TestQueryBothNativeSectionsShareOneCommittedSnapshot(t *testing.T) {
 		if !(inputA == 3072 && inputO == 2051072 || inputA == 6144 && inputO == 4102144) {
 			t.Fatalf("mixed committed snapshots: Anthropic=%d OpenAI=%d", inputA, inputO)
 		}
-		for _, a := range []report.Aggregate{got.Total, got.Models[0].Aggregate, got.Rows[0].Aggregate, *got.Buckets[0].Total} {
+		for _, a := range []report.Aggregate{got.Total, got.Models[0].Aggregate, got.Rows[0].Aggregate, got.Buckets[0].Total} {
 			assertNativeCounts(t, a, 256, 2304, map[usage.Protocol]int64{"messages": inputA, "responses": inputO})
 		}
 	}

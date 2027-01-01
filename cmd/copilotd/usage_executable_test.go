@@ -152,18 +152,18 @@ func TestUsageExecutableAcceptance(t *testing.T) {
 			out := usageExec(t, binary, nil, 0, "usage", "--endpoint", h.baseURL, "--timezone", "UTC", "--since", before.Format(time.DateOnly), "--until", time.Now().UTC().AddDate(0, 0, 1).Format(time.DateOnly), "--json")
 			r := usageExecutableReport(t, out)
 			if r.Total.Turns == 2 && len(r.Total.ByProtocol) == 2 {
+				// A UTC midnight between the requests can change the row order.
+				rows := usageRowsByModel(r.Rows)
+				_, hasMessage := rows["observed"]
+				_, hasResponse := rows["gpt-5.6-sol"]
 				openAI := r.Total.ByProtocol["responses"]
-				if *r.Total.ByProtocol["messages"].Usage["input_tokens"].Sum != 12 || r.Rows[0].Model != "gpt-5.6-sol" ||
+				if !hasMessage || !hasResponse || *r.Total.ByProtocol["messages"].Usage["input_tokens"].Sum != 12 ||
 					*openAI.Usage["input_tokens"].Sum != 12 || *openAI.Usage["output_tokens"].Sum != 6 ||
 					*openAI.Usage["cached_tokens"].Sum != 0 || *openAI.Usage["cache_write_tokens"].Sum != 0 ||
 					*openAI.Usage["reasoning_tokens"].Sum != 0 || *openAI.Usage["total_tokens"].Sum != 18 {
 					t.Fatalf("recorded native counts/identity changed: %+v", r.Total)
 				}
-				var priced usageCostExecutableWire
-				if err := json.Unmarshal([]byte(out), &priced); err != nil {
-					t.Fatal(err)
-				}
-				cost := priced.Total.Cost
+				cost := r.Total.Cost
 				if cost.Amount == nil || *cost.Amount != "0.000168" || cost.PricedTurns != "1" {
 					t.Fatalf("recorded 12-token context did not use synthetic gpt-5.6-sol base rates: %+v", cost)
 				}
@@ -604,17 +604,17 @@ func TestUsageCostExecutableAcceptance(t *testing.T) {
 		return []string{"usage", "--endpoint", h.baseURL, "--timezone", "UTC", "--since", "2026-09-01", "--until", "2026-09-02", "--protocol", protocol, "--json"}
 	}
 	args := argsFor("all")
-	first := decodeUsageCostExecutable(t, usageExec(t, binary, nil, 0, args...))
+	first := fetchedUsageReport(t, usageExec(t, binary, nil, 0, args...))
 	if first.Pricing.Version != usagePricingVersion(usageCostArtifactFirst) {
 		t.Fatalf("first pricing revision = %q, want the accepted first artifact", first.Pricing.Version)
 	}
 	initial := usageCostRevision{tiered: "51", rematch: "3", claude: "17", rematchModel: "rematch", rematchMethod: "exact", total: "71.0001"}
 	assertUsageCostRevision(t, first, initial)
-	responsesOnly := decodeUsageCostExecutable(t, usageExec(t, binary, nil, 0, argsFor("responses")...))
+	responsesOnly := fetchedUsageReport(t, usageExec(t, binary, nil, 0, argsFor("responses")...))
 	if len(responsesOnly.Rows) != 5 || responsesOnly.Total.Cost.Amount == nil || *responsesOnly.Total.Cost.Amount != "37.0001" {
 		t.Fatalf("Responses-only actual executable history = %+v", responsesOnly)
 	}
-	messagesOnly := decodeUsageCostExecutable(t, usageExec(t, binary, nil, 0, argsFor("messages")...))
+	messagesOnly := fetchedUsageReport(t, usageExec(t, binary, nil, 0, argsFor("messages")...))
 	if len(messagesOnly.Rows) != 2 || messagesOnly.Total.Cost.Amount == nil || *messagesOnly.Total.Cost.Amount != "34" {
 		t.Fatalf("Messages-only actual executable history = %+v", messagesOnly)
 	}
@@ -650,14 +650,14 @@ func TestUsageCostExecutableAcceptance(t *testing.T) {
 	heldCalls := priceCalls.Load()
 	// A report never joins the held fetch and stays entirely on the previously
 	// captured revision; it adds no pricing-edge request.
-	during := decodeUsageCostExecutable(t, usageExec(t, binary, nil, 0, args...))
+	during := fetchedUsageReport(t, usageExec(t, binary, nil, 0, args...))
 	assertUsageCostRevision(t, during, initial)
 	if got := priceCalls.Load(); got != heldCalls {
 		t.Fatalf("reports during the held refresh made %d pricing-edge requests, want 0", got-heldCalls)
 	}
 	releaseOnce.Do(func() { close(releaseRefresh) })
 	awaitCachedValue(t, h.baseURL, "usage_prices", "fetched", usagePricingVersion(usageCostArtifactSecond))
-	second := decodeUsageCostExecutable(t, usageExec(t, binary, nil, 0, args...))
+	second := fetchedUsageReport(t, usageExec(t, binary, nil, 0, args...))
 	assertUsageCostRevision(t, second, usageCostRevision{tiered: "136", rematch: "10", claude: "34", rematchModel: "rematch-20260901", rematchMethod: "dated", total: "180.0001"})
 	if first.Pricing.Version == second.Pricing.Version || first.Total.Turns != second.Total.Turns {
 		t.Fatalf("repricing did not change only the captured tariff/match revision: first=%+v second=%+v", first, second)
@@ -665,24 +665,21 @@ func TestUsageCostExecutableAcceptance(t *testing.T) {
 	t.Log("local synthetic models.dev edge -> periodic refresh held at the edge -> production reporter/HTTP -> actual CLI; per-Turn context tiers, aggregate cache-write, original-provider, unknown/ambiguous, report-time no-network and price/identity repricing verified without new database writes")
 }
 
-type usageCostExecutableWire struct {
-	Pricing struct {
-		Version     string     `json:"version"`
-		Source      string     `json:"source"`
-		LastSuccess *time.Time `json:"last_success"`
-	} `json:"pricing"`
-
-	Rows  []usageCostExecutableRow `json:"rows"`
+// Keep amounts and pricing counts in their wire form, independent of the
+// production client. The embedded report types decode the other fields.
+type usageWireReport struct {
+	report.Report
+	Rows  []usageWireRow `json:"rows"`
 	Total struct {
-		Turns string   `json:"turns"`
-		Cost  wireCost `json:"cost"`
+		report.Aggregate
+		Cost wireCost `json:"cost"`
 	} `json:"total"`
 }
 
-type usageCostExecutableRow struct {
-	Model        string    `json:"model"`
-	Cost         wireCost  `json:"cost"`
-	PricingMatch wireMatch `json:"pricing_match"`
+type usageWireRow struct {
+	Model        string              `json:"model"`
+	Cost         wireCost            `json:"cost"`
+	PricingMatch report.PricingMatch `json:"pricing_match"`
 }
 
 type wireCost struct {
@@ -694,19 +691,9 @@ type wireCost struct {
 	} `json:"unpriced"`
 }
 
-type wireMatch struct {
-	Status   string `json:"status"`
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-	Method   string `json:"method"`
-}
-
-func decodeUsageCostExecutable(t *testing.T, output string) usageCostExecutableWire {
+func fetchedUsageReport(t *testing.T, output string) usageWireReport {
 	t.Helper()
-	var wire usageCostExecutableWire
-	if err := json.Unmarshal([]byte(output), &wire); err != nil {
-		t.Fatal(err)
-	}
+	wire := usageExecutableReport(t, output)
 	if strings.Contains(output, `"context_policy"`) {
 		t.Fatal("actual executable response retained presentation-only context_policy")
 	}
@@ -718,12 +705,13 @@ func decodeUsageCostExecutable(t *testing.T, output string) usageCostExecutableW
 
 type usageCostRevision struct {
 	tiered, rematch, claude, total string
-	rematchModel, rematchMethod    string
+	rematchModel                   string
+	rematchMethod                  report.PricingMatchMethod
 }
 
-func assertUsageCostRevision(t *testing.T, wire usageCostExecutableWire, revision usageCostRevision) {
+func assertUsageCostRevision(t *testing.T, wire usageWireReport, revision usageCostRevision) {
 	t.Helper()
-	rows := usageCostRowsByModel(wire.Rows)
+	rows := usageRowsByModel(wire.Rows)
 	for model, want := range map[string]string{"gpt-tiered": revision.tiered, "gpt-tiered-fast": "0.0001", "rematch": revision.rematch} {
 		row, ok := rows[model]
 		priced := "1"
@@ -749,13 +737,13 @@ func assertUsageCostRevision(t *testing.T, wire usageCostExecutableWire, revisio
 	if row := rows["claude-tiered"]; row.Cost.Amount == nil || *row.Cost.Amount != revision.claude || row.PricingMatch.Provider != "anthropic" || row.PricingMatch.Status != "matched" {
 		t.Fatalf("Claude original-provider row: %+v", row)
 	}
-	if len(wire.Rows) != 6 || wire.Total.Cost.Amount == nil || *wire.Total.Cost.Amount != revision.total || wire.Total.Cost.PricedTurns != "5" || wire.Total.Turns != "7" {
+	if len(wire.Rows) != 6 || wire.Total.Cost.Amount == nil || *wire.Total.Cost.Amount != revision.total || wire.Total.Cost.PricedTurns != "5" || wire.Total.Turns != 7 {
 		t.Fatalf("combined totals: %+v", wire.Total)
 	}
 }
 
-func usageCostRowsByModel(rows []usageCostExecutableRow) map[string]usageCostExecutableRow {
-	result := make(map[string]usageCostExecutableRow, len(rows))
+func usageRowsByModel(rows []usageWireRow) map[string]usageWireRow {
+	result := make(map[string]usageWireRow, len(rows))
 	for _, row := range rows {
 		result[row.Model] = row
 	}
@@ -889,12 +877,6 @@ func TestUsageExecutableReadsGenericRecovery(t *testing.T) {
 		t.Fatalf("unexpected extra report query with request ID %q", id)
 	default:
 	}
-}
-
-type usageWireReport struct {
-	report.Report
-	Rows  []report.ModelAggregate
-	Total report.Aggregate
 }
 
 func usageExecutableReport(t *testing.T, output string) usageWireReport {

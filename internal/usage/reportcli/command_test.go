@@ -96,7 +96,7 @@ func commandReport(t *testing.T) report.Report {
 	metric := func(n int64) report.Count { return report.Count{Sum: &n, CoveredTurns: 2} }
 	a := report.Aggregate{Turns: 2, Usage: report.ComparableUsage{Input: metric(1020), Output: metric(12), CacheWrite: metric(4), CacheRead: metric(6), UncachedInput: metric(1010)}, Cost: report.Cost{Amount: amount(t, "0.0035"), PricedTurns: 2}}
 	m := report.ModelAggregate{Model: "m", Aggregate: a, PricingMatch: report.PricingMatch{Status: report.PricingMatchMatched, Provider: "xai", Model: "m", Method: report.PricingMatchByExact}}
-	return report.Report{SchemaVersion: 2, Period: "day", Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-02", Pricing: &report.PricingProvenance{Version: "test-version"}, Buckets: []report.Bucket{{StartDate: "2026-09-01", Total: &a}}, Rows: []report.ModelRow{{BucketStart: "2026-09-01", ModelAggregate: m}}, Models: []report.ModelAggregate{m}, Total: a}
+	return report.Report{SchemaVersion: 2, Period: "day", Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-02", Pricing: report.PricingProvenance{Version: "test-version"}, Buckets: []report.Bucket{{StartDate: "2026-09-01", Total: a}}, Rows: []report.ModelRow{{BucketStart: "2026-09-01", ModelAggregate: m}}, Models: []report.ModelAggregate{m}, Total: a}
 }
 
 func TestCommandWrapsLongEscapedModelsWithoutWideningEveryRow(t *testing.T) {

@@ -1,7 +1,6 @@
 package reporthttp_test
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -13,6 +12,34 @@ import (
 	"github.com/ningw42/copilotd/internal/usage/report"
 	"github.com/ningw42/copilotd/internal/usage/reporthttp"
 )
+
+// Each matrix uses one server. Cases run serially and each must make exactly
+// one request, including when a malformed response fails validation.
+func newWireFetcher(t *testing.T) func(*testing.T, string, report.Query) (report.Report, []byte, error) {
+	t.Helper()
+	var body atomic.Value
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body.Load().(string))
+	}))
+	t.Cleanup(server.Close)
+	client, err := reporthttp.NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func(t *testing.T, data string, q report.Query) (report.Report, []byte, error) {
+		t.Helper()
+		body.Store(data)
+		before := calls.Load()
+		r, raw, err := client.FetchReport(t.Context(), q)
+		if n := calls.Load() - before; n != 1 {
+			t.Fatalf("FetchReport made %d requests; want 1", n)
+		}
+		return r, raw, err
+	}
+}
 
 func completePricingReportJSON(t *testing.T) (string, report.Query) {
 	t.Helper()
@@ -65,28 +92,17 @@ func TestClientRequiresAtomicPricingExtensionPresenceAndShapes(t *testing.T) {
 	})
 	mutate("dangling cost without top", false, func(root map[string]any) { delete(root, "pricing") })
 
-	var body atomic.Value
-	body.Store(complete)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, body.Load().(string))
-	}))
-	t.Cleanup(server.Close)
-	client, err := reporthttp.NewClient(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fetch := newWireFetcher(t)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			body.Store(tc.body)
-			got, original, err := client.FetchReport(context.Background(), query)
+			got, original, err := fetch(t, tc.body, query)
 			if (err == nil) != tc.valid {
 				t.Fatalf("valid=%t error=%v", tc.valid, err)
 			}
 			if tc.valid && string(original) != tc.body {
 				t.Fatal("validated original bytes changed")
 			}
-			if tc.name == "complete" && (got.Pricing == nil || got.Rows[0].Cost.Amount == nil || got.Rows[0].PricingMatch.Status != report.PricingMatchMatched) {
+			if tc.name == "complete" && (got.Pricing.Version == "" || got.Rows[0].Cost.Amount == nil || got.Rows[0].PricingMatch.Status != report.PricingMatchMatched) {
 				t.Fatalf("complete extension not retained: %+v", got)
 			}
 		})
@@ -132,17 +148,7 @@ func TestClientValidatesPricingProvenanceAndMatchedIdentity(t *testing.T) {
 		field := field
 		cases = append(cases, example{"missing " + field, false, func(root map[string]any) { delete(root["pricing"].(map[string]any), field) }})
 	}
-	var body atomic.Value
-	body.Store(complete)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, body.Load().(string))
-	}))
-	t.Cleanup(server.Close)
-	client, err := reporthttp.NewClient(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fetch := newWireFetcher(t)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var root map[string]any
@@ -154,8 +160,7 @@ func TestClientValidatesPricingProvenanceAndMatchedIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			body.Store(string(raw))
-			_, original, err := client.FetchReport(context.Background(), query)
+			_, original, err := fetch(t, string(raw), query)
 			if (err == nil) != tc.valid {
 				t.Fatalf("valid=%t error=%v", tc.valid, err)
 			}
@@ -214,17 +219,7 @@ func TestClientValidatesPricingDecimalAndCoverageBounds(t *testing.T) {
 		{"numeric count", false, "rows", func(cost map[string]any) { cost["priced_turns"] = 1.0 }},
 		{"NULL count", false, "models", func(cost map[string]any) { cost["priced_turns"] = nil }},
 	}
-	var body atomic.Value
-	body.Store(complete)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, body.Load().(string))
-	}))
-	t.Cleanup(server.Close)
-	client, err := reporthttp.NewClient(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fetch := newWireFetcher(t)
 	for _, tc := range cases {
 		t.Run(tc.name+"/"+tc.level, func(t *testing.T) {
 			var root map[string]any
@@ -237,8 +232,7 @@ func TestClientValidatesPricingDecimalAndCoverageBounds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			body.Store(string(raw))
-			_, original, err := client.FetchReport(context.Background(), query)
+			_, original, err := fetch(t, string(raw), query)
 			if (err == nil) != tc.valid {
 				t.Fatalf("valid=%t error=%v body=%s", tc.valid, err, raw)
 			}
@@ -259,24 +253,13 @@ func TestClientRejectsDuplicateAndMalformedUnicodeInsidePricingExtension(t *test
 		{"duplicate match", `"status":"matched"`, `"status":"matched","statu\u0073":"unknown"`},
 		{"unpaired matched identity", `"provider":"openai","model":"m"`, `"provider":"openai","model":"\ud800"`},
 	}
-	var body atomic.Value
-	body.Store(complete)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, body.Load().(string))
-	}))
-	t.Cleanup(server.Close)
-	client, err := reporthttp.NewClient(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fetch := newWireFetcher(t)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if !strings.Contains(complete, tc.old) {
 				t.Fatal("fixture replacement target absent")
 			}
-			body.Store(strings.Replace(complete, tc.old, tc.replacement, 1))
-			if _, _, err := client.FetchReport(context.Background(), query); err == nil {
+			if _, _, err := fetch(t, strings.Replace(complete, tc.old, tc.replacement, 1), query); err == nil {
 				t.Fatal("malformed pricing extension accepted")
 			}
 		})
@@ -284,8 +267,7 @@ func TestClientRejectsDuplicateAndMalformedUnicodeInsidePricingExtension(t *test
 	parts := strings.SplitN(complete, `"provider":"openai"`, 2)
 	invalidUTF8 := append([]byte(parts[0]+`"provider":"`), 0xff)
 	invalidUTF8 = append(invalidUTF8, []byte(`"`+parts[1])...)
-	body.Store(string(invalidUTF8))
-	if _, _, err := client.FetchReport(context.Background(), query); err == nil {
+	if _, _, err := fetch(t, string(invalidUTF8), query); err == nil {
 		t.Fatal("invalid UTF-8 pricing identity accepted")
 	}
 }
@@ -420,23 +402,10 @@ func TestClientValidatesCompleteWireContract(t *testing.T) {
 		metrics := wireLevel(root, "total")["by_protocol"].(map[string]any)["messages"].(map[string]any)["usage"].(map[string]any)
 		metrics["future_native_tokens"] = map[string]any{"sum": "999"}
 	})
-	var body atomic.Value
-	body.Store(base)
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, body.Load().(string))
-	}))
-	defer server.Close()
-	client, err := reporthttp.NewClient(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fetch := newWireFetcher(t)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			body.Store(tc.body)
-			_, original, err := client.FetchReport(context.Background(), tc.query)
+			_, original, err := fetch(t, tc.body, tc.query)
 			if (err == nil) != tc.valid {
 				t.Fatalf("protocol valid=%t: %v", tc.valid, err)
 			}
@@ -444,9 +413,6 @@ func TestClientValidatesCompleteWireContract(t *testing.T) {
 				t.Fatal("original additive bytes lost")
 			}
 		})
-	}
-	if calls.Load() != int32(len(cases)) {
-		t.Fatalf("protocol matrix made %d calls for %d cases", calls.Load(), len(cases))
 	}
 }
 

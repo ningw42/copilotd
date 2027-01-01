@@ -71,42 +71,60 @@ type modelPosition struct {
 }
 
 type unifiedBuilder struct {
-	result *Report
-	budget *readBudget
-	models map[string]modelPosition
+	result    *Report
+	budget    *readBudget
+	models    map[string]modelPosition
+	valuation *pricing.Valuer
 }
 
-func newUnified(result *Report, budget *readBudget) *unifiedBuilder {
+func newUnified(result *Report, budget *readBudget, valuation *pricing.Valuer) *unifiedBuilder {
 	result.Rows = []ModelRow{}
 	result.Models = []ModelAggregate{}
-	for i := range result.Buckets {
-		result.Buckets[i].Total = new(Aggregate)
-	}
-	return &unifiedBuilder{result: result, budget: budget, models: map[string]modelPosition{}}
+	return &unifiedBuilder{result: result, budget: budget, valuation: valuation, models: map[string]modelPosition{}}
 }
 
-func (b *unifiedBuilder) add(bucket int, turn StoredTurn, valued valuedTurn) error {
-	r, key := b.result, valued.key
-	pos, exists := b.models[key.model]
-	if !exists || r.Rows[pos.latestRow].BucketStart != key.bucket {
+type valuedTurn struct {
+	cost       pricing.Contribution
+	accounting usage.Accounting
+}
+
+func (b *unifiedBuilder) add(ctx context.Context, bucket int, turn StoredTurn) error {
+	r := b.result
+	model := turn.Model
+	pos, exists := b.models[model]
+	// Charge each exact Reported model once, before valuation. Reuse the
+	// rollup's string in later rows rather than retaining another scan copy.
+	if exists {
+		model = r.Models[pos.rollup].Model
+	} else if err := b.budget.retainIdentityBytes(len(model)); err != nil {
+		return err
+	}
+	accounting := usage.Account(turn.Usage, turn.Evidence)
+	cost, match, err := b.valuation.Value(ctx, model, accounting, turn.Evidence)
+	if err != nil {
+		return err
+	}
+	start := r.Buckets[bucket].StartDate
+	if !exists || r.Rows[pos.latestRow].BucketStart != start {
 		if len(r.Rows) >= b.budget.limits.maxGroups {
 			return tooLarge()
 		}
-		model := ModelAggregate{Model: key.model, PricingMatch: valued.match}
+		group := ModelAggregate{Model: model, PricingMatch: reportPricingMatch(match)}
 		if !exists {
 			pos.rollup = len(r.Models)
-			r.Models = append(r.Models, model)
+			r.Models = append(r.Models, group)
 		}
 		pos.latestRow = len(r.Rows)
-		r.Rows = append(r.Rows, ModelRow{BucketStart: key.bucket, ModelAggregate: model})
-		b.models[key.model] = pos
+		r.Rows = append(r.Rows, ModelRow{BucketStart: start, ModelAggregate: group})
+		b.models[model] = pos
 	}
-	totals := [...]*Aggregate{&r.Rows[pos.latestRow].Aggregate, r.Buckets[bucket].Total, &r.Models[pos.rollup].Aggregate, &r.Total}
+	valued := valuedTurn{cost: cost, accounting: accounting}
+	totals := [...]*Aggregate{&r.Rows[pos.latestRow].Aggregate, &r.Buckets[bucket].Total, &r.Models[pos.rollup].Aggregate, &r.Total}
 	switch native := turn.Usage.(type) {
 	case usage.MessagesUsage:
 		// HistoryReader has ruled out negative counts. With both cache
 		// counts known, a missing signed sum means overflow, not a gap.
-		if !valued.accounting.MissingUsage && valued.accounting.CompleteInputInt64 == nil {
+		if !accounting.MissingUsage && accounting.CompleteInputInt64 == nil {
 			return overflow()
 		}
 		return accumulate(totals[:], valued, turn.Transport, usage.MessagesProjection(), native)
@@ -212,8 +230,8 @@ func (a *Aggregate) finish() {
 func (b *unifiedBuilder) finish(ctx context.Context) error {
 	r := b.result
 	r.Total.finish()
-	for _, bucket := range r.Buckets {
-		bucket.Total.finish()
+	for i := range r.Buckets {
+		r.Buckets[i].Total.finish()
 	}
 	sort.Slice(r.Rows, func(i, j int) bool {
 		return r.Rows[i].Less(r.Rows[j])

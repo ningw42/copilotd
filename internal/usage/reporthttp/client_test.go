@@ -152,7 +152,7 @@ func TestClientRequestsPrefixSafelyAndAcceptsCompleteEmptyReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Rows == nil || result.Total.Turns != 0 || *result.Total.Usage.CacheRead.Sum != 0 || *result.Total.Usage.Input.Sum != 0 || result.Pricing == nil || result.Total.Cost.Amount.String() != "0" {
+	if result.Rows == nil || result.Total.Turns != 0 || *result.Total.Usage.CacheRead.Sum != 0 || *result.Total.Usage.Input.Sum != 0 || result.Pricing.Version == "" || result.Total.Cost.Amount.String() != "0" {
 		t.Fatalf("report: %+v", result)
 	}
 	if string(raw) != emptyJSON {

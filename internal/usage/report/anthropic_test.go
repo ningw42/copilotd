@@ -62,7 +62,7 @@ func TestQueryDailyAnthropicNativeCounts(t *testing.T) {
 	if got.Protocol != "messages" || len(got.Rows) != 1 || len(got.Models) != 1 || got.Rows[0].BucketStart != "2026-09-01" || got.Rows[0].Model != "Claude" {
 		t.Fatal(got)
 	}
-	for _, a := range []report.Aggregate{got.Total, got.Rows[0].Aggregate, got.Models[0].Aggregate, *got.Buckets[0].Total} {
+	for _, a := range []report.Aggregate{got.Total, got.Rows[0].Aggregate, got.Models[0].Aggregate, got.Buckets[0].Total} {
 		if len(a.ByProtocol) != 1 || !reflect.DeepEqual(a.ByProtocol["messages"], want) || *a.Usage.Input.Sum != 8012 {
 			t.Fatalf("native counts: %+v", a)
 		}

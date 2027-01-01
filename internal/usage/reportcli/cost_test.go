@@ -58,6 +58,7 @@ func TestCommandMarksAndExplainsPartialAndEntirelyUnpricedCosts(t *testing.T) {
 	m.Cost.Unpriced.MissingUsage = 1
 	m.Usage.CacheWrite = report.Count{}
 	m.Usage.CacheRead = report.Count{Sum: new(int64(0)), CoveredTurns: 1}
+	r.Buckets[0].Total.Cost = report.Cost{Unpriced: report.UnpricedCoverage{AmbiguousModel: 1, MissingRate: 1}}
 	r.Total.Cost = report.Cost{Unpriced: report.UnpricedCoverage{UnknownModel: 1, InconsistentUsage: 1}}
 	text := run(t, stubClient{r: r}, false, false)
 	const escaped = `\x20m\x1b\n\x20`
@@ -67,6 +68,7 @@ func TestCommandMarksAndExplainsPartialAndEntirelyUnpricedCosts(t *testing.T) {
 	for _, want := range []string{
 		"2026-09-01 / " + escaped + " — cache read: 1/2 stored Turns",
 		"2026-09-01 / " + escaped + " — estimated cost: 1/2 stored Turns; missing_usage=1",
+		"2026-09-01 / All — estimated cost: 0/2 stored Turns; ambiguous_model=1; missing_rate=1",
 		"Total / All — estimated cost: 0/2 stored Turns; unknown_model=1; inconsistent_usage=1",
 	} {
 		if !strings.Contains(text, want) {

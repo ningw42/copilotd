@@ -111,8 +111,8 @@ func TestUsageReportCombinesMigratedAndNewTurns(t *testing.T) {
 				}
 			}
 			raw := usageExec(t, binary, nil, 0, append(args, "--json")...)
-			wire := decodeUsageCostExecutable(t, raw)
-			if wire.Total.Turns != "4" || *wire.Total.Cost.Amount != "0.006321" || strings.Contains(raw, "private") || strings.Contains(raw, "priority") {
+			wire := fetchedUsageReport(t, raw)
+			if wire.Total.Turns != 4 || *wire.Total.Cost.Amount != "0.006321" || strings.Contains(raw, "private") || strings.Contains(raw, "priority") {
 				t.Fatal(raw)
 			}
 			db, shutdown := externalUsageDB(t, h)

@@ -79,9 +79,8 @@ func decodeReport(ctx context.Context, body []byte, q report.Query) (report.Repo
 				d.invalid()
 			}
 		}
-		total := d.subtotal(d.object(d.member(b, "total")), r.Protocol)
-		bucket.Total = &total
-		periods[bucket.StartDate] = total.Turns
+		bucket.Total = d.subtotal(d.object(d.member(b, "total")), r.Protocol)
+		periods[bucket.StartDate] = bucket.Total.Turns
 		r.Buckets = append(r.Buckets, bucket)
 	}
 	if len(r.Buckets) == 0 {
@@ -196,8 +195,8 @@ func (d *wireDecoder) array(o object, key string) []json.RawMessage {
 	}
 	return values
 }
-func (d *wireDecoder) pricing(o object) *report.PricingProvenance {
-	value := &report.PricingProvenance{
+func (d *wireDecoder) pricing(o object) report.PricingProvenance {
+	value := report.PricingProvenance{
 		Dataset: d.text(o, "dataset"), Currency: d.text(o, "currency"), Basis: d.text(o, "basis"),
 		CacheWritePolicy: d.text(o, "cache_write_policy"), Version: d.text(o, "version"), Source: d.text(o, "source"),
 	}
@@ -206,10 +205,16 @@ func (d *wireDecoder) pricing(o object) *report.PricingProvenance {
 		instant := d.instant(o, "last_success")
 		value.LastSuccess = &instant
 	}
-	if value.Dataset != "models.dev/api.json" || value.Currency != "USD" || value.Basis != "original_provider" || value.CacheWritePolicy != "single_rate" || !validContentVersion(value.Version) || value.Source != "fallback" && value.Source != "fetched" {
+	if !validPricingMetadata(value) {
 		d.invalid()
 	}
 	return value
+}
+
+func validPricingMetadata(p report.PricingProvenance) bool {
+	return p.Dataset == "models.dev/api.json" && p.Currency == "USD" &&
+		p.Basis == "original_provider" && p.CacheWritePolicy == "single_rate" &&
+		validContentVersion(p.Version) && (p.Source == "fallback" || p.Source == "fetched")
 }
 
 func validContentVersion(value string) bool {

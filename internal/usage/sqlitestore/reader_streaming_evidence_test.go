@@ -76,7 +76,7 @@ func TestQueryIndexedStreamingNativeEvidence(t *testing.T) {
 	if len(got.Rows) != 1 || len(got.Models) != 1 {
 		t.Fatalf("expected one group: %+v", got)
 	}
-	for _, a := range []report.Aggregate{got.Rows[0].Aggregate, got.Models[0].Aggregate, got.Total, *got.Buckets[0].Total} {
+	for _, a := range []report.Aggregate{got.Rows[0].Aggregate, got.Models[0].Aggregate, got.Total, got.Buckets[0].Total} {
 		if a.Turns != 100000 || *a.Usage.Input.Sum != 801200000 {
 			t.Fatal(a)
 		}

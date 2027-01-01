@@ -102,7 +102,7 @@ func TestV2ClientFetchesValidatedBytesAndPeriodTotals(t *testing.T) {
 	if !bytes.Equal(raw, body) || r.SchemaVersion != 2 || r.Protocol != "all" || len(r.Rows) != 1 || len(r.Models) != 1 || len(r.Buckets) != 2 || r.Buckets[1].Total.Turns != 0 {
 		t.Fatalf("invalid round trip: %+v %q", r, raw)
 	}
-	for _, a := range []report.Aggregate{r.Rows[0].Aggregate, *r.Buckets[0].Total, r.Models[0].Aggregate, r.Total} {
+	for _, a := range []report.Aggregate{r.Rows[0].Aggregate, r.Buckets[0].Total, r.Models[0].Aggregate, r.Total} {
 		if a.Turns != 2 || *a.Usage.Input.Sum != 9007199254740993 || a.Usage.Input.CoveredTurns != 1 || a.ByProtocol["messages"].Turns != 1 || len(a.Transports) != 2 || a.Cost.Amount.String() != "9007199254.7410025" || a.Cost.Unpriced.MissingUsage != 1 {
 			t.Fatalf("lost aggregate: %+v", a)
 		}
@@ -330,28 +330,23 @@ func TestV2ClientPreservesPartialAggregatesWithoutInferringPerTurnCounts(t *test
 
 func TestV2HandlerRejectsMissingRequiredFragments(t *testing.T) {
 	reader := report.New(reporttest.History(), reporttest.EmptyPrices(t))
-	for name, remove := range map[string]func(*report.Report){
-		"pricing":       func(r *report.Report) { r.Pricing = nil },
-		"last subtotal": func(r *report.Report) { r.Buckets[len(r.Buckets)-1].Total = nil },
-	} {
-		t.Run(name, func(t *testing.T) {
-			handler := reporthttp.Handler(func(ctx context.Context, q report.Query) (report.Report, error) {
-				result, err := reader.Query(ctx, q)
-				if err != nil {
-					t.Fatal(err)
-				}
-				remove(&result)
-				return result, nil
-			})
-			for _, method := range []string{"GET", "HEAD"} {
-				rr := httptest.NewRecorder()
-				handler.ServeHTTP(rr, httptest.NewRequest(method, v2Path+v2Range, nil))
-				if rr.Code != 503 || method == "HEAD" && rr.Body.Len() != 0 || method == "GET" && (!strings.Contains(rr.Body.String(), `"code":"usage_unavailable"`) || strings.Contains(rr.Body.String(), "buckets")) {
-					t.Fatalf("%s status=%d, body=%s", method, rr.Code, rr.Body.String())
-				}
+	t.Run("pricing", func(t *testing.T) {
+		handler := reporthttp.Handler(func(ctx context.Context, q report.Query) (report.Report, error) {
+			result, err := reader.Query(ctx, q)
+			if err != nil {
+				t.Fatal(err)
 			}
+			result.Pricing = report.PricingProvenance{}
+			return result, nil
 		})
-	}
+		for _, method := range []string{"GET", "HEAD"} {
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, httptest.NewRequest(method, v2Path+v2Range, nil))
+			if rr.Code != 503 || method == "HEAD" && rr.Body.Len() != 0 || method == "GET" && (!strings.Contains(rr.Body.String(), `"code":"usage_unavailable"`) || strings.Contains(rr.Body.String(), "buckets")) {
+				t.Fatalf("%s status=%d, body=%s", method, rr.Code, rr.Body.String())
+			}
+		}
+	})
 }
 
 func TestV2HandlerInstallsWorkDeadline(t *testing.T) {

@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -245,11 +244,8 @@ func assertOpenAICostEventually(t *testing.T, endpoint string, wantTurns int64, 
 		"usage", "--endpoint", endpoint, "--timezone", "UTC", "--since", query.Since,
 		"--until", query.Until, "--protocol", "responses", "--json",
 	)
-	var wire usageCostExecutableWire
-	if err := json.Unmarshal([]byte(output), &wire); err != nil {
-		t.Fatal(err)
-	}
-	if wire.Total.Turns != strconv.FormatInt(wantTurns, 10) || wire.Total.Cost.Amount == nil || *wire.Total.Cost.Amount != wantAmount || wire.Total.Cost.PricedTurns != strconv.FormatInt(wantTurns, 10) {
+	wire := usageExecutableReport(t, output)
+	if wire.Total.Turns != wantTurns || wire.Total.Cost.Amount == nil || *wire.Total.Cost.Amount != wantAmount || wire.Total.Cost.PricedTurns != strconv.FormatInt(wantTurns, 10) {
 		t.Fatalf("actual CLI service-tier total = %+v, want %d priced Turns and amount %s", wire.Total, wantTurns, wantAmount)
 	}
 }

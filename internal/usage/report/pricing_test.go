@@ -84,9 +84,7 @@ func withoutAmountRepresentation(input report.Report) (report.Report, []observed
 	}
 	result.Buckets = slices.Clone(input.Buckets)
 	for i := range result.Buckets {
-		a := *input.Buckets[i].Total
-		a.Cost, amounts = publicCost(a.Cost, amounts)
-		result.Buckets[i].Total = &a
+		result.Buckets[i].Total.Cost, amounts = publicCost(input.Buckets[i].Total.Cost, amounts)
 	}
 	result.Total.Cost, amounts = publicCost(input.Total.Cost, amounts)
 
@@ -600,7 +598,7 @@ func TestQueryValuesBothProtocolsByReportedModelOnly(t *testing.T) {
 	if len(got.Models) != 1 || len(got.Rows) != 1 || got.Models[0].Model != selected || got.Rows[0].PricingMatch != wantMatch {
 		t.Fatal(got)
 	}
-	for _, a := range []report.Aggregate{got.Rows[0].Aggregate, got.Models[0].Aggregate, got.Total, *got.Buckets[0].Total} {
+	for _, a := range []report.Aggregate{got.Rows[0].Aggregate, got.Models[0].Aggregate, got.Total, got.Buckets[0].Total} {
 		assertCostEqual(t, a.Cost, report.Cost{Amount: amount(t, "0.00626"), PricedTurns: 2})
 		if a.Turns != 2 || *a.Usage.Input.Sum != 16024 || *a.Usage.UncachedInput.Sum != 24 || *a.Usage.Output.Sum != 18 || *a.ByProtocol["messages"].Usage["thinking_tokens"].Sum != 4 || *a.ByProtocol["responses"].Usage["reasoning_tokens"].Sum != 4 {
 			t.Fatalf("combined counts: %+v", a)

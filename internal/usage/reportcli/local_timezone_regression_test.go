@@ -65,25 +65,25 @@ func TestCommandLocalTimezoneConfigurationRegressions(t *testing.T) {
 
 func assertLocalTimezone(t *testing.T, f timezoneFiles, want string) {
 	t.Helper()
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = f.system
 	// The process setting wins over stale query metadata supplied by a caller.
 	options.Query.Timezone = "Asia/Tokyo"
 	var out bytes.Buffer
 	err := Run(context.Background(), client, options, &out)
 	if want == "" {
-		if err == nil || !strings.Contains(err.Error(), "cannot determine a named local timezone") || !strings.Contains(err.Error(), "--timezone Area/City") || !strings.Contains(err.Error(), "--timezone UTC") || strings.ContainsAny(err.Error(), "\x1b\n") || len(err.Error()) > 300 || len(*requested) != 0 || out.Len() != 0 {
-			t.Fatalf("err=%v requests=%v stdout=%s", err, *requested, out.String())
+		if err == nil || !strings.Contains(err.Error(), "cannot determine a named local timezone") || !strings.Contains(err.Error(), "--timezone Area/City") || !strings.Contains(err.Error(), "--timezone UTC") || strings.ContainsAny(err.Error(), "\x1b\n") || len(err.Error()) > 300 || len(client.requested) != 0 || out.Len() != 0 {
+			t.Fatalf("err=%v requests=%v stdout=%s", err, client.requested, out.String())
 		}
 		return
 	}
-	if err != nil || len(*requested) != 1 || (*requested)[0] != want || !strings.Contains(out.String(), "Timezone: "+want) {
-		t.Fatalf("want=%s err=%v requests=%v stdout=%s", want, err, *requested, out.String())
+	if err != nil || len(client.requested) != 1 || client.requested[0] != want || !strings.Contains(out.String(), "Timezone: "+want) {
+		t.Fatalf("want=%s err=%v requests=%v stdout=%s", want, err, client.requested, out.String())
 	}
 	// Discovery does not consume a one-time setting; every invocation transmits it.
 	out.Reset()
-	if err := Run(context.Background(), client, options, &out); err != nil || len(*requested) != 2 || (*requested)[1] != want {
-		t.Fatalf("second invocation err=%v requests=%v", err, *requested)
+	if err := Run(context.Background(), client, options, &out); err != nil || len(client.requested) != 2 || client.requested[1] != want {
+		t.Fatalf("second invocation err=%v requests=%v", err, client.requested)
 	}
 }
 
@@ -214,21 +214,21 @@ func TestCommandTimezoneSymlinkFortyHopBoundary(t *testing.T) {
 func TestCommandExplicitTimezoneBypassesAllDiscovery(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin", "windows"} {
 		t.Run(goos, func(t *testing.T) {
-			client, options, requested := localTimezoneCommand(t)
+			client, options := localTimezoneCommand(t)
 			// Nil filesystem dependencies and a fatal lookup make any discovery
 			// visible without exposing test controls through the public API.
 			options.localSystem = &localTimezoneSystem{goos: goos, lookupEnv: func(string) (string, bool) { t.Fatal("explicit override inspected environment"); return "", false }}
 			for _, zone := range []string{"Europe/Berlin", "UTC", "", "Local", "NoSuch/Zone"} {
 				options.Timezone = &zone
-				before := len(*requested)
+				before := len(client.requested)
 				var out bytes.Buffer
 				err := Run(context.Background(), client, options, &out)
 				if zone == "Europe/Berlin" || zone == "UTC" {
-					if err != nil || len(*requested) != before+1 || (*requested)[before] != zone {
-						t.Fatalf("zone=%q err=%v requests=%v", zone, err, *requested)
+					if err != nil || len(client.requested) != before+1 || client.requested[before] != zone {
+						t.Fatalf("zone=%q err=%v requests=%v", zone, err, client.requested)
 					}
-				} else if err == nil || out.Len() != 0 || len(*requested) != before {
-					t.Fatalf("invalid explicit zone=%q err=%v requests=%v", zone, err, *requested)
+				} else if err == nil || out.Len() != 0 || len(client.requested) != before {
+					t.Fatalf("invalid explicit zone=%q err=%v requests=%v", zone, err, client.requested)
 				}
 			}
 		})

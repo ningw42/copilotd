@@ -107,7 +107,7 @@ func TestHandlerPanicRecoveryCanWriteUnderRouteDeadline(t *testing.T) {
 
 func TestHandlerCancellationBeforePricingExtensionEncodingReturnsSafeFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	result := report.Report{Pricing: &report.PricingProvenance{
+	result := report.Report{Pricing: report.PricingProvenance{
 		Dataset: "models.dev/api.json", Currency: "USD", Basis: "original_provider", CacheWritePolicy: "single_rate",
 		Version: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Source: "fallback",
 	}}

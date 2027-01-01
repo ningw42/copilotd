@@ -104,6 +104,21 @@ func render(endpoint string, r report.Report, details bool) string {
 
 type nativeColumn struct{ name, label string }
 
+var nativeViews = []struct {
+	protocol usage.Protocol
+	title    string
+	columns  []nativeColumn
+}{
+	{usage.ProtocolMessages, "Messages", []nativeColumn{
+		{"input_tokens", "Uncached input"}, {"output_tokens", "Output"}, {"cache_creation_input_tokens", "Cache create"}, {"cache_read_input_tokens", "Cache read"},
+		{"thinking_tokens", "Thinking"}, {"ephemeral_5m_input_tokens", "Cache create 5m"}, {"ephemeral_1h_input_tokens", "Cache create 1h"},
+	}},
+	{usage.ProtocolResponses, "Responses", []nativeColumn{
+		{"input_tokens", "Input"}, {"output_tokens", "Output"}, {"cache_write_tokens", "Cache write"}, {"cached_tokens", "Cache read"},
+		{"reasoning_tokens", "Reasoning"}, {"total_tokens", "Reported total"},
+	}},
+}
+
 func renderDetails(out *strings.Builder, r report.Report) {
 	fmt.Fprintln(out, "\nProtocol and Transport mix")
 	renderAggregates(out, r, []string{"Uncached input", "Protocol/Transport: Turns"}, func(row *tableRow, a report.Aggregate) {
@@ -114,20 +129,7 @@ func renderDetails(out *strings.Builder, r report.Report) {
 		}
 		row.cells = append(row.cells, strings.Join(mix, "\n"))
 	})
-	for _, view := range []struct {
-		protocol usage.Protocol
-		title    string
-		columns  []nativeColumn
-	}{
-		{usage.ProtocolMessages, "Messages", []nativeColumn{
-			{"input_tokens", "Uncached input"}, {"output_tokens", "Output"}, {"cache_creation_input_tokens", "Cache create"}, {"cache_read_input_tokens", "Cache read"},
-			{"thinking_tokens", "Thinking"}, {"ephemeral_5m_input_tokens", "Cache create 5m"}, {"ephemeral_1h_input_tokens", "Cache create 1h"},
-		}},
-		{usage.ProtocolResponses, "Responses", []nativeColumn{
-			{"input_tokens", "Input"}, {"output_tokens", "Output"}, {"cache_write_tokens", "Cache write"}, {"cached_tokens", "Cache read"},
-			{"reasoning_tokens", "Reasoning"}, {"total_tokens", "Reported total"},
-		}},
-	} {
+	for _, view := range nativeViews {
 		if r.Total.ByProtocol[view.protocol] == nil {
 			continue
 		}
@@ -193,7 +195,7 @@ func renderAggregates(out *strings.Builder, r report.Report, headers []string, f
 	}
 	remainingRows := r.Rows
 	for _, bucket := range r.Buckets {
-		add(bucket.StartDate, "All", *bucket.Total, true)
+		add(bucket.StartDate, "All", bucket.Total, true)
 		for len(remainingRows) > 0 && remainingRows[0].BucketStart == bucket.StartDate {
 			m := remainingRows[0]
 			remainingRows = remainingRows[1:]
@@ -231,17 +233,17 @@ func (row *tableRow) cost(cost report.Cost, turns int64) {
 	if turns > 0 && cost.PricedTurns < turns {
 		parts := []string{fmt.Sprintf("estimated cost: %s/%s stored Turns", count(cost.PricedTurns), count(turns))}
 		for _, reason := range []struct {
-			name  string
+			name  pricing.ExclusionReason
 			count int64
 		}{
-			{"unknown_model", cost.Unpriced.UnknownModel},
-			{"ambiguous_model", cost.Unpriced.AmbiguousModel},
-			{"missing_rate", cost.Unpriced.MissingRate},
-			{"missing_usage", cost.Unpriced.MissingUsage},
-			{"inconsistent_usage", cost.Unpriced.InconsistentUsage},
+			{pricing.ExclusionUnknownModel, cost.Unpriced.UnknownModel},
+			{pricing.ExclusionAmbiguousModel, cost.Unpriced.AmbiguousModel},
+			{pricing.ExclusionMissingRate, cost.Unpriced.MissingRate},
+			{pricing.ExclusionMissingUsage, cost.Unpriced.MissingUsage},
+			{pricing.ExclusionInconsistentUsage, cost.Unpriced.InconsistentUsage},
 		} {
 			if reason.count != 0 {
-				parts = append(parts, reason.name+"="+count(reason.count))
+				parts = append(parts, string(reason.name)+"="+count(reason.count))
 			}
 		}
 		row.notes = append(row.notes, row.label+" — "+strings.Join(parts, "; "))

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"time"
 
 	"github.com/ningw42/copilotd/internal/usage/report"
 )
@@ -32,9 +31,8 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 	}
 	header, err := json.Marshal(struct {
 		*report.Report
-		Buckets *int         `json:"buckets,omitempty"`
-		Pricing *wirePricing `json:"pricing"`
-	}{Report: &result, Pricing: (*wirePricing)(result.Pricing)})
+		Buckets *int `json:"buckets,omitempty"`
+	}{Report: &result})
 	if err != nil {
 		return nil, err
 	}
@@ -44,13 +42,10 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 		if i > 0 {
 			out.append([]byte(","))
 		}
-		if bucket.Total == nil {
-			return nil, errors.New("missing report bucket total")
-		}
 		out.value(struct {
 			report.Bucket
 			Total wireAggregate `json:"total"`
-		}{bucket, aggregateForWire(*bucket.Total)})
+		}{bucket, aggregateForWire(bucket.Total)})
 	}
 	out.append([]byte("]"))
 	out.unified(result)
@@ -59,7 +54,7 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 
 type wireAggregate struct {
 	report.Aggregate
-	Cost *wireCost `json:"cost"`
+	Cost wireCost `json:"cost"`
 }
 
 func aggregateForWire(a report.Aggregate) wireAggregate {
@@ -67,8 +62,9 @@ func aggregateForWire(a report.Aggregate) wireAggregate {
 }
 
 type wireModelAggregate struct {
-	BucketStart string `json:"bucket_start,omitempty"`
-	wireIdentity
+	BucketStart  string              `json:"bucket_start,omitempty"`
+	Model        string              `json:"model"`
+	PricingMatch report.PricingMatch `json:"pricing_match"`
 	wireAggregate
 }
 
@@ -94,8 +90,8 @@ func (b *boundedJSON) modelAggregate(i int, bucket string, model report.ModelAgg
 		b.append([]byte(","))
 	}
 	modelWire := wireModelAggregate{
-		BucketStart:   bucket,
-		wireIdentity:  wireIdentity{Model: model.Model, PricingMatch: wirePricingMatch(model.PricingMatch)},
+		BucketStart: bucket,
+		Model:       model.Model, PricingMatch: model.PricingMatch,
 		wireAggregate: aggregateForWire(model.Aggregate),
 	}
 	if b.err = modelWire.checkIdentity(); b.err == nil {
@@ -103,48 +99,18 @@ func (b *boundedJSON) modelAggregate(i int, bucket string, model report.ModelAgg
 	}
 }
 
-type wirePricing struct {
-	Dataset          string     `json:"dataset"`
-	Currency         string     `json:"currency"`
-	Basis            string     `json:"basis"`
-	CacheWritePolicy string     `json:"cache_write_policy"`
-	Version          string     `json:"version"`
-	Source           string     `json:"source"`
-	LastSuccess      *time.Time `json:"last_success"`
-}
-
-type wireUnpricedCoverage struct {
-	UnknownModel      int64 `json:"unknown_model,string"`
-	AmbiguousModel    int64 `json:"ambiguous_model,string"`
-	MissingRate       int64 `json:"missing_rate,string"`
-	MissingUsage      int64 `json:"missing_usage,string"`
-	InconsistentUsage int64 `json:"inconsistent_usage,string"`
-}
-
 type wireCost struct {
-	Amount      *string              `json:"amount"`
-	PricedTurns int64                `json:"priced_turns,string"`
-	Unpriced    wireUnpricedCoverage `json:"unpriced"`
-}
-
-type wirePricingMatch struct {
-	Status   report.PricingMatchStatus `json:"status"`
-	Provider string                    `json:"provider,omitempty"`
-	Model    string                    `json:"model,omitempty"`
-	Method   report.PricingMatchMethod `json:"method,omitempty"`
-}
-
-type wireIdentity struct {
-	Model        string           `json:"model"`
-	PricingMatch wirePricingMatch `json:"pricing_match"`
+	Amount      *string                 `json:"amount"`
+	PricedTurns int64                   `json:"priced_turns,string"`
+	Unpriced    report.UnpricedCoverage `json:"unpriced"`
 }
 
 var errInvalidPricingProvenance = errors.New("invalid pricing report provenance")
 
 // Keep provenance strings bounded before marshaling the header. Cost and match
 // semantics are established by Reporter.Query, not revalidated by the encoder.
-func validatePricingProvenance(provenance *report.PricingProvenance) error {
-	if provenance == nil || provenance.Dataset != "models.dev/api.json" || provenance.Currency != "USD" || provenance.Basis != "original_provider" || provenance.CacheWritePolicy != "single_rate" || !validContentVersion(provenance.Version) || provenance.Source != "fallback" && provenance.Source != "fetched" {
+func validatePricingProvenance(provenance report.PricingProvenance) error {
+	if !validPricingMetadata(provenance) {
 		return errInvalidPricingProvenance
 	}
 	if provenance.LastSuccess != nil {
@@ -156,15 +122,15 @@ func validatePricingProvenance(provenance *report.PricingProvenance) error {
 	return nil
 }
 
-func costForWire(cost report.Cost) *wireCost {
+func costForWire(cost report.Cost) wireCost {
 	var amount *string
 	if cost.Amount != nil {
 		text := cost.Amount.String()
 		amount = &text
 	}
-	return &wireCost{
+	return wireCost{
 		Amount: amount, PricedTurns: cost.PricedTurns,
-		Unpriced: wireUnpricedCoverage(cost.Unpriced),
+		Unpriced: cost.Unpriced,
 	}
 }
 
@@ -201,7 +167,8 @@ func (b *boundedJSON) value(value any) {
 	}
 	b.append(fragment)
 }
-func (id wireIdentity) checkIdentity() error {
+
+func (id wireModelAggregate) checkIdentity() error {
 	if len(id.Model) > report.MaxModelBytes {
 		return &report.Error{Code: report.TooLarge, Message: "Model exceeds the report size limit."}
 	}

@@ -38,11 +38,11 @@ type Query struct {
 // UnpricedCoverage partitions unpriceable stored Turns by the first applicable
 // reason. Together with Cost.PricedTurns these counts always equal Aggregate.Turns.
 type UnpricedCoverage struct {
-	UnknownModel      int64
-	AmbiguousModel    int64
-	MissingRate       int64
-	MissingUsage      int64
-	InconsistentUsage int64
+	UnknownModel      int64 `json:"unknown_model,string"`
+	AmbiguousModel    int64 `json:"ambiguous_model,string"`
+	MissingRate       int64 `json:"missing_rate,string"`
+	MissingUsage      int64 `json:"missing_usage,string"`
+	InconsistentUsage int64 `json:"inconsistent_usage,string"`
 }
 
 // Cost is the exact priced-Turn subtotal and complete valuation coverage for one
@@ -78,55 +78,55 @@ const (
 
 // PricingMatch is one Reported model's report-wide immutable resolution.
 type PricingMatch struct {
-	Status   PricingMatchStatus
-	Provider string
-	Model    string
-	Method   PricingMatchMethod
+	Status   PricingMatchStatus `json:"status"`
+	Provider string             `json:"provider,omitempty"`
+	Model    string             `json:"model,omitempty"`
+	Method   PricingMatchMethod `json:"method,omitempty"`
 }
 
 type Bucket struct {
-	StartDate    string     `json:"start_date"`
-	UntilDate    string     `json:"until_date"`
-	RangeStart   time.Time  `json:"range_start"`
-	RangeEnd     time.Time  `json:"range_end"`
-	RangePartial bool       `json:"range_partial"`
-	InProgress   bool       `json:"in_progress"`
-	Total        *Aggregate `json:"-"` // v2 subtotal, including empty periods
+	StartDate    string    `json:"start_date"`
+	UntilDate    string    `json:"until_date"`
+	RangeStart   time.Time `json:"range_start"`
+	RangeEnd     time.Time `json:"range_end"`
+	RangePartial bool      `json:"range_partial"`
+	InProgress   bool      `json:"in_progress"`
+	Total        Aggregate `json:"-"` // v2 subtotal, including empty periods
 }
 
 // PricingProvenance identifies the original-provider tariff benchmark captured
 // once for a report. LastSuccess is a UTC copy of the successful content-fetch
 // time, not a tariff effective date; the captured source status is not mutated.
 type PricingProvenance struct {
-	Dataset          string
-	Currency         string
-	Basis            string
-	CacheWritePolicy string
-	Version          string
-	Source           string
-	LastSuccess      *time.Time
+	Dataset          string     `json:"dataset"`
+	Currency         string     `json:"currency"`
+	Basis            string     `json:"basis"`
+	CacheWritePolicy string     `json:"cache_write_policy"`
+	Version          string     `json:"version"`
+	Source           string     `json:"source"`
+	LastSuccess      *time.Time `json:"last_success"`
 }
 
 // Report is an independent materialized snapshot. Generation time is the query
 // clock, not a watermark or a promise that queued observations were persisted.
 type Report struct {
-	SchemaVersion int                `json:"schema_version"`
-	GeneratedAt   time.Time          `json:"generated_at"`
-	Timezone      string             `json:"timezone"`
-	Period        string             `json:"period"`
-	Since         string             `json:"since"`
-	Until         string             `json:"until"`
-	WindowStart   time.Time          `json:"window_start"`
-	WindowEnd     time.Time          `json:"window_end"`
-	Scope         string             `json:"scope"`
-	Collection    string             `json:"collection"`
-	Protocol      ProtocolFilter     `json:"protocol"`
-	Rows          []ModelRow         `json:"-"`
-	Models        []ModelAggregate   `json:"-"`
-	Total         Aggregate          `json:"-"`
-	Model         *string            `json:"model"`
-	Buckets       []Bucket           `json:"buckets"`
-	Pricing       *PricingProvenance `json:"-"`
+	SchemaVersion int               `json:"schema_version"`
+	GeneratedAt   time.Time         `json:"generated_at"`
+	Timezone      string            `json:"timezone"`
+	Period        string            `json:"period"`
+	Since         string            `json:"since"`
+	Until         string            `json:"until"`
+	WindowStart   time.Time         `json:"window_start"`
+	WindowEnd     time.Time         `json:"window_end"`
+	Scope         string            `json:"scope"`
+	Collection    string            `json:"collection"`
+	Protocol      ProtocolFilter    `json:"protocol"`
+	Rows          []ModelRow        `json:"-"`
+	Models        []ModelAggregate  `json:"-"`
+	Total         Aggregate         `json:"-"`
+	Model         *string           `json:"model"`
+	Buckets       []Bucket          `json:"buckets"`
+	Pricing       PricingProvenance `json:"pricing"`
 }
 
 // NativeMetric is one count of a Protocol's frozen native projection. Every
@@ -178,7 +178,7 @@ func (r *Reporter) Query(ctx context.Context, q Query) (result Report, err error
 	if err = ctx.Err(); err != nil {
 		return Report{}, err
 	}
-	budget := readBudget{limits: r.limits, identities: map[string]string{}}
+	budget := readBudget{limits: r.limits}
 	valuation, status, charged, captureErr := pricing.Capture(ctx, r.pricingSource, budget.remainingIdentityBytes())
 	if err = ctx.Err(); err != nil {
 		return Report{}, err
@@ -234,8 +234,8 @@ func reportPricingMatch(resolution modelmatch.Resolution) PricingMatch {
 	return match
 }
 
-func pricingProvenance(status pricing.SnapshotStatus) *PricingProvenance {
-	provenance := &PricingProvenance{
+func pricingProvenance(status pricing.SnapshotStatus) PricingProvenance {
+	provenance := PricingProvenance{
 		Dataset:          "models.dev/api.json",
 		Currency:         "USD",
 		Basis:            "original_provider",
