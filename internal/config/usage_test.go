@@ -62,12 +62,44 @@ func TestUsageTimezonePresencePrecedenceAndEagerParsing(t *testing.T) {
 }
 func timezoneValue(value string) *string { return &value }
 
+func TestUsageProtocolSelection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shared.toml")
+	if err := os.WriteFile(path, []byte("surface = 'openai'\nprotocol = 'messages'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		flag, env, want string
+	}{
+		{"", "", "messages"},
+		{"", "responses", "responses"},
+		{"all", "responses", "all"},
+	} {
+		args := []string{"--config", path}
+		if tc.flag != "" {
+			args = append(args, "--protocol", tc.flag)
+		}
+		env := map[string]string{"COPILOTD_SURFACE": "anthropic"}
+		if tc.env != "" {
+			env["COPILOTD_PROTOCOL"] = tc.env
+		}
+		got, err := loadUsage(args, env)
+		if err != nil || got.Protocol != tc.want {
+			t.Errorf("%+v: got %+v, %v", tc, got, err)
+		}
+	}
+	for _, args := range [][]string{{"--surface", "openai"}, {"--protocol", "openai"}} {
+		if _, err := loadUsage(args, nil); err == nil {
+			t.Errorf("accepted %v", args)
+		}
+	}
+}
+
 func TestUsageConfigurationIsIsolatedAndPresenceAware(t *testing.T) {
 	got, err := loadUsage(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := UsageConfig{Endpoint: "http://127.0.0.1:8080", Period: "day", Surface: "all", Timeout: 15 * time.Second}
+	want := UsageConfig{Endpoint: "http://127.0.0.1:8080", Period: "day", Protocol: "all", Timeout: 15 * time.Second}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("defaults: %+v", got)
 	}

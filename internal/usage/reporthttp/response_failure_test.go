@@ -15,7 +15,7 @@ import (
 )
 
 func TestClientNon2xxBodyFailuresRetainMetadataWithoutDecoding(t *testing.T) {
-	const structured = `{"schema_version":1,"error":{"code":"DO_NOT_DECODE","message":"BODY_SECRET"}}`
+	const structured = `{"schema_version":2,"error":{"code":"DO_NOT_DECODE","message":"BODY_SECRET"}}`
 	for _, tc := range []struct {
 		name, requestID, reason string
 		body                    string
@@ -52,11 +52,11 @@ func TestClientNon2xxBodyFailuresRetainMetadataWithoutDecoding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := client.Query(context.Background(), report.Query{Timezone: "UTC"})
+			_, raw, err := client.FetchReport(context.Background(), report.Query{Timezone: "UTC"})
 			if err == nil {
 				t.Fatal("failed response accepted")
 			}
-			if len(result.JSON) != 0 {
+			if len(raw) != 0 {
 				t.Fatal("failed response returned JSON")
 			}
 			message := err.Error()

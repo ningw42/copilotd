@@ -14,14 +14,14 @@ import (
 	"github.com/ningw42/copilotd/internal/usage/report"
 )
 
-const Path = "/usage/v1/report"
+const PathV1 = "/usage/v1/report"
 const PathV2 = "/usage/v2/report"
 
 func version(r *http.Request) int {
-	if r.URL.Path == PathV2 {
-		return 2
+	if r.URL.Path == PathV1 {
+		return 1
 	}
-	return 1
+	return 2
 }
 
 const (
@@ -55,11 +55,15 @@ func Handler(query QueryFunc) http.Handler {
 			writeError(w, r, 405, "method_not_allowed", "Use GET or HEAD.")
 			return
 		}
+		if r.URL.Path == PathV1 {
+			writeError(w, r, http.StatusGone, "report_version_retired", "Usage report v1 is retired; upgrade copilotd usage to use /usage/v2/report.")
+			return
+		}
 		if query == nil {
 			writeError(w, r, 503, "usage_meter_disabled", "Usage meter is disabled on this daemon.")
 			return
 		}
-		q, err := parseQuery(r.URL.RawQuery, version(r))
+		q, err := parseQuery(r.URL.RawQuery)
 		if err != nil {
 			writeError(w, r, 400, "invalid_query", "Invalid report query parameters.")
 			return
@@ -98,7 +102,7 @@ func Handler(query QueryFunc) http.Handler {
 		writeBody(w, r, 200, body)
 	})
 }
-func parseQuery(raw string, version int) (report.Query, error) {
+func parseQuery(raw string) (report.Query, error) {
 	if len(raw) > MaxRawQueryBytes {
 		return report.Query{}, errors.New("query too long")
 	}
@@ -106,13 +110,9 @@ func parseQuery(raw string, version int) (report.Query, error) {
 	if err != nil {
 		return report.Query{}, err
 	}
-	filter := "surface"
-	if version == 2 {
-		filter = "protocol"
-	}
 	for key, value := range values {
 		switch key {
-		case "period", "since", "until", "timezone", filter, "model":
+		case "period", "since", "until", "timezone", "protocol", "model":
 		default:
 			return report.Query{}, errors.New("unknown key")
 		}
@@ -123,10 +123,7 @@ func parseQuery(raw string, version int) (report.Query, error) {
 	if _, ok := values["timezone"]; !ok {
 		return report.Query{}, errors.New("timezone required")
 	}
-	q := report.Query{Period: values.Get("period"), Since: values.Get("since"), Until: values.Get("until"), Timezone: values.Get("timezone"), Surface: values.Get("surface")}
-	if version == 2 {
-		q.Protocol = cmp.Or(report.ProtocolFilter(values.Get("protocol")), report.AllProtocols)
-	}
+	q := report.Query{Period: values.Get("period"), Since: values.Get("since"), Until: values.Get("until"), Timezone: values.Get("timezone"), Protocol: cmp.Or(report.ProtocolFilter(values.Get("protocol")), report.AllProtocols)}
 	if model, ok := values["model"]; ok {
 		q.Model = &model[0]
 	}

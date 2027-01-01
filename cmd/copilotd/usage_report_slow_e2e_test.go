@@ -70,7 +70,7 @@ func seedLargeUsageReport(t *testing.T, path string) {
 		`INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage) VALUES('responses',1788220800000,'synthetic-private-row','',0,?,'buffered','{"input_tokens":1,"output_tokens":2}')`, strings.Repeat("\x01", 524288))
 }
 
-const largeReportQuery = "?timezone=UTC&since=2026-09-01&until=2026-09-02&surface=openai"
+const largeReportQuery = "?timezone=UTC&since=2026-09-01&until=2026-09-02&protocol=responses"
 
 // Configure the accepted socket before the production server can write. Only
 // these slow-client scenarios use this listener; all writes remain real TCP.
@@ -199,7 +199,7 @@ func startSlowUsageResponse(t *testing.T, h *usageMeterServeHarness, id string) 
 		t.Fatal(err)
 	}
 	started := time.Now()
-	if _, err := fmt.Fprintf(conn, "GET %s%s HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: %s\r\nConnection: close\r\n\r\n", reporthttp.Path, largeReportQuery, id); err != nil {
+	if _, err := fmt.Fprintf(conn, "GET %s%s HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: %s\r\nConnection: close\r\n\r\n", reporthttp.PathV2, largeReportQuery, id); err != nil {
 		t.Fatal(err)
 	}
 	reader := bufio.NewReader(conn)
@@ -218,7 +218,7 @@ func startSlowUsageResponse(t *testing.T, h *usageMeterServeHarness, id string) 
 
 func requestReportStatus(t *testing.T, h *usageMeterServeHarness, method, query string, status int, code string) {
 	t.Helper()
-	request, _ := http.NewRequest(method, h.baseURL+reporthttp.Path+query, nil)
+	request, _ := http.NewRequest(method, h.baseURL+reporthttp.PathV2+query, nil)
 	request.Header.Set("X-Request-Id", "report-precedence")
 	request.Header.Set("Authorization", "Bearer synthetic-do-not-log")
 	start := time.Now()
@@ -234,7 +234,7 @@ func requestReportStatus(t *testing.T, h *usageMeterServeHarness, method, query 
 	if time.Since(start) > time.Second {
 		t.Fatal("report admission/validation queued instead of returning promptly")
 	}
-	if code == "usage_unavailable" && string(body) != `{"schema_version":1,"error":{"code":"usage_unavailable","message":"Usage data is unavailable on this daemon."}}` {
+	if code == "usage_unavailable" && string(body) != `{"schema_version":2,"error":{"code":"usage_unavailable","message":"Usage data is unavailable on this daemon."}}` {
 		t.Fatalf("storage error was not generic and path-free: %s", body)
 	}
 	if response.Header.Get("X-Request-Id") != "report-precedence" || response.Header.Get("Cache-Control") != "no-store" || response.Header.Get("X-Content-Type-Options") != "nosniff" || response.Header.Get("Content-Type") != "application/json" || response.Header.Get("Access-Control-Allow-Origin") != "" {
@@ -341,7 +341,7 @@ func TestUsageGracefulDrainFinishesReportAndInferenceBeforeWriterCutoff(t *testi
 	model := "live-openai"
 	q.Model = &model
 	persisted, err := report.New(sqlitestore.NewReader(h.cfg.UsageDBPath), reporttest.EmptyPrices(t)).Query(context.Background(), q)
-	if err != nil || persisted.OpenAI.Total.Turns != 1 || *persisted.OpenAI.Total.Usage["input_tokens"].Sum != 8012 {
+	if err != nil || persisted.Total.Turns != 1 || *persisted.Total.Usage.Input.Sum != 8012 {
 		t.Fatalf("drain completion was not admitted and finalized: %+v %v", persisted, err)
 	}
 }
@@ -379,7 +379,7 @@ func TestUsageForcedDrainCancelsRealSQLiteReadAndInference(t *testing.T) {
 	}
 	reportDone := make(chan reportResult, 1)
 	go func() {
-		request, _ := http.NewRequest("GET", h.baseURL+reporthttp.Path+largeReportQuery, nil)
+		request, _ := http.NewRequest("GET", h.baseURL+reporthttp.PathV2+largeReportQuery, nil)
 		request.Header.Set("X-Request-Id", "forced-real-sqlite-read")
 		response, err := (&http.Client{Timeout: 4 * time.Second}).Do(request)
 		if err != nil {
@@ -501,7 +501,7 @@ func TestUsageSlowTCPReportsHoldSlotsReleaseSQLiteAndDoNotDeadlineSSE(t *testing
 	requestReportStatus(t, h, "GET", largeReportQuery, 429, "report_busy")
 	for _, id := range []string{"slow-report-one", "slow-report-two"} {
 		line := logs.await(t, "msg=access", "request_id="+id)
-		for _, required := range []string{"component=internal/server", "inbound=/usage/v1/report", "status=200", "level=INFO"} {
+		for _, required := range []string{"component=internal/server", "inbound=/usage/v2/report", "status=200", "level=INFO"} {
 			if !strings.Contains(line, required) {
 				t.Fatalf("access metadata: %s", line)
 			}
@@ -523,8 +523,8 @@ func TestUsageSlowTCPReportsHoldSlotsReleaseSQLiteAndDoNotDeadlineSSE(t *testing
 	}
 	assertCleanUsageReport(t, h.stopClean(t))
 	for _, forbidden := range []string{h.cfg.UsageDBPath, "synthetic-do-not-log", "synthetic-private-row", "since=", "timezone=", "model=", "SELECT", "input_tokens", "\\u0001"} {
-		for _, line := range phase4LogLinesContaining(logs.String(), "msg=access", "inbound=/usage/v1/report") {
-			if strings.Contains(line, forbidden) || strings.Contains(line, "surface=") {
+		for _, line := range phase4LogLinesContaining(logs.String(), "msg=access", "inbound=/usage/v2/report") {
+			if strings.Contains(line, forbidden) || strings.Contains(line, "protocol=") {
 				t.Fatalf("report access leaked %q: %s", forbidden, line)
 			}
 		}

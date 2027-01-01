@@ -53,7 +53,7 @@ func TestUsageDaemonErrorsStayBoundedEscapedAndOffStdout(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("X-Request-Id", "id-\u202e"+strings.Repeat("r", 4096)+"ID-END")
 		w.WriteHeader(503)
-		_ = json.NewEncoder(w).Encode(map[string]any{"schema_version": 1, "error": map[string]string{"code": "usage_unavailable\x1b", "message": "bad\n\x1b[31m\u202e" + strings.Repeat("m", 4096) + "MESSAGE-END"}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"schema_version": 2, "error": map[string]string{"code": "usage_unavailable\x1b", "message": "bad\n\x1b[31m\u202e" + strings.Repeat("m", 4096) + "MESSAGE-END"}})
 	}))
 	defer server.Close()
 	for _, view := range [][]string{nil, {"--details"}, {"--json"}, {"--details", "--json"}} {
@@ -78,7 +78,7 @@ func TestUsageOutputFailuresExitOneIncludingFinalJSONNewline(t *testing.T) {
 	h := startUsageMeterServeHarness(t, "http://127.0.0.1:1", discardLogger(t), nil, nil)
 	// Freeze the daemon bytes at the owned HTTP seam to identify the exact final
 	// newline boundary independently of the command's chosen write strategy.
-	response, err := http.Get(h.baseURL + "/usage/v1/report?timezone=UTC&since=2026-09-01&until=2026-09-02")
+	response, err := http.Get(h.baseURL + "/usage/v2/report?timezone=UTC&since=2026-09-01&until=2026-09-02")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestUsageExactModelConfigurationThroughProductionListener(t *testing.T) {
 	historyPath := filepath.Join(t.TempDir(), "usage", "usage.db")
 	seedUsageHistory(t, historyPath, history...)
 	h := startUsageMeterServeHarness(t, "http://127.0.0.1:1", discardLogger(t), func(cfg *config.ServeConfig) { cfg.UsageDBPath = historyPath }, nil)
-	response, err := http.Get(h.baseURL + "/usage/v1/report?timezone=UTC&since=2026-09-01&until=2026-09-02")
+	response, err := http.Get(h.baseURL + "/usage/v2/report?timezone=UTC&since=2026-09-01&until=2026-09-02")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func TestUsageExactModelConfigurationThroughProductionListener(t *testing.T) {
 	if err := os.WriteFile(path, []byte("timezone = 'UTC'\nsince = '2026-09-01'\nuntil = '2026-09-02'\nmodel = 'Model'\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, surface := range []string{"anthropic", "openai", "all"} {
+	for _, protocol := range []string{"messages", "responses", "all"} {
 		for _, tc := range []struct {
 			model string
 			text  string
@@ -172,85 +172,71 @@ func TestUsageExactModelConfigurationThroughProductionListener(t *testing.T) {
 			{"requested-only", "", []string{"--model", "requested-only"}, nil}, {"MODEL", "", []string{"--model", "MODEL"}, nil},
 		} {
 			for _, view := range [][]string{nil, {"--details"}, {"--json"}, {"--details", "--json"}} {
-				args := append([]string{"usage", "--endpoint", h.baseURL, "--config", path, "--surface", surface}, tc.flags...)
+				args := append([]string{"usage", "--endpoint", h.baseURL, "--config", path, "--protocol", protocol}, tc.flags...)
 				args = append(args, view...)
 				lookup := func(key string) (string, bool) { v, ok := tc.env[key]; return v, ok }
 				var stdout, stderr bytes.Buffer
 				if code := run(args, lookup, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
-					t.Fatalf("%s/%q exit=%d stderr=%s", surface, tc.model, code, stderr.String())
+					t.Fatalf("%s/%q exit=%d stderr=%s", protocol, tc.model, code, stderr.String())
 				}
 				text := stdout.String()
 				if len(view) > 0 && view[len(view)-1] == "--json" {
-					var r report.Report
-					if err := json.Unmarshal(stdout.Bytes(), &r); err != nil {
-						t.Fatal(err)
-					}
-					if r.Model == nil || *r.Model != tc.model || r.Surface != surface {
+					r := usageExecutableReport(t, text)
+					if r.Model == nil || *r.Model != tc.model || string(r.Protocol) != protocol {
 						t.Fatalf("effective metadata: %+v", r)
 					}
-					for _, native := range []struct {
-						name  string
-						s     *report.Section
-						input int64
-					}{{"anthropic", r.Anthropic, 12}, {"openai", r.OpenAI, 8012}} {
-						if surface != "all" && surface != native.name {
-							if native.s != nil {
-								t.Fatal("unselected JSON section")
+					if tc.text == "" {
+						if r.Total.Turns != 0 || len(r.Rows) != 0 {
+							t.Fatal("unknown filter is not empty")
+						}
+						continue
+					}
+					if len(r.Rows) != 1 || r.Rows[0].Model != tc.model {
+						t.Fatal(r.Rows)
+					}
+					for p, want := range map[usage.Protocol]map[string]int64{
+						"messages":  {"input_tokens": 12, "thinking_tokens": 4, "ephemeral_5m_input_tokens": 750, "ephemeral_1h_input_tokens": 1250},
+						"responses": {"input_tokens": 8012, "reasoning_tokens": 4, "total_tokens": 8021},
+					} {
+						n := r.Total.ByProtocol[p]
+						if protocol != "all" && string(p) != protocol {
+							if n != nil {
+								t.Fatal("unselected protocol")
 							}
 							continue
 						}
-						if native.s == nil {
-							t.Fatal("selected JSON section missing")
-						}
-						if tc.model == "requested-only" || tc.model == "MODEL" {
-							if native.s.Total.Turns != 0 || len(native.s.Rows) != 0 {
-								t.Fatal("unknown filter is not empty")
-							}
-							continue
-						}
-						if len(native.s.Rows) != 1 || native.s.Rows[0].Model != tc.model || *native.s.Total.Usage["input_tokens"].Sum != native.input {
-							t.Fatalf("filtered native JSON: %+v", native.s)
-						}
-						if native.name == "anthropic" {
-							if *native.s.Total.Usage["thinking_tokens"].Sum != 4 || *native.s.Total.Usage["ephemeral_5m_input_tokens"].Sum != 750 || *native.s.Total.Usage["ephemeral_1h_input_tokens"].Sum != 1250 {
-								t.Fatal("Anthropic secondary JSON")
-							}
-						} else {
-							if *native.s.Total.Usage["reasoning_tokens"].Sum != 4 || *native.s.Total.Usage["total_tokens"].Sum != 8021 {
-								t.Fatal("OpenAI secondary JSON")
+						for key, v := range want {
+							if n == nil || n.Usage[key].Sum == nil || *n.Usage[key].Sum != v {
+								t.Fatalf("%s %s: %+v", p, key, n)
 							}
 						}
 					}
 					continue
 				}
 				if tc.model == "requested-only" || tc.model == "MODEL" {
-					want := 1
-					if surface == "all" {
-						want = 2
-					}
-					if strings.Count(text, "No stored Turns in the selected range.") != want {
+					if strings.Count(text, "No stored Turns in the selected range.") != 1 {
 						t.Fatal(text)
 					}
 				} else {
 					if !strings.Contains(text, tc.text) || strings.Contains(text, "No stored Turns") {
 						t.Fatal(text)
 					}
-					if surface != "anthropic" && !strings.Contains(text, "8,012") {
+					if protocol != "messages" && !strings.Contains(text, "8,012") {
 						t.Fatal(text)
 					}
-					if surface != "openai" && !strings.Contains(text, "Uncached input") {
+					if len(view) > 0 && protocol != "responses" && !strings.Contains(text, "Uncached input") {
 						t.Fatal(text)
 					}
 					if len(view) > 0 {
-						if surface != "openai" && (!strings.Contains(text, "Thinking") || !strings.Contains(text, "750") || !strings.Contains(text, "1,250")) {
+						if protocol != "responses" && (!strings.Contains(text, "Thinking") || !strings.Contains(text, "750") || !strings.Contains(text, "1,250")) {
 							t.Fatal(text)
 						}
-						if surface != "anthropic" && (!strings.Contains(text, "Reasoning") || !strings.Contains(text, "8,021")) {
+						if protocol != "messages" && (!strings.Contains(text, "Reasoning") || !strings.Contains(text, "8,021")) {
 							t.Fatal(text)
 						}
 					}
 				}
-				if (surface == "openai" && strings.Contains(text, " Anthropic \n")) || (surface == "anthropic" && strings.Contains(text, " OpenAI \n")) {
+				if (protocol == "responses" && strings.Contains(text, "Messages native counts")) || (protocol == "messages" && strings.Contains(text, "Responses native counts")) {
 					t.Fatal("unselected section")
 				}
 			}

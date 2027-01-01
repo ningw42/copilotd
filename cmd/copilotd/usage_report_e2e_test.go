@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ningw42/copilotd/internal/config"
+	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/report"
 	"github.com/ningw42/copilotd/internal/usage/reporthttp"
 )
@@ -40,20 +42,20 @@ func TestAnthropicAndCombinedUsageCommandThroughProductionListener(t *testing.T)
 	now := time.Now().UTC()
 	since, until := now.Format(time.DateOnly), now.AddDate(0, 0, 1).Format(time.DateOnly)
 	base := []string{"usage", "--endpoint", h.baseURL, "--timezone", "UTC", "--since", since, "--until", until}
-	invoke := func(surface string) string {
+	invoke := func(protocol string) string {
 		t.Helper()
 		args := append([]string{}, base...)
-		if surface != "" {
-			args = append(args, "--surface", surface)
+		if protocol != "" {
+			args = append(args, "--protocol", protocol)
 		}
 		var stdout, stderr bytes.Buffer
 		if code := run(args, noEnv(), &stdout, &stderr); code != 0 || stderr.Len() != 0 {
-			t.Fatalf("surface=%q exit=%d stderr=%s", surface, code, stderr.String())
+			t.Fatalf("protocol=%q exit=%d stderr=%s", protocol, code, stderr.String())
 		}
 		return stdout.String()
 	}
 	empty := invoke("")
-	if strings.Count(empty, "No stored Turns in the selected range.") != 2 || !strings.Contains(empty, " Anthropic \n") || !strings.Contains(empty, " OpenAI \n") {
+	if strings.Count(empty, "No stored Turns in the selected range.") != 1 || strings.Count(empty, "╭") != 1 {
 		t.Fatalf("selected empty sections: %s", empty)
 	}
 	for _, path := range []string{"/anthropic/v1/messages", "/openai/v1/responses"} {
@@ -74,12 +76,12 @@ func TestAnthropicAndCombinedUsageCommandThroughProductionListener(t *testing.T)
 	deadline := time.Now().Add(4 * time.Second)
 	for {
 		// Normal asynchronous persistence, never a reporter-triggered flush.
-		result, err := client.Query(context.Background(), report.Query{Timezone: "UTC", Since: since, Until: until})
+		result, _, err := client.FetchReport(context.Background(), report.Query{Timezone: "UTC", Since: since, Until: until})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result.Report.Anthropic.Total.Turns == 1 && result.Report.OpenAI.Total.Turns == 1 {
-			if *result.Report.Anthropic.Total.Usage["ephemeral_5m_input_tokens"].Sum != 750 || *result.Report.Anthropic.Total.Usage["ephemeral_1h_input_tokens"].Sum != 1250 || *result.Report.Anthropic.Total.Usage["thinking_tokens"].Sum != 4 {
+		if result.Total.Turns == 2 && len(result.Total.ByProtocol) == 2 {
+			if *result.Total.ByProtocol["messages"].Usage["ephemeral_5m_input_tokens"].Sum != 750 || *result.Total.ByProtocol["messages"].Usage["ephemeral_1h_input_tokens"].Sum != 1250 || *result.Total.ByProtocol["messages"].Usage["thinking_tokens"].Sum != 4 {
 				t.Fatal("secondary native metrics lost in HTTP")
 			}
 			break
@@ -89,35 +91,22 @@ func TestAnthropicAndCombinedUsageCommandThroughProductionListener(t *testing.T)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	for _, surface := range []string{"anthropic", "openai", "all", ""} {
-		text := invoke(surface)
+	for _, protocol := range []string{"messages", "responses", "all", ""} {
+		text := invoke(protocol)
 		if strings.Contains(text, "requested-alias") || strings.Contains(text, "No stored Turns") {
 			t.Fatalf("invented identity/empty data: %s", text)
 		}
-		if surface != "openai" {
-			for _, want := range []string{" Anthropic \n", "Uncached input", "Cache create", "claude-reported", "2,000", "6,000"} {
+		if strings.Count(text, "╭") != 1 || !strings.Contains(text, "Cache write") || !strings.Contains(text, "8,012") || strings.Contains(text, "claude-reported") != (protocol != "responses") || strings.Contains(text, "openai-reported") != (protocol != "messages") {
+			t.Fatal(text)
+		}
+		if protocol == "" || protocol == "all" {
+			for _, want := range []string{"16,024", "4,000", "12,000"} {
 				if !strings.Contains(text, want) {
-					t.Errorf("missing %q: %s", want, text)
+					t.Fatal(text)
 				}
 			}
-		} else if strings.Contains(text, " Anthropic \n") {
-			t.Fatal("unselected Anthropic section")
 		}
-		if surface != "anthropic" {
-			for _, want := range []string{" OpenAI \n", "Cache write", "openai-reported", "8,012"} {
-				if !strings.Contains(text, want) {
-					t.Errorf("missing %q: %s", want, text)
-				}
-			}
-		} else if strings.Contains(text, " OpenAI \n") || strings.Contains(text, "8,012") {
-			t.Fatal("unselected OpenAI or synthesized Anthropic input")
-		}
-		if surface == "" || surface == "all" {
-			if strings.Index(text, " Anthropic \n") > strings.Index(text, " OpenAI \n") {
-				t.Fatalf("native section order: %s", text)
-			}
-			assertTextExcludes(t, text, `├─ "`, `└─ "`, "Model totals", "Section total", "│ Range")
-		}
+		assertTextExcludes(t, text, "Uncached input", "Reasoning", "Thinking")
 	}
 }
 
@@ -136,9 +125,9 @@ func TestDailyOpenAIUsageCommandThroughProductionListener(t *testing.T) {
 	now := time.Now().UTC()
 	since := now.Format(time.DateOnly)
 	until := now.AddDate(0, 0, 1).Format(time.DateOnly)
-	query := "?surface=openai&period=day&timezone=UTC&since=" + since + "&until=" + until
+	query := "?protocol=responses&period=day&timezone=UTC&since=" + since + "&until=" + until
 	for _, key := range []string{"", "wrong", testAPIKey} {
-		request, _ := http.NewRequest("GET", h.baseURL+"/usage/v1/report"+query, nil)
+		request, _ := http.NewRequest("GET", h.baseURL+"/usage/v2/report"+query, nil)
 		request.Header.Set("X-Request-Id", "report-access")
 		if key != "" {
 			request.Header.Set("Authorization", "Bearer "+key)
@@ -173,7 +162,7 @@ func TestDailyOpenAIUsageCommandThroughProductionListener(t *testing.T) {
 	if response.StatusCode != 200 {
 		t.Fatalf("inference: %d", response.StatusCode)
 	}
-	args := []string{"usage", "--endpoint", h.baseURL, "--surface", "openai", "--timezone", "UTC", "--since", since, "--until", until}
+	args := []string{"usage", "--endpoint", h.baseURL, "--protocol", "responses", "--timezone", "UTC", "--since", since, "--until", until}
 	deadline := time.Now().Add(4 * time.Second)
 	for {
 		var out, stderr bytes.Buffer
@@ -194,17 +183,47 @@ func TestDailyOpenAIUsageCommandThroughProductionListener(t *testing.T) {
 		t.Fatalf("report access count=%d", len(access))
 	}
 	for _, line := range access {
-		if !strings.Contains(line, "level=INFO") || !strings.Contains(line, "inbound=/usage/v1/report") ||
-			strings.Contains(line, "surface=") || strings.Contains(line, "timezone=") || strings.Contains(line, "hook_overruns=") {
+		if !strings.Contains(line, "level=INFO") || !strings.Contains(line, "inbound=/usage/v2/report") ||
+			strings.Contains(line, "protocol=") || strings.Contains(line, "timezone=") || strings.Contains(line, "hook_overruns=") {
 			t.Fatalf("report access scope: %s", line)
 		}
+	}
+}
+
+func TestUsageRetiresV1AndRejectsSurfaceFlag(t *testing.T) {
+	h := startUsageMeterServeHarness(t, "http://127.0.0.1:1", discardLogger(t), nil, nil)
+	for _, method := range []string{"GET", "HEAD"} {
+		request, _ := http.NewRequest(method, h.baseURL+"/usage/v1/report?surface=openai&timezone=UTC", nil)
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil || response.StatusCode != http.StatusGone || method == "HEAD" && len(body) != 0 {
+			t.Fatalf("%s: %d %q %v", method, response.StatusCode, body, err)
+		}
+		if method == "GET" {
+			var legacy struct {
+				SchemaVersion int                            `json:"schema_version"`
+				Error         struct{ Code, Message string } `json:"error"`
+			}
+			if err := json.Unmarshal(body, &legacy); err != nil || legacy.SchemaVersion != 1 || legacy.Error.Code != "report_version_retired" || !strings.Contains(legacy.Error.Message, "upgrade") || !strings.Contains(legacy.Error.Message, "/usage/v2/report") {
+				t.Fatalf("legacy error: %s, %v", body, err)
+			}
+		}
+	}
+	var out, stderr bytes.Buffer
+	args := []string{"usage", "--surface", "openai", "--endpoint", h.baseURL, "--timezone", "UTC"}
+	if code := run(args, noEnv(), &out, &stderr); code != 1 || out.Len() != 0 || !strings.Contains(stderr.String(), "surface") || !strings.Contains(stderr.String(), "unknown") {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out.String(), stderr.String())
 	}
 }
 
 func TestDisabledReportDoesNotOpenHistoryOrValidateTimezone(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "absent", "usage.db")
 	h := startUsageMeterServeHarness(t, "http://127.0.0.1:1", discardLogger(t), func(cfg *config.ServeConfig) { cfg.ShimUsageMeterEnabled = false; cfg.UsageDBPath = path }, nil)
-	response, err := http.Get(h.baseURL + "/usage/v1/report?timezone=%xx")
+	response, err := http.Get(h.baseURL + "/usage/v2/report?timezone=%xx")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,9 +238,34 @@ func TestDisabledReportDoesNotOpenHistoryOrValidateTimezone(t *testing.T) {
 		t.Fatalf("disabled report touched database path: %v", err)
 	}
 	var out, stderr bytes.Buffer
-	args := []string{"usage", "--endpoint", h.baseURL, "--surface", "openai", "--timezone", "UTC", "--since", "2026-09-01", "--until", "2026-09-02"}
+	args := []string{"usage", "--endpoint", h.baseURL, "--protocol", "responses", "--timezone", "UTC", "--since", "2026-09-01", "--until", "2026-09-02"}
 	if code := run(args, noEnv(), &out, &stderr); code != 1 || out.Len() != 0 || !strings.Contains(stderr.String(), "usage_meter_disabled") {
 		t.Fatalf("disabled command: %d stdout=%s stderr=%s", code, out.String(), stderr.String())
+	}
+}
+
+func TestUsageReportGroupsByRequestedMidnight(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private", "usage.db")
+	turn := func(at time.Time, input int64) usage.Turn {
+		return usage.Turn{At: at, Model: "boundary", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: input, OutputTokens: 1}}
+	}
+	midnight := time.Date(2026, 9, 1, 22, 0, 0, 0, time.UTC) // September 2 in Berlin
+	seedUsageHistory(t, path, turn(midnight.Add(-time.Millisecond), 7), turn(midnight, 11))
+	h := startUsageMeterServeHarness(t, "http://127.0.0.1:1", discardLogger(t), func(cfg *config.ServeConfig) { cfg.UsageDBPath = path }, nil)
+	q := report.Query{Timezone: "Europe/Berlin", Since: "2026-09-01", Until: "2026-09-03"}
+	r := waitForUsageReport(t, h.baseURL, q, func(r report.Report) bool { return r.Total.Turns == 2 })
+	if len(r.Rows) != 2 || len(r.Buckets) != 2 || !r.Buckets[1].RangeStart.Equal(midnight) {
+		t.Fatal(r.Buckets)
+	}
+	for i, want := range []int64{7, 11} {
+		if r.Rows[i].BucketStart != r.Buckets[i].StartDate || *r.Rows[i].Usage.Input.Sum != want || *r.Buckets[i].Total.Usage.Input.Sum != want {
+			t.Fatalf("bucket %d: %+v", i, r.Buckets[i])
+		}
+	}
+	var out, stderr bytes.Buffer
+	args := []string{"usage", "--endpoint", h.baseURL, "--timezone", q.Timezone, "--since", q.Since, "--until", q.Until}
+	if code := run(args, noEnv(), &out, &stderr); code != 0 || !strings.Contains(out.String(), "│ 2026-09-01 ") || !strings.Contains(out.String(), "│ 2026-09-02 ") || strings.Count(out.String(), "│ boundary ") != 2 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out.String(), stderr.String())
 	}
 }
 
@@ -249,7 +293,7 @@ func TestUsageCalendarConfigurationThroughProductionListener(t *testing.T) {
 		lookup := func(key string) (string, bool) { value, ok := tc.env[key]; return value, ok }
 		var stdout, stderr bytes.Buffer
 		code := run(args, lookup, &stdout, &stderr)
-		if code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), "Timezone: "+tc.zone) || !strings.Contains(stdout.String(), "Period: "+tc.period) || !strings.Contains(stdout.String(), "Range: 2020-12-31 to 2021-01-05 (exclusive)") || strings.Count(stdout.String(), "No stored Turns in the selected range.") != 2 {
+		if code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), "Timezone: "+tc.zone) || !strings.Contains(stdout.String(), "Period: "+tc.period) || !strings.Contains(stdout.String(), "Range: 2020-12-31 to 2021-01-05 (exclusive)") || strings.Count(stdout.String(), "No stored Turns in the selected range.") != 1 {
 			t.Fatalf("calendar configuration %s/%s: exit=%d stdout=%s stderr=%s", tc.zone, tc.period, code, stdout.String(), stderr.String())
 		}
 	}
@@ -257,7 +301,7 @@ func TestUsageCalendarConfigurationThroughProductionListener(t *testing.T) {
 
 func TestUsageHelpDescribesNativeSelectionAndPresentation(t *testing.T) {
 	help := runSuccessfully(t, "usage", "--help")
-	for _, want := range []string{"Anthropic and OpenAI Turns", "native Surface selection: all, anthropic, openai", "day, week, month, year", "current month's first day", "next month's first day", "representative Windows CLDR mapping", "exact territory then 001", "dynamic-timezone API failure", "empty/custom/unmapped key", "disabled DST", "missing default", "unloadable mapping requires explicit", "exact non-empty UTF-8 Reported model", "secondary native tables and Pricing-model resolutions", "original validated JSON plus newline"} {
+	for _, want := range []string{"Turns by period and Reported model", "Protocol selection: all, messages, responses", "day, week, month, year", "current month's first day", "next month's first day", "representative Windows CLDR mapping", "exact territory then 001", "dynamic-timezone API failure", "empty/custom/unmapped key", "disabled DST", "missing default", "unloadable mapping requires explicit", "exact non-empty UTF-8 Reported model", "Protocol and Transport mix, native counts and Pricing model resolutions", "original validated JSON plus newline"} {
 		if !strings.Contains(help, want) {
 			t.Errorf("missing %q in usage help: %s", want, help)
 		}

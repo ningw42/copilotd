@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -230,12 +229,12 @@ func assertOpenAICostEventually(t *testing.T, endpoint string, wantTurns int64, 
 		Timezone: "UTC",
 		Since:    now.AddDate(0, 0, -1).Format(time.DateOnly),
 		Until:    now.AddDate(0, 0, 2).Format(time.DateOnly),
-		Surface:  "openai",
+		Protocol: "responses",
 	}
 	got := waitForUsageReport(t, endpoint, query, func(got report.Report) bool {
-		return got.OpenAI != nil && got.OpenAI.Total.Turns == wantTurns
+		return got.Total.Turns == wantTurns
 	})
-	cost := got.OpenAI.Total.Cost
+	cost := got.Total.Cost
 	if cost.Amount == nil || cost.Amount.String() != wantAmount || cost.PricedTurns != wantTurns || cost.Unpriced != (report.UnpricedCoverage{}) {
 		t.Fatalf("OpenAI service-tier cost = %+v, want %d priced Turns and amount %s", cost, wantTurns, wantAmount)
 	}
@@ -243,14 +242,11 @@ func assertOpenAICostEventually(t *testing.T, endpoint string, wantTurns int64, 
 	binary := usageAcceptanceBinary(t)
 	output := usageExec(t, binary, nil, 0,
 		"usage", "--endpoint", endpoint, "--timezone", "UTC", "--since", query.Since,
-		"--until", query.Until, "--surface", "openai", "--json",
+		"--until", query.Until, "--protocol", "responses", "--json",
 	)
-	var wire usageCostExecutableWire
-	if err := json.Unmarshal([]byte(output), &wire); err != nil {
-		t.Fatal(err)
-	}
-	if wire.OpenAI.Total.Turns != strconv.FormatInt(wantTurns, 10) || wire.OpenAI.Total.Cost.Amount == nil || *wire.OpenAI.Total.Cost.Amount != wantAmount || wire.OpenAI.Total.Cost.PricedTurns != strconv.FormatInt(wantTurns, 10) {
-		t.Fatalf("actual CLI service-tier total = %+v, want %d priced Turns and amount %s", wire.OpenAI.Total, wantTurns, wantAmount)
+	wire := usageExecutableReport(t, output)
+	if wire.Total.Turns != wantTurns || wire.Total.Cost.Amount == nil || *wire.Total.Cost.Amount != wantAmount || wire.Total.Cost.PricedTurns != strconv.FormatInt(wantTurns, 10) {
+		t.Fatalf("actual CLI service-tier total = %+v, want %d priced Turns and amount %s", wire.Total, wantTurns, wantAmount)
 	}
 }
 

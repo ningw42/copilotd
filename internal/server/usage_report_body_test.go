@@ -22,6 +22,12 @@ import (
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
+type reportBodyWire struct {
+	report.Report
+	Rows, Models []report.ModelAggregate
+	Total        report.Aggregate
+}
+
 // reportBodyFixtureWatchdog bounds test setup and phase coordination that is
 // not itself a latency contract. Keep it wider than the route's real five-second
 // deadline so transient hosted-runner I/O does not fail the fixture first.
@@ -188,7 +194,7 @@ func TestUsageIncompleteRequestBodiesReleaseReportSlotsWithinWriteBudget(t *test
 			}
 			// Legal, small enough not to exhaust TCP buffers, but larger than
 			// net/http's response buffer: Write must flush while holding its slot.
-			store.Record(usage.Turn{At: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), Model: strings.Repeat("m", 4096), Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2}})
+			store.Record(usage.Turn{At: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), Model: strings.Repeat("m", 3072), Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2}})
 			closeReportBodyFixtureStore(t, store)
 			reader := report.New(sqlitestore.NewReader(path), reporttest.EmptyPrices(t))
 			completed := make(chan struct{}, 2)
@@ -208,23 +214,22 @@ func TestUsageIncompleteRequestBodiesReleaseReportSlotsWithinWriteBudget(t *test
 			transport := http.DefaultTransport.(*http.Transport).Clone()
 			client := &http.Client{Transport: transport, Timeout: reportBodyFixtureWatchdog}
 			t.Cleanup(client.CloseIdleConnections)
-			target := reporthttp.Path + "?timezone=UTC&since=2026-09-01&until=2026-09-02&surface=openai"
-			attackTarget := target + "&model=" + strings.Repeat("m", 4096)
+			target := reporthttp.PathV2 + "?timezone=UTC&since=2026-09-01&until=2026-09-02&protocol=responses"
+			attackTarget := target + "&model=" + strings.Repeat("m", 3072)
 			original, body := reportBodyControl(t, addr, "GET", attackTarget, 200)
 			<-completed
-			var control report.Report
+			var control reportBodyWire
 			if err := json.Unmarshal(body, &control); err != nil {
 				t.Fatal(err)
 			}
-			if len(body) < 8192 || len(body) > 16384 || control.SchemaVersion != 1 || control.Surface != "openai" || control.Anthropic != nil || control.Model == nil || *control.Model != strings.Repeat("m", 4096) || control.OpenAI == nil {
+			if len(body) < 8192 || len(body) > 16384 || control.SchemaVersion != 2 || control.Protocol != "responses" || control.Model == nil || *control.Model != strings.Repeat("m", 3072) {
 				t.Fatalf("materializable native report: bytes=%d", len(body))
 			}
-			section := control.OpenAI
-			if len(section.Rows) != 1 || len(section.Models) != 1 {
-				t.Fatalf("native rows=%d models=%d", len(section.Rows), len(section.Models))
+			if len(control.Rows) != 1 || len(control.Models) != 1 {
+				t.Fatalf("native rows=%d models=%d", len(control.Rows), len(control.Models))
 			}
-			for _, total := range []report.Total{section.Rows[0].Total, section.Models[0].Total, section.Total} {
-				if total.Turns != 1 || total.Usage["input_tokens"].Sum == nil || *total.Usage["input_tokens"].Sum != 1 || total.Usage["output_tokens"].Sum == nil || *total.Usage["output_tokens"].Sum != 2 || total.Usage["total_tokens"].Sum != nil {
+			for _, total := range []report.Aggregate{control.Rows[0].Aggregate, control.Models[0].Aggregate, control.Total} {
+				if total.Turns != 1 || total.Usage.Input.Sum == nil || *total.Usage.Input.Sum != 1 || total.Usage.Output.Sum == nil || *total.Usage.Output.Sum != 2 || total.ByProtocol["responses"].Usage["total_tokens"].Sum != nil {
 					t.Fatalf("control native counts: %+v", total)
 				}
 			}
@@ -337,7 +342,7 @@ func TestReportIncompleteBodiesBoundFinalFlushAndRecovery(t *testing.T) {
 			// Establish the usual response contract separately from the incomplete
 			// body. Both use the same production handler and recovery chain;
 			// ordered cases control only the public ResponseWriter boundary.
-			target := reporthttp.Path + "?" + tc.query + "&since=2026-09-01&until=2026-09-02"
+			target := reporthttp.PathV2 + "?" + tc.query + "&since=2026-09-01&until=2026-09-02"
 			original, controlBody := reportBodyControl(t, addr, tc.method, target, tc.status)
 			switch tc.status {
 			case 200:
@@ -347,14 +352,13 @@ func TestReportIncompleteBodiesBoundFinalFlushAndRecovery(t *testing.T) {
 					}
 					break
 				}
-				var control report.Report
-				if err := json.Unmarshal(controlBody, &control); err != nil || control.SchemaVersion != 1 || control.Surface != "all" || control.Anthropic == nil || control.OpenAI == nil {
+				var control reportBodyWire
+				if err := json.Unmarshal(controlBody, &control); err != nil || control.SchemaVersion != 2 || control.Protocol != "all" {
 					t.Fatalf("empty native control report: %s error=%v", controlBody, err)
 				}
-				for _, section := range []*report.Section{control.Anthropic, control.OpenAI} {
-					if len(section.Rows) != 0 || len(section.Models) != 0 || section.Total.Turns != 0 || section.Total.Usage["input_tokens"].Sum == nil || *section.Total.Usage["input_tokens"].Sum != 0 || section.Total.Usage["output_tokens"].Sum == nil || *section.Total.Usage["output_tokens"].Sum != 0 {
-						t.Fatalf("control invented native usage: %+v", section)
-					}
+
+				if len(control.Rows) != 0 || len(control.Models) != 0 || control.Total.Turns != 0 || control.Total.Usage.Input.Sum == nil || *control.Total.Usage.Input.Sum != 0 || control.Total.Usage.Output.Sum == nil || *control.Total.Usage.Output.Sum != 0 {
+					t.Fatalf("control invented native usage: %+v", control)
 				}
 			case 500:
 				if string(controlBody) != "internal server error" {
@@ -366,10 +370,10 @@ func TestReportIncompleteBodiesBoundFinalFlushAndRecovery(t *testing.T) {
 					Version int                            `json:"schema_version"`
 					Error   struct{ Code, Message string } `json:"error"`
 				}
-				if err := json.Unmarshal(controlBody, &control); err != nil || control.Version != 1 || control.Error.Code != wantCode || control.Error.Message == "" {
+				if err := json.Unmarshal(controlBody, &control); err != nil || control.Version != 2 || control.Error.Code != wantCode || control.Error.Message == "" {
 					t.Fatalf("control error envelope: %s error=%v", controlBody, err)
 				}
-				if strings.HasPrefix(tc.name, "syntax") && string(controlBody) != `{"schema_version":1,"error":{"code":"invalid_query","message":"Invalid report query parameters."}}` {
+				if strings.HasPrefix(tc.name, "syntax") && string(controlBody) != `{"schema_version":2,"error":{"code":"invalid_query","message":"Invalid report query parameters."}}` {
 					t.Fatalf("syntax control: %q", controlBody)
 				}
 			}

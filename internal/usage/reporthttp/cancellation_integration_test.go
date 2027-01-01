@@ -37,7 +37,7 @@ func TestHandlerCanceledTCPRequestReturnsSafeFailure(t *testing.T) {
 			if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := fmt.Fprintf(conn, "%s %s?timezone=UTC HTTP/1.1\r\nHost: localhost\r\n\r\n", method, reporthttp.Path); err != nil {
+			if _, err := fmt.Fprintf(conn, "%s %s?timezone=UTC HTTP/1.1\r\nHost: localhost\r\n\r\n", method, reporthttp.PathV2); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -79,7 +79,7 @@ func TestHandlerCanceledTCPRequestReturnsSafeFailure(t *testing.T) {
 				}
 				return
 			}
-			const want = `{"schema_version":1,"error":{"code":"usage_unavailable","message":"Usage data is unavailable on this daemon."}}`
+			const want = `{"schema_version":2,"error":{"code":"usage_unavailable","message":"Usage data is unavailable on this daemon."}}`
 			if string(body) != want {
 				t.Fatalf("GET body = %q, want %q", body, want)
 			}

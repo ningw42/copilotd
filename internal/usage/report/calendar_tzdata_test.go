@@ -31,7 +31,7 @@ func TestQueryOperatorTimezoneData(t *testing.T) {
 		} {
 			got, err := reader.Query(context.Background(), report.Query{Timezone: tc.zone, Since: tc.since, Until: tc.until})
 			var failure *report.Error
-			if !errors.As(err, &failure) || failure.Code != tc.code || got.OpenAI != nil {
+			if !errors.As(err, &failure) || failure.Code != tc.code || got.SchemaVersion != 0 {
 				t.Fatalf("%s: %+v %v", tc.zone, got, err)
 			}
 			if tc.zone == "Test/Reversal" && !strings.Contains(err.Error(), "non-monotonic") {
@@ -46,7 +46,7 @@ func TestQueryOperatorTimezoneData(t *testing.T) {
 		r := calendarReader(t, "2024-01-01T12:00:00Z")
 		got, err := r.Query(context.Background(), report.Query{Timezone: "Test/RangeReversal", Period: "year", Since: "2024-01-02", Until: "2024-01-03"})
 		var failure *report.Error
-		if !errors.As(err, &failure) || failure.Code != report.InvalidQuery || got.OpenAI != nil {
+		if !errors.As(err, &failure) || failure.Code != report.InvalidQuery || got.SchemaVersion != 0 {
 			t.Fatalf("nominal period edge after window start must not fabricate coverage: %+v %v", got, err)
 		}
 		for _, period := range []string{"week", "month", "year"} {

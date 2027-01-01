@@ -62,7 +62,7 @@ func TestClientDoesNotRetryRefusedHTTPRequests(t *testing.T) {
 	client.http.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots}
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	_, err = client.Query(ctx, report.Query{Timezone: "UTC"})
+	_, _, err = client.FetchReport(ctx, report.Query{Timezone: "UTC"})
 	if err == nil || requests.Load() != 1 {
 		t.Fatalf("one request expected: observed=%d err=%v", requests.Load(), err)
 	}

@@ -17,44 +17,10 @@ func anthropicTurn(date, model string, counts usage.AnthropicUsage) usage.Turn {
 	return t
 }
 
-func TestQueryDistinguishesSelectedEmptyAndUnselectedNativeSections(t *testing.T) {
-	history := reporttest.History(turn("2026-09-01T00:00:00Z", "only-openai", usage.OpenAIUsage{InputTokens: 7, OutputTokens: 2}))
-	for _, surface := range []string{"anthropic", "openai", "all", ""} {
-		q := selection()
-		q.Surface = surface
-		got, err := newReporter(t, history).Query(context.Background(), q)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if surface == "openai" {
-			if got.Anthropic != nil {
-				t.Fatal("unselected Anthropic section invented")
-			}
-		} else {
-			a := got.Anthropic
-			if a == nil || a.Rows == nil || a.Models == nil || len(a.Rows) != 0 || len(a.Models) != 0 || a.Total.Turns != 0 || len(a.Total.Usage) != 7 {
-				t.Fatalf("empty section: %+v", a)
-			}
-			for name, m := range a.Total.Usage {
-				if m.ReportedTurns != 0 {
-					t.Fatalf("empty coverage: %s %+v", name, m)
-				}
-				if name == "input_tokens" || name == "output_tokens" {
-					if m.Sum == nil || *m.Sum != 0 {
-						t.Fatalf("empty required sum: %s %+v", name, m)
-					}
-				} else if m.Sum != nil {
-					t.Fatalf("invented optional zero: %s %+v", name, m)
-				}
-			}
-		}
-		if surface == "anthropic" {
-			if got.OpenAI != nil {
-				t.Fatal("unselected OpenAI section invented")
-			}
-		} else if got.OpenAI == nil || got.OpenAI.Total.Turns != 1 {
-			t.Fatalf("selected OpenAI history: %+v", got.OpenAI)
-		}
+func TestQueryDefaultsToAllProtocols(t *testing.T) {
+	got, err := newReporter(t, reporttest.History()).Query(t.Context(), report.Query{Timezone: "UTC"})
+	if err != nil || got.SchemaVersion != 2 || got.Protocol != report.AllProtocols || len(got.Total.ByProtocol) != 0 || *got.Total.Usage.Input.Sum != 0 {
+		t.Fatalf("empty default: %+v, %v", got, err)
 	}
 }
 
@@ -65,12 +31,13 @@ func TestQuerySharesRetainedModelIdentityAcrossNativeSections(t *testing.T) {
 		anthropicTurn("2026-09-02T00:00:00Z", model, usage.AnthropicUsage{InputTokens: 10}),
 		turn("2026-09-01T00:00:00Z", model, usage.OpenAIUsage{InputTokens: 8012}))
 	q := selection()
-	q.Surface = "all"
+	q.Protocol = "all"
 	got, err := newReporter(t, history).Query(context.Background(), q)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Anthropic.Total.Turns != 2 || *got.Anthropic.Total.Usage["input_tokens"].Sum != 22 || len(got.Anthropic.Rows) != 2 || got.OpenAI.Total.Turns != 1 || *got.OpenAI.Total.Usage["input_tokens"].Sum != 8012 || got.Anthropic.Models[0].Model != model || got.OpenAI.Models[0].Model != model {
+	a, o := got.Total.ByProtocol["messages"], got.Total.ByProtocol["responses"]
+	if a.Turns != 2 || *a.Usage["input_tokens"].Sum != 22 || o.Turns != 1 || *o.Usage["input_tokens"].Sum != 8012 || len(got.Rows) != 2 || len(got.Models) != 1 || got.Models[0].Model != model {
 		t.Fatal("shared exact model identity did not retain independent native groups")
 	}
 }
@@ -81,23 +48,23 @@ func TestQueryDailyAnthropicNativeCounts(t *testing.T) {
 		Ephemeral5mInputTokens: ptr(750), Ephemeral1hInputTokens: ptr(1250), ThinkingTokens: ptr(4),
 	}))
 	q := selection()
-	q.Surface = "anthropic"
+	q.Protocol = "messages"
 	got, err := newReporter(t, history).Query(context.Background(), q)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := report.Total{Turns: 1, Cost: report.Cost{Unpriced: report.UnpricedCoverage{UnknownModel: 1}}, Usage: map[string]report.Metric{
-		"input_tokens": {Sum: ptr(12), ReportedTurns: 1}, "output_tokens": {Sum: ptr(9), ReportedTurns: 1},
-		"cache_creation_input_tokens": {Sum: ptr(2000), ReportedTurns: 1}, "cache_read_input_tokens": {Sum: ptr(6000), ReportedTurns: 1},
-		"ephemeral_5m_input_tokens": {Sum: ptr(750), ReportedTurns: 1}, "ephemeral_1h_input_tokens": {Sum: ptr(1250), ReportedTurns: 1},
-		"thinking_tokens": {Sum: ptr(4), ReportedTurns: 1},
+	want := &report.NativeTotal{Turns: 1, Usage: map[string]report.Count{
+		"input_tokens": {Sum: ptr(12), CoveredTurns: 1}, "output_tokens": {Sum: ptr(9), CoveredTurns: 1},
+		"cache_creation_input_tokens": {Sum: ptr(2000), CoveredTurns: 1}, "cache_read_input_tokens": {Sum: ptr(6000), CoveredTurns: 1},
+		"ephemeral_5m_input_tokens": {Sum: ptr(750), CoveredTurns: 1}, "ephemeral_1h_input_tokens": {Sum: ptr(1250), CoveredTurns: 1},
+		"thinking_tokens": {Sum: ptr(4), CoveredTurns: 1},
 	}}
-	s := got.Anthropic
-	if got.Surface != "anthropic" || got.OpenAI != nil || s == nil || len(s.Rows) != 1 || len(s.Models) != 1 {
-		t.Fatalf("selected section: %+v", got)
+	if got.Protocol != "messages" || len(got.Rows) != 1 || len(got.Models) != 1 || got.Rows[0].BucketStart != "2026-09-01" || got.Rows[0].Model != "Claude" {
+		t.Fatal(got)
 	}
-	if s.Rows[0].BucketStart != "2026-09-01" || s.Rows[0].Model != "Claude" || s.Models[0].Model != "Claude" ||
-		!reflect.DeepEqual(s.Total, want) || !reflect.DeepEqual(s.Rows[0].Total, want) || !reflect.DeepEqual(s.Models[0].Total, want) {
-		t.Fatalf("native counts must stay independent, not normalized: %+v", s)
+	for _, a := range []report.Aggregate{got.Total, got.Rows[0].Aggregate, got.Models[0].Aggregate, got.Buckets[0].Total} {
+		if len(a.ByProtocol) != 1 || !reflect.DeepEqual(a.ByProtocol["messages"], want) || *a.Usage.Input.Sum != 8012 {
+			t.Fatalf("native counts: %+v", a)
+		}
 	}
 }

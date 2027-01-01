@@ -75,7 +75,7 @@ func (d *wireDecoder) unified(root object, r *report.Report, periods map[string]
 }
 
 func (d *wireDecoder) modelAggregate(o object, r *report.Report) report.ModelAggregate {
-	a := report.ModelAggregate{Model: d.text(o, "model"), PricingMatch: d.pricingMatch(o, true), Aggregate: d.aggregate(o, r.Protocol)}
+	a := report.ModelAggregate{Model: d.text(o, "model"), PricingMatch: d.pricingMatch(o), Aggregate: d.aggregate(o, r.Protocol)}
 	if a.Turns == 0 || r.Model != nil && *r.Model != a.Model {
 		d.invalid()
 	}

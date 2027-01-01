@@ -39,7 +39,7 @@ func newReporter(t *testing.T, path string) *report.Reporter {
 }
 
 func selection() report.Query {
-	return report.Query{Surface: "openai", Period: "day", Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-03"}
+	return report.Query{Protocol: "responses", Period: "day", Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-03"}
 }
 func turn(date, model string, counts usage.Usage) usage.Turn {
 	at, err := time.Parse(time.RFC3339, date)
@@ -67,33 +67,33 @@ func TestQueryCombinedHistoryPreservesAttributionAndCoverage(t *testing.T) {
 	if result := writer.Close(context.Background()); !result.DriverCleanupCompleted || result.FinalFlushLosses != 0 {
 		t.Fatalf("second writer: %+v", result)
 	}
-	for _, surface := range []string{"", "all"} {
+	for _, protocol := range []report.ProtocolFilter{"", "all"} {
 		q := selection()
-		q.Surface = surface
+		q.Protocol = protocol
 		got, err := newReporter(t, path).Query(context.Background(), q)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Surface != "all" || got.Anthropic == nil || got.OpenAI == nil {
+		if got.Protocol != "all" || len(got.Total.ByProtocol) != 2 {
 			t.Fatalf("combined selection: %+v", got)
 		}
-		a, o := got.Anthropic, got.OpenAI
-		want := report.Total{Turns: 3, Cost: report.Cost{Unpriced: report.UnpricedCoverage{UnknownModel: 3}}, Usage: map[string]report.Metric{
-			"input_tokens": {Sum: ptr(22), ReportedTurns: 3}, "output_tokens": {Sum: ptr(12), ReportedTurns: 3},
-			"cache_creation_input_tokens": {Sum: ptr(2000), ReportedTurns: 2}, "cache_read_input_tokens": {Sum: ptr(6000), ReportedTurns: 2},
-			"ephemeral_5m_input_tokens": {Sum: ptr(750), ReportedTurns: 1}, "ephemeral_1h_input_tokens": {Sum: ptr(1250), ReportedTurns: 1}, "thinking_tokens": {Sum: ptr(4), ReportedTurns: 1},
+		a, o := got, got.Total.ByProtocol["responses"]
+		want := &report.NativeTotal{Turns: 3, Usage: map[string]report.Count{
+			"input_tokens": {Sum: ptr(22), CoveredTurns: 3}, "output_tokens": {Sum: ptr(12), CoveredTurns: 3},
+			"cache_creation_input_tokens": {Sum: ptr(2000), CoveredTurns: 2}, "cache_read_input_tokens": {Sum: ptr(6000), CoveredTurns: 2},
+			"ephemeral_5m_input_tokens": {Sum: ptr(750), CoveredTurns: 1}, "ephemeral_1h_input_tokens": {Sum: ptr(1250), CoveredTurns: 1}, "thinking_tokens": {Sum: ptr(4), CoveredTurns: 1},
 		}}
-		if !reflect.DeepEqual(a.Total, want) || len(a.Rows) != 2 || len(a.Models) != 2 || a.Models[0].Model != "Claude" || a.Models[1].Model != "claude" || a.Rows[1].BucketStart != "2026-09-02" {
+		if !reflect.DeepEqual(a.Total.ByProtocol["messages"], want) || a.Total.Cost.Unpriced.UnknownModel != 4 || len(a.Rows) != 2 || len(a.Models) != 2 || a.Models[0].Model != "Claude" || a.Models[1].Model != "claude" || a.Rows[1].BucketStart != "2026-09-02" {
 			t.Fatalf("attribution/total: %+v", a)
 		}
-		if a.Rows[0].Turns != 2 || a.Rows[0].Usage["cache_read_input_tokens"].ReportedTurns != 1 || *a.Rows[0].Usage["cache_read_input_tokens"].Sum != 6000 || !reflect.DeepEqual(a.Rows[0].Total, a.Models[0].Total) {
+		if a.Rows[0].Turns != 3 || a.Rows[0].Usage.Input.CoveredTurns != 2 || *a.Rows[0].Usage.Input.Sum != 16024 || a.Rows[0].ByProtocol["messages"].Usage["cache_read_input_tokens"].CoveredTurns != 1 || *a.Rows[0].ByProtocol["messages"].Usage["cache_read_input_tokens"].Sum != 6000 || !reflect.DeepEqual(a.Rows[0].Aggregate, a.Models[0].Aggregate) {
 			t.Fatalf("mixed coverage: %+v", a.Rows[0])
 		}
-		if a.Rows[1].Usage["cache_read_input_tokens"].ReportedTurns != 1 || *a.Rows[1].Usage["cache_read_input_tokens"].Sum != 0 || a.Rows[1].Usage["thinking_tokens"].Sum != nil || a.Rows[1].Usage["thinking_tokens"].ReportedTurns != 0 {
+		if a.Rows[1].ByProtocol["messages"].Usage["cache_read_input_tokens"].CoveredTurns != 1 || *a.Rows[1].ByProtocol["messages"].Usage["cache_read_input_tokens"].Sum != 0 || a.Rows[1].ByProtocol["messages"].Usage["thinking_tokens"].Sum != nil || a.Rows[1].ByProtocol["messages"].Usage["thinking_tokens"].CoveredTurns != 0 {
 			t.Fatalf("zero vs NULL: %+v", a.Rows[1])
 		}
-		if o.Total.Turns != 1 || *o.Total.Usage["input_tokens"].Sum != 8012 || *o.Total.Usage["output_tokens"].Sum != 9 || o.Models[0].Model != "Claude" {
-			t.Fatalf("native Surface identity: %+v", o)
+		if o.Turns != 1 || *o.Usage["input_tokens"].Sum != 8012 || *o.Usage["output_tokens"].Sum != 9 {
+			t.Fatalf("Responses counts: %+v", o)
 		}
 	}
 }
@@ -156,7 +156,7 @@ func mutateHistory(t *testing.T, path, statement string, args ...any) {
 func TestQueryFailsWholeReportOnUnavailableOrExcessiveData(t *testing.T) {
 	cases := []struct {
 		name, sql string
-		surface   string
+		protocol  report.ProtocolFilter
 		code      report.Code
 	}{
 		{name: "schema", sql: "PRAGMA user_version=99", code: report.Unavailable},
@@ -164,7 +164,7 @@ func TestQueryFailsWholeReportOnUnavailableOrExcessiveData(t *testing.T) {
 		{name: "partial timestamp index", sql: "DROP INDEX turn_at; CREATE INDEX turn_at ON turn(at_ms) WHERE at_ms>0", code: report.Unavailable},
 		{name: "unusable timestamp index", sql: "DROP INDEX turn_at; CREATE INDEX turn_at ON turn(model)", code: report.Unavailable},
 		{name: "missing turn table", sql: "DROP TABLE turn", code: report.Unavailable},
-		{name: "missing evidence for Anthropic-only query", sql: "ALTER TABLE turn DROP COLUMN evidence", surface: "anthropic", code: report.Unavailable},
+		{name: "missing evidence for Anthropic-only query", sql: "ALTER TABLE turn DROP COLUMN evidence", protocol: "messages", code: report.Unavailable},
 		{name: "negative", sql: "UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',-1)", code: report.Unavailable},
 		{name: "invalid UTF8", sql: "UPDATE turn SET model=CAST(x'ff' AS TEXT)", code: report.Unavailable},
 		{name: "huge model", sql: "UPDATE turn SET model=printf('%.*c',1048577,'x')", code: report.TooLarge},
@@ -178,12 +178,12 @@ func TestQueryFailsWholeReportOnUnavailableOrExcessiveData(t *testing.T) {
 				for _, zone := range []string{"UTC", "Europe/Berlin"} {
 					q := selection()
 					q.Period, q.Timezone = period, zone
-					if tc.surface != "" {
-						q.Surface = tc.surface
+					if tc.protocol != "" {
+						q.Protocol = tc.protocol
 					}
 					got, err := newReporter(t, path).Query(context.Background(), q)
 					var failure *report.Error
-					if !errors.As(err, &failure) || failure.Code != tc.code || got.OpenAI != nil || got.Anthropic != nil {
+					if !errors.As(err, &failure) || failure.Code != tc.code || got.SchemaVersion != 0 {
 						t.Fatalf("%s/%s: report=%+v err=%v; want %s, no partial report", period, zone, got, err, tc.code)
 					}
 					if strings.Contains(err.Error(), path) || strings.Contains(err.Error(), "SELECT") {
@@ -206,7 +206,7 @@ func TestQueryFailsWholeReportOnUnavailableOrExcessiveData(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	got, err := newReporter(t, path).Query(ctx, selection())
-	if !errors.Is(err, context.Canceled) || got.OpenAI != nil {
+	if !errors.Is(err, context.Canceled) || got.SchemaVersion != 0 {
 		t.Fatalf("canceled: %+v %v", got, err)
 	}
 }
@@ -236,7 +236,7 @@ func TestQueryFailsAtomicallyForEitherSelectedNativeSection(t *testing.T) {
 			path := stored(t, a, o, a, o)
 			mutateHistory(t, path, "UPDATE turn SET "+tc.change+" WHERE protocol=?", tc.protocol)
 			q := selection()
-			q.Surface = "all"
+			q.Protocol = "all"
 			got, err := newReporter(t, path).Query(context.Background(), q)
 			var failure *report.Error
 			if !errors.As(err, &failure) || failure.Code != tc.code || !reflect.DeepEqual(got, report.Report{}) {
@@ -245,9 +245,9 @@ func TestQueryFailsAtomicallyForEitherSelectedNativeSection(t *testing.T) {
 			if strings.Contains(err.Error(), path) || strings.Contains(err.Error(), "UPDATE") {
 				t.Fatal("private error escaped")
 			}
-			q.Surface = "anthropic"
+			q.Protocol = "messages"
 			if tc.protocol == "messages" {
-				q.Surface = "openai"
+				q.Protocol = "responses"
 			}
 			if _, err := newReporter(t, path).Query(context.Background(), q); err != nil {
 				t.Fatalf("unselected bad rows must not be examined: %v", err)
@@ -275,13 +275,13 @@ func TestQueryExactFilterExcludesOversizedUnrelatedIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Model == nil || *r.Model != model || len(r.OpenAI.Rows) != 1 || r.OpenAI.Rows[0].Model != model || len(r.OpenAI.Models) != 1 || r.OpenAI.Models[0].Model != model || r.OpenAI.Total.Turns != 1 || *r.OpenAI.Total.Usage["input_tokens"].Sum != 8012 {
+	if r.Model == nil || *r.Model != model || len(r.Rows) != 1 || r.Rows[0].Model != model || len(r.Models) != 1 || r.Models[0].Model != model || r.Total.Turns != 1 || *r.Total.Usage.Input.Sum != 8012 {
 		t.Fatalf("filtered: %+v", r)
 	}
 	q.Model = nil
 	r, err = newReporter(t, path).Query(context.Background(), q)
 	var failure *report.Error
-	if !errors.As(err, &failure) || failure.Code != report.TooLarge || r.OpenAI != nil {
+	if !errors.As(err, &failure) || failure.Code != report.TooLarge || r.SchemaVersion != 0 {
 		t.Fatalf("unfiltered: %+v %v", r, err)
 	}
 }
@@ -311,7 +311,7 @@ func TestQueryRejectsReportWhenNativeCleanupFails(t *testing.T) {
 	reader := report.New(sqlitestore.NewCleanupFailureForTest(stored(t)), reporttest.EmptyPrices(t))
 	result, err := reader.Query(t.Context(), selection())
 	var failure *report.Error
-	if !errors.As(err, &failure) || failure.Code != report.Unavailable || result.OpenAI != nil {
+	if !errors.As(err, &failure) || failure.Code != report.Unavailable || result.SchemaVersion != 0 {
 		t.Fatalf("cleanup error yielded report: %+v %v", result, err)
 	}
 }

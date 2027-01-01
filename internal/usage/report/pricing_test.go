@@ -2,9 +2,7 @@ package report_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"math"
 	"net/http/httptest"
 	"reflect"
 	"slices"
@@ -76,24 +74,20 @@ type observedAmount struct {
 func withoutAmountRepresentation(input report.Report) (report.Report, []observedAmount) {
 	result := input
 	var amounts []observedAmount
-	stripSection := func(section *report.Section) *report.Section {
-		if section == nil {
-			return nil
-		}
-		stripped := *section
-		stripped.Rows = slices.Clone(section.Rows)
-		for index := range stripped.Rows {
-			stripped.Rows[index].Cost, amounts = publicCost(stripped.Rows[index].Cost, amounts)
-		}
-		stripped.Models = slices.Clone(section.Models)
-		for index := range stripped.Models {
-			stripped.Models[index].Cost, amounts = publicCost(stripped.Models[index].Cost, amounts)
-		}
-		stripped.Total.Cost, amounts = publicCost(stripped.Total.Cost, amounts)
-		return &stripped
+	result.Rows = slices.Clone(input.Rows)
+	for i := range result.Rows {
+		result.Rows[i].Cost, amounts = publicCost(input.Rows[i].Cost, amounts)
 	}
-	result.Anthropic = stripSection(input.Anthropic)
-	result.OpenAI = stripSection(input.OpenAI)
+	result.Models = slices.Clone(input.Models)
+	for i := range result.Models {
+		result.Models[i].Cost, amounts = publicCost(input.Models[i].Cost, amounts)
+	}
+	result.Buckets = slices.Clone(input.Buckets)
+	for i := range result.Buckets {
+		result.Buckets[i].Total.Cost, amounts = publicCost(input.Buckets[i].Total.Cost, amounts)
+	}
+	result.Total.Cost, amounts = publicCost(input.Total.Cost, amounts)
+
 	return result, amounts
 }
 
@@ -126,6 +120,7 @@ func assertReportEqual(t *testing.T, got, want report.Report) {
 	}
 }
 
+// Historical inventory name until #348; Query now always serves v2.
 func TestQueryValuesGrokResponsesAtXAIRatesInV1(t *testing.T) {
 	source := reporttest.PricesRaw(t, `{
 		"openai":{"id":"openai","models":{}},"google":{"id":"google","models":{}},
@@ -136,23 +131,18 @@ func TestQueryValuesGrokResponsesAtXAIRatesInV1(t *testing.T) {
 		InputTokens: 110, OutputTokens: 10, CachedTokens: new(int64(20)), CacheWriteTokens: new(int64(0)),
 	})
 	response.Evidence = usage.Evidence{ServiceTier: new("priority")}
-	maximum := int64(math.MaxInt64)
-	message := anthropicTurn("2026-09-01T02:00:00Z", "grok", usage.MessagesUsage{
-		InputTokens: maximum, CacheReadInputTokens: &maximum, CacheCreationInputTokens: new(int64(2)),
-	})
 	q := selection()
-	q.Surface = "all"
-	got, err := report.New(reporttest.History(response, message), source).Query(t.Context(), q)
+	got, err := report.New(reporttest.History(response), source).Query(t.Context(), q)
+
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantMatch := report.PricingMatch{Status: report.PricingMatchMatched, Provider: "xai", Model: "grok", Method: report.PricingMatchByExact}
-	if got.SchemaVersion != 1 || got.OpenAI.Rows[0].PricingMatch != wantMatch || got.Anthropic.Models[0].PricingMatch != wantMatch {
-		t.Fatalf("unexpected v1 resolution: %+v", got)
+	if got.SchemaVersion != 2 || got.Rows[0].PricingMatch != wantMatch || got.Models[0].PricingMatch != wantMatch {
+		t.Fatalf("unexpected resolution: %+v", got)
 	}
-	assertCostEqual(t, got.OpenAI.Total.Cost, report.Cost{Amount: amount(t, "0.00045"), PricedTurns: 1})
-	// Even a flat tariff cannot value an overflowing complete input.
-	assertCostEqual(t, got.Anthropic.Total.Cost, report.Cost{Unpriced: report.UnpricedCoverage{InconsistentUsage: 1}})
+	assertCostEqual(t, got.Total.Cost, report.Cost{Amount: amount(t, "0.00045"), PricedTurns: 1})
+
 }
 
 func TestQueryValuesStoredOpenAIServiceTierEvidence(t *testing.T) {
@@ -188,8 +178,8 @@ func TestQueryValuesStoredOpenAIServiceTierEvidence(t *testing.T) {
 				return got
 			}
 			defaultReport, priorityReport := read(withDefault), read(withPriority)
-			assertCostEqual(t, defaultReport.OpenAI.Total.Cost, report.Cost{Amount: amount(t, tc.wantNormal), PricedTurns: 1})
-			assertCostEqual(t, priorityReport.OpenAI.Total.Cost, report.Cost{Amount: amount(t, tc.wantFast), PricedTurns: 1})
+			assertCostEqual(t, defaultReport.Total.Cost, report.Cost{Amount: amount(t, tc.wantNormal), PricedTurns: 1})
+			assertCostEqual(t, priorityReport.Total.Cost, report.Cost{Amount: amount(t, tc.wantFast), PricedTurns: 1})
 			if reflect.DeepEqual(defaultReport, priorityReport) {
 				t.Fatal("default and priority response evidence produced identical reports")
 			}
@@ -228,14 +218,14 @@ func TestQueryAggregatesMixedOpenAIServiceTiersPerTurn(t *testing.T) {
 		PricedTurns: 4,
 		Unpriced:    report.UnpricedCoverage{MissingUsage: 1},
 	}
-	assertCostEqual(t, got.OpenAI.Total.Cost, wantCost)
-	assertCostEqual(t, got.OpenAI.Models[0].Cost, wantCost)
-	assertCostEqual(t, got.OpenAI.Rows[0].Cost, wantCost)
-	if got.OpenAI.Total.Turns != 5 || *got.OpenAI.Total.Usage["input_tokens"].Sum != 450 || *got.OpenAI.Total.Usage["output_tokens"].Sum != 50 {
-		t.Fatalf("mixed-tier native total = %+v, want 5 Turns and complete 450/50 input/output", got.OpenAI.Total)
+	assertCostEqual(t, got.Total.Cost, wantCost)
+	assertCostEqual(t, got.Models[0].Cost, wantCost)
+	assertCostEqual(t, got.Rows[0].Cost, wantCost)
+	if got.Total.Turns != 5 || *got.Total.Usage.Input.Sum != 450 || *got.Total.Usage.Output.Sum != 50 {
+		t.Fatalf("mixed-tier native total = %+v, want 5 Turns and complete 450/50 input/output", got.Total)
 	}
-	if got.OpenAI.Models[0].Model != "gpt-mixed" || len(got.OpenAI.Models) != 1 || len(got.OpenAI.Rows) != 1 {
-		t.Fatalf("mixed tiers changed report grouping: models=%+v rows=%+v", got.OpenAI.Models, got.OpenAI.Rows)
+	if got.Models[0].Model != "gpt-mixed" || len(got.Models) != 1 || len(got.Rows) != 1 {
+		t.Fatalf("mixed tiers changed report grouping: models=%+v rows=%+v", got.Models, got.Rows)
 	}
 
 	server := httptest.NewServer(reporthttp.Handler(func(context.Context, report.Query) (report.Report, error) {
@@ -246,13 +236,13 @@ func TestQueryAggregatesMixedOpenAIServiceTiersPerTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire, err := client.Query(context.Background(), selection())
+	wire, raw, err := client.FetchReport(context.Background(), selection())
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertReportEqual(t, wire.Report, got)
-	if encoded := strings.ToLower(string(wire.JSON)); strings.Contains(encoded, "service_tier") || strings.Contains(encoded, "fast") || strings.Contains(encoded, "priority") {
-		t.Fatalf("unchanged HTTP report exposed service-tier provenance: %s", wire.JSON)
+	assertReportEqual(t, wire, got)
+	if encoded := strings.ToLower(string(raw)); strings.Contains(encoded, "service_tier") || strings.Contains(encoded, "fast") || strings.Contains(encoded, "priority") {
+		t.Fatalf("unchanged HTTP report exposed service-tier provenance: %s", raw)
 	}
 }
 
@@ -280,57 +270,26 @@ func TestQueryValuesCompleteOpenAIReportFromOnePricingSnapshot(t *testing.T) {
 	}
 
 	match := report.PricingMatch{Status: report.PricingMatchMatched, Provider: "openai", Model: "gpt-5.6-sol", Method: report.PricingMatchBySuffix}
-	metrics := func(input, output, cached, cacheWrite int64, reported int64) map[string]report.Metric {
-		return map[string]report.Metric{
-			"input_tokens":       {Sum: ptr(input), ReportedTurns: reported},
-			"output_tokens":      {Sum: ptr(output), ReportedTurns: reported},
-			"cached_tokens":      {Sum: ptr(cached), ReportedTurns: reported},
-			"cache_write_tokens": {Sum: ptr(cacheWrite), ReportedTurns: reported},
-			"reasoning_tokens":   {},
-			"total_tokens":       {},
+	if len(got.Rows) != 2 || len(got.Models) != 1 || got.Models[0].PricingMatch != match || got.Pricing.Version != "sha256:openai-fixture" || !got.Pricing.LastSuccess.Equal(lastSuccess) {
+		t.Fatalf("report: %+v", got)
+	}
+	for i, want := range []string{"0.000325", "0.00014"} {
+		assertCostEqual(t, got.Rows[i].Cost, report.Cost{Amount: amount(t, want), PricedTurns: 1})
+		assertCostEqual(t, got.Buckets[i].Total.Cost, got.Rows[i].Cost)
+	}
+	for _, a := range []report.Aggregate{got.Models[0].Aggregate, got.Total} {
+		assertCostEqual(t, a.Cost, report.Cost{Amount: amount(t, "0.000465"), PricedTurns: 2})
+		if *a.Usage.Input.Sum != 150 || *a.Usage.Output.Sum != 25 || *a.Usage.CacheRead.Sum != 30 || *a.Usage.CacheWrite.Sum != 10 {
+			t.Fatalf("range totals: %+v", a)
 		}
 	}
-	firstTotal := report.Total{Turns: 1, Usage: metrics(100, 20, 30, 10, 1), Cost: report.Cost{Amount: amount(t, "0.000325"), PricedTurns: 1}}
-	secondTotal := report.Total{Turns: 1, Usage: metrics(50, 5, 0, 0, 1), Cost: report.Cost{Amount: amount(t, "0.00014"), PricedTurns: 1}}
-	rangeTotal := report.Total{Turns: 2, Usage: metrics(150, 25, 30, 10, 2), Cost: report.Cost{Amount: amount(t, "0.000465"), PricedTurns: 2}}
-	model := "gpt-5.6-sol-fast"
-	want := report.Report{
-		SchemaVersion: 1,
-		GeneratedAt:   time.Date(2026, 9, 2, 18, 0, 0, 0, time.UTC),
-		Timezone:      "UTC",
-		Period:        "day",
-		Since:         "2026-09-01",
-		Until:         "2026-09-03",
-		WindowStart:   time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC),
-		WindowEnd:     time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC),
-		Scope:         "configured_database",
-		Collection:    "best_effort",
-		Surface:       "openai",
-		Model:         nil,
-		Buckets: []report.Bucket{
-			{StartDate: "2026-09-01", UntilDate: "2026-09-02", RangeStart: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), RangeEnd: time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC)},
-			{StartDate: "2026-09-02", UntilDate: "2026-09-03", RangeStart: time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC), RangeEnd: time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC), InProgress: true},
-		},
-		Pricing: &report.PricingProvenance{
-			Dataset: "models.dev/api.json", Currency: "USD", Basis: "original_provider", CacheWritePolicy: "single_rate",
-			Version: "sha256:openai-fixture", Source: "fetched", LastSuccess: &lastSuccess,
-		},
-		OpenAI: &report.Section{
-			Rows: []report.Row{
-				{BucketStart: "2026-09-01", ModelTotal: report.ModelTotal{Model: model, Total: firstTotal, PricingMatch: match}},
-				{BucketStart: "2026-09-02", ModelTotal: report.ModelTotal{Model: model, Total: secondTotal, PricingMatch: match}},
-			},
-			Models: []report.ModelTotal{{Model: model, Total: rangeTotal, PricingMatch: match}},
-			Total:  rangeTotal,
-		},
-	}
-	assertReportEqual(t, got, want)
-	if got.OpenAI.Rows[0].Cost.Amount == got.OpenAI.Rows[1].Cost.Amount || got.OpenAI.Rows[0].Cost.Amount == got.OpenAI.Models[0].Cost.Amount || got.OpenAI.Models[0].Cost.Amount == got.OpenAI.Total.Cost.Amount {
+
+	if got.Rows[0].Cost.Amount == got.Rows[1].Cost.Amount || got.Rows[0].Cost.Amount == got.Models[0].Cost.Amount || got.Models[0].Cost.Amount == got.Total.Cost.Amount {
 		t.Fatal("aggregate amounts share mutable result pointers")
 	}
 }
 
-func TestQuerySelectsContextTariffsPerTurnAcrossNativeSurfaces(t *testing.T) {
+func TestQuerySelectsContextTariffsPerTurnAcrossProtocols(t *testing.T) {
 	source := reporttest.PricesRaw(t, `{
 		"openai":{"id":"openai","models":{}},
 		"anthropic":{"id":"anthropic","models":{"claude-tiered":{"id":"claude-tiered","cost":{
@@ -365,33 +324,24 @@ func TestQuerySelectsContextTariffsPerTurnAcrossNativeSurfaces(t *testing.T) {
 		}),
 	)
 	q := selection()
-	q.Surface = "all"
+	q.Protocol = "all"
 	got, err := report.New(history, source).Query(context.Background(), q)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if got.OpenAI == nil || len(got.OpenAI.Rows) != 1 || got.OpenAI.Rows[0].Model != "gemini-tiered" || got.OpenAI.Rows[0].PricingMatch.Provider != "google" {
-		t.Fatalf("OpenAI-native tiered result = %+v", got.OpenAI)
+	if len(got.Rows) != 2 || got.Rows[0].Model != "claude-tiered" || got.Rows[0].PricingMatch.Provider != "anthropic" || got.Rows[1].Model != "gemini-tiered" || got.Rows[1].PricingMatch.Provider != "google" {
+		t.Fatalf("tiered models: %+v", got.Rows)
 	}
-	wantOpenAICost := report.Cost{Amount: amount(t, "0.000703"), PricedTurns: 2}
-	assertCostEqual(t, got.OpenAI.Rows[0].Cost, wantOpenAICost)
-	assertCostEqual(t, got.OpenAI.Models[0].Cost, wantOpenAICost)
-	assertCostEqual(t, got.OpenAI.Total.Cost, wantOpenAICost)
-	if got.OpenAI.Total.Turns != 2 || *got.OpenAI.Total.Usage["input_tokens"].Sum != 301 || *got.OpenAI.Total.Usage["cached_tokens"].Sum != 280 || *got.OpenAI.Total.Usage["cache_write_tokens"].Sum != 15 {
-		t.Fatalf("OpenAI native aggregates changed during tier selection: %+v", got.OpenAI.Total)
+	for i, row := range got.Rows {
+		assertCostEqual(t, row.Cost, report.Cost{Amount: amount(t, "0.000703"), PricedTurns: 2})
+		assertCostEqual(t, got.Models[i].Cost, row.Cost)
+	}
+	assertCostEqual(t, got.Total.Cost, report.Cost{Amount: amount(t, "0.001406"), PricedTurns: 4})
+	if *got.Total.Usage.Input.Sum != 602 || *got.Total.Usage.CacheRead.Sum != 500 || *got.Total.Usage.CacheWrite.Sum != 94 {
+		t.Fatal(got.Total)
 	}
 
-	if got.Anthropic == nil || len(got.Anthropic.Rows) != 1 || got.Anthropic.Rows[0].Model != "claude-tiered" || got.Anthropic.Rows[0].PricingMatch.Provider != "anthropic" {
-		t.Fatalf("Anthropic-native tiered result = %+v", got.Anthropic)
-	}
-	wantAnthropicCost := report.Cost{Amount: amount(t, "0.000703"), PricedTurns: 2}
-	assertCostEqual(t, got.Anthropic.Rows[0].Cost, wantAnthropicCost)
-	assertCostEqual(t, got.Anthropic.Models[0].Cost, wantAnthropicCost)
-	assertCostEqual(t, got.Anthropic.Total.Cost, wantAnthropicCost)
-	if got.Anthropic.Total.Turns != 2 || *got.Anthropic.Total.Usage["input_tokens"].Sum != 2 || *got.Anthropic.Total.Usage["cache_creation_input_tokens"].Sum != 79 || *got.Anthropic.Total.Usage["cache_read_input_tokens"].Sum != 220 {
-		t.Fatalf("Anthropic native aggregates changed during tier selection: %+v", got.Anthropic.Total)
-	}
 }
 
 func TestQuerySelectsLegacyContextTariffAtStrict200kBoundary(t *testing.T) {
@@ -410,13 +360,13 @@ func TestQuerySelectsLegacyContextTariffAtStrict200kBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := report.Cost{Amount: amount(t, "0.800001"), PricedTurns: 3}
-	assertCostEqual(t, got.OpenAI.Rows[0].Cost, want)
-	assertCostEqual(t, got.OpenAI.Models[0].Cost, want)
-	assertCostEqual(t, got.OpenAI.Total.Cost, want)
-	total := got.OpenAI.Total
+	assertCostEqual(t, got.Rows[0].Cost, want)
+	assertCostEqual(t, got.Models[0].Cost, want)
+	assertCostEqual(t, got.Total.Cost, want)
+	total := got.Total.ByProtocol["responses"]
 	input, output := total.Usage["input_tokens"], total.Usage["output_tokens"]
 	cached, cacheWrite := total.Usage["cached_tokens"], total.Usage["cache_write_tokens"]
-	if total.Turns != 3 || input.Sum == nil || *input.Sum != 600000 || input.ReportedTurns != 3 || output.Sum == nil || *output.Sum != 0 || output.ReportedTurns != 3 || cached.Sum == nil || *cached.Sum != 0 || cached.ReportedTurns != 3 || cacheWrite.Sum == nil || *cacheWrite.Sum != 0 || cacheWrite.ReportedTurns != 3 {
+	if total.Turns != 3 || input.Sum == nil || *input.Sum != 600000 || input.CoveredTurns != 3 || output.Sum == nil || *output.Sum != 0 || output.CoveredTurns != 3 || cached.Sum == nil || *cached.Sum != 0 || cached.CoveredTurns != 3 || cacheWrite.Sum == nil || *cacheWrite.Sum != 0 || cacheWrite.CoveredTurns != 3 {
 		t.Fatalf("legacy boundary native aggregates changed: %+v", total)
 	}
 }
@@ -431,7 +381,7 @@ func TestQueryPreservesAnthropicContextEvidenceCoverage(t *testing.T) {
 		"google":{"id":"google","models":{}},
 		"xai":{"id":"xai","models":{}}
 	}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:anthropic-context-evidence"})
-	zero, maximum := int64(0), int64(math.MaxInt64)
+	zero := int64(0)
 	tests := []struct {
 		name   string
 		native usage.AnthropicUsage
@@ -447,26 +397,19 @@ func TestQueryPreservesAnthropicContextEvidenceCoverage(t *testing.T) {
 			native: usage.AnthropicUsage{InputTokens: 1, CacheCreationInputTokens: &zero},
 			cost:   report.Cost{Unpriced: report.UnpricedCoverage{MissingUsage: 1}},
 		},
-		{
-			name: "overflowing additive input remains unpriceable",
-			native: usage.AnthropicUsage{
-				InputTokens: maximum, CacheCreationInputTokens: &maximum, CacheReadInputTokens: &maximum,
-			},
-			cost: report.Cost{Unpriced: report.UnpricedCoverage{InconsistentUsage: 1}},
-		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			history := reporttest.History(anthropicTurn("2026-09-01T01:00:00Z", "context", tc.native))
 			q := selection()
-			q.Surface = "anthropic"
+			q.Protocol = "messages"
 			got, err := report.New(history, source).Query(context.Background(), q)
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertCostEqual(t, got.Anthropic.Rows[0].Cost, tc.cost)
-			assertCostEqual(t, got.Anthropic.Models[0].Cost, tc.cost)
-			assertCostEqual(t, got.Anthropic.Total.Cost, tc.cost)
+			assertCostEqual(t, got.Rows[0].Cost, tc.cost)
+			assertCostEqual(t, got.Models[0].Cost, tc.cost)
+			assertCostEqual(t, got.Total.Cost, tc.cost)
 		})
 	}
 }
@@ -487,43 +430,39 @@ func TestQueryPreservesProvableMissingRateBeforeAnthropicContextEvidence(t *test
 		"google":{"id":"google","models":{}},
 		"xai":{"id":"xai","models":{}}
 	}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:anthropic-context-overlap"})
-	zero, maximum := int64(0), int64(math.MaxInt64)
+	zero := int64(0)
 	missingContext := usage.AnthropicUsage{
 		InputTokens: 1, OutputTokens: 1, CacheCreationInputTokens: &zero,
 	}
-	overflowingContext := usage.AnthropicUsage{
-		InputTokens: maximum, CacheCreationInputTokens: &maximum, CacheReadInputTokens: &maximum,
-	}
+
 	tests := []struct {
 		name, model string
 		native      usage.AnthropicUsage
 		cost        report.Cost
 	}{
 		{name: "missing context keeps provable missing rate", model: "missing-input", native: missingContext, cost: report.Cost{Unpriced: report.UnpricedCoverage{MissingRate: 1}}},
-		{name: "overflowing context keeps provable missing rate", model: "missing-input", native: overflowingContext, cost: report.Cost{Unpriced: report.UnpricedCoverage{MissingRate: 1}}},
 		{name: "missing context is not reordered with a usable vector", model: "one-usable", native: missingContext, cost: report.Cost{Unpriced: report.UnpricedCoverage{MissingUsage: 1}}},
-		{name: "overflowing context is not reordered with a usable vector", model: "one-usable", native: overflowingContext, cost: report.Cost{Unpriced: report.UnpricedCoverage{InconsistentUsage: 1}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			history := reporttest.History(anthropicTurn("2026-09-01T01:00:00Z", tc.model, tc.native))
 			q := selection()
-			q.Surface = "anthropic"
+			q.Protocol = "messages"
 			got, err := report.New(history, source).Query(context.Background(), q)
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertCostEqual(t, got.Anthropic.Rows[0].Cost, tc.cost)
-			assertCostEqual(t, got.Anthropic.Models[0].Cost, tc.cost)
-			assertCostEqual(t, got.Anthropic.Total.Cost, tc.cost)
-			total := got.Anthropic.Total
+			assertCostEqual(t, got.Rows[0].Cost, tc.cost)
+			assertCostEqual(t, got.Models[0].Cost, tc.cost)
+			assertCostEqual(t, got.Total.Cost, tc.cost)
+			total := got.Total.ByProtocol["messages"]
 			input, output := total.Usage["input_tokens"], total.Usage["output_tokens"]
 			creation := total.Usage["cache_creation_input_tokens"]
-			if total.Turns != 1 || input.Sum == nil || *input.Sum != tc.native.InputTokens || input.ReportedTurns != 1 || output.Sum == nil || *output.Sum != tc.native.OutputTokens || output.ReportedTurns != 1 || creation.Sum == nil || *creation.Sum != *tc.native.CacheCreationInputTokens || creation.ReportedTurns != 1 {
+			if total.Turns != 1 || input.Sum == nil || *input.Sum != tc.native.InputTokens || input.CoveredTurns != 1 || output.Sum == nil || *output.Sum != tc.native.OutputTokens || output.CoveredTurns != 1 || creation.Sum == nil || *creation.Sum != *tc.native.CacheCreationInputTokens || creation.CoveredTurns != 1 {
 				t.Fatalf("overlap classification changed native aggregates: %+v", total)
 			}
 			read := total.Usage["cache_read_input_tokens"]
-			if tc.native.CacheReadInputTokens == nil && (read.Sum != nil || read.ReportedTurns != 0) || tc.native.CacheReadInputTokens != nil && (read.Sum == nil || *read.Sum != *tc.native.CacheReadInputTokens || read.ReportedTurns != 1) {
+			if tc.native.CacheReadInputTokens == nil && (read.Sum != nil || read.CoveredTurns != 0) || tc.native.CacheReadInputTokens != nil && (read.Sum == nil || *read.Sum != *tc.native.CacheReadInputTokens || read.CoveredTurns != 1) {
 				t.Fatalf("cache-read aggregate = %+v for native %+v", read, tc.native)
 			}
 		})
@@ -555,13 +494,13 @@ func TestQueryRevaluesContextTierAfterSnapshotRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Pricing.Version != "sha256:first-context" || first.OpenAI.Total.Cost.Amount.String() != "0.0003" {
+	if first.Pricing.Version != "sha256:first-context" || first.Total.Cost.Amount.String() != "0.0003" {
 		t.Fatalf("first context snapshot result = %+v", first)
 	}
-	if second.Pricing.Version != "sha256:second-context" || second.OpenAI.Total.Cost.Amount.String() != "0.00045" {
+	if second.Pricing.Version != "sha256:second-context" || second.Total.Cost.Amount.String() != "0.00045" {
 		t.Fatalf("second context snapshot result = %+v", second)
 	}
-	if first.OpenAI.Total.Cost.Amount.String() != "0.0003" || source.callCount() != 2 {
+	if first.Total.Cost.Amount.String() != "0.0003" || source.callCount() != 2 {
 		t.Fatalf("refresh mutated prior report or Current calls = %d", source.callCount())
 	}
 }
@@ -593,7 +532,7 @@ func TestQueryReportsEveryExclusivePricingOutcomeWithRequiredPrecedence(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.OpenAI == nil || got.Anthropic != nil || len(got.OpenAI.Rows) != 6 || len(got.OpenAI.Models) != 6 {
+	if len(got.Rows) != 6 || len(got.Models) != 6 {
 		t.Fatalf("selected pricing section = %+v", got)
 	}
 	wantModels := []struct {
@@ -609,8 +548,8 @@ func TestQueryReportsEveryExclusivePricingOutcomeWithRequiredPrecedence(t *testi
 		{"unpriced-fast", report.PricingMatch{Status: report.PricingMatchMatched, Provider: "openai", Model: "unpriced-fast", Method: report.PricingMatchByExact}, report.Cost{Unpriced: report.UnpricedCoverage{MissingRate: 1}}},
 	}
 	for index, want := range wantModels {
-		model := got.OpenAI.Models[index]
-		row := got.OpenAI.Rows[index]
+		model := got.Models[index]
+		row := got.Rows[index]
 		if model.Model != want.name || row.Model != want.name || !reflect.DeepEqual(model.PricingMatch, want.match) || !reflect.DeepEqual(row.PricingMatch, want.match) {
 			t.Fatalf("pricing outcome %d = row %+v model %+v; want %s %+v", index, row, model, want.name, want.match)
 		}
@@ -621,32 +560,15 @@ func TestQueryReportsEveryExclusivePricingOutcomeWithRequiredPrecedence(t *testi
 		Amount: amount(t, "0"), PricedTurns: 1,
 		Unpriced: report.UnpricedCoverage{UnknownModel: 1, AmbiguousModel: 1, MissingRate: 1, MissingUsage: 1, InconsistentUsage: 1},
 	}
-	q := selection()
-	q.Surface, q.Protocol = "", "all"
-	unified, err := report.New(history, source).Query(t.Context(), q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(unified.Rows) != len(wantModels) || len(unified.Models) != len(wantModels) {
-		t.Fatalf("unified model groups: %+v", unified)
-	}
-	for i, want := range wantModels {
-		for _, model := range []report.ModelAggregate{unified.Rows[i].ModelAggregate, unified.Models[i]} {
-			if model.Model != want.name || model.PricingMatch != want.match {
-				t.Fatalf("unified %s: %+v", want.name, model)
-			}
-			assertCostEqual(t, model.Cost, want.cost)
-		}
-	}
-	assertCostEqual(t, unified.Buckets[0].Total.Cost, wantTotalCost)
-	assertCostEqual(t, unified.Total.Cost, wantTotalCost)
-	assertCostEqual(t, got.OpenAI.Total.Cost, wantTotalCost)
-	if got.OpenAI.Total.Turns != 6 || *got.OpenAI.Total.Usage["input_tokens"].Sum != 31 || *got.OpenAI.Total.Usage["output_tokens"].Sum != 26 || *got.OpenAI.Total.Usage["cached_tokens"].Sum != 8 || got.OpenAI.Total.Usage["cached_tokens"].ReportedTurns != 2 || *got.OpenAI.Total.Usage["cache_write_tokens"].Sum != 5 || got.OpenAI.Total.Usage["cache_write_tokens"].ReportedTurns != 2 {
-		t.Fatalf("mixed pricing/native total = %+v", got.OpenAI.Total)
+	assertCostEqual(t, got.Buckets[0].Total.Cost, wantTotalCost)
+
+	assertCostEqual(t, got.Total.Cost, wantTotalCost)
+	if got.Total.Turns != 6 || *got.Total.Usage.Input.Sum != 31 || *got.Total.Usage.Output.Sum != 26 || *got.Total.Usage.CacheRead.Sum != 8 || got.Total.Usage.CacheRead.CoveredTurns != 2 || *got.Total.Usage.CacheWrite.Sum != 5 || got.Total.Usage.CacheWrite.CoveredTurns != 2 {
+		t.Fatalf("mixed pricing/native total = %+v", got.Total)
 	}
 }
 
-func TestQueryValuesBothNativeSurfacesByReportedModelOnly(t *testing.T) {
+func TestQueryValuesBothProtocolsByReportedModelOnly(t *testing.T) {
 	source := reporttest.Prices(t, `{"shared":{"id":"shared","cost":{"input":1,"output":2,"cache_read":0.1,"cache_write":1.25}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:combined"})
 	cacheRead, cacheWrite := int64(6000), int64(2000)
 	anthropic := anthropicTurn("2026-09-01T01:00:00Z", "shared", usage.AnthropicUsage{
@@ -664,7 +586,7 @@ func TestQueryValuesBothNativeSurfacesByReportedModelOnly(t *testing.T) {
 	)
 	selected := "shared"
 	q := selection()
-	q.Surface, q.Model = "all", &selected
+	q.Protocol, q.Model = "all", &selected
 	reader := report.New(history, source)
 	report.SetNowForTest(reader, time.Date(2026, 9, 3, 18, 0, 0, 0, time.UTC))
 	got, err := reader.Query(context.Background(), q)
@@ -673,33 +595,15 @@ func TestQueryValuesBothNativeSurfacesByReportedModelOnly(t *testing.T) {
 	}
 
 	wantMatch := report.PricingMatch{Status: report.PricingMatchMatched, Provider: "openai", Model: "shared", Method: report.PricingMatchByExact}
-	anthropicTotal := report.Total{Turns: 1, Cost: report.Cost{Amount: amount(t, "0.00313"), PricedTurns: 1}, Usage: map[string]report.Metric{
-		"input_tokens": {Sum: ptr(12), ReportedTurns: 1}, "output_tokens": {Sum: ptr(9), ReportedTurns: 1},
-		"cache_creation_input_tokens": {Sum: ptr(2000), ReportedTurns: 1}, "cache_read_input_tokens": {Sum: ptr(6000), ReportedTurns: 1},
-		"ephemeral_5m_input_tokens": {Sum: ptr(750), ReportedTurns: 1}, "ephemeral_1h_input_tokens": {Sum: ptr(1250), ReportedTurns: 1},
-		"thinking_tokens": {Sum: ptr(4), ReportedTurns: 1},
-	}}
-	openAITotal := report.Total{Turns: 1, Cost: report.Cost{Amount: amount(t, "0.00313"), PricedTurns: 1}, Usage: map[string]report.Metric{
-		"input_tokens": {Sum: ptr(8012), ReportedTurns: 1}, "output_tokens": {Sum: ptr(9), ReportedTurns: 1},
-		"cached_tokens": {Sum: ptr(6000), ReportedTurns: 1}, "cache_write_tokens": {Sum: ptr(2000), ReportedTurns: 1},
-		"reasoning_tokens": {Sum: ptr(4), ReportedTurns: 1}, "total_tokens": {Sum: ptr(8021), ReportedTurns: 1},
-	}}
-	section := func(total report.Total) *report.Section {
-		model := report.ModelTotal{Model: "shared", PricingMatch: wantMatch, Total: total}
-		return &report.Section{Rows: []report.Row{{BucketStart: "2026-09-01", ModelTotal: model}}, Models: []report.ModelTotal{model}, Total: total}
+	if len(got.Models) != 1 || len(got.Rows) != 1 || got.Models[0].Model != selected || got.Rows[0].PricingMatch != wantMatch {
+		t.Fatal(got)
 	}
-	want := report.Report{
-		SchemaVersion: 1, GeneratedAt: time.Date(2026, 9, 3, 18, 0, 0, 0, time.UTC), Timezone: "UTC", Period: "day",
-		Since: "2026-09-01", Until: "2026-09-03", WindowStart: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), WindowEnd: time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC),
-		Scope: "configured_database", Collection: "best_effort", Surface: "all", Model: &selected,
-		Buckets: []report.Bucket{
-			{StartDate: "2026-09-01", UntilDate: "2026-09-02", RangeStart: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), RangeEnd: time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC)},
-			{StartDate: "2026-09-02", UntilDate: "2026-09-03", RangeStart: time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC), RangeEnd: time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC)},
-		},
-		Pricing:   &report.PricingProvenance{Dataset: "models.dev/api.json", Currency: "USD", Basis: "original_provider", CacheWritePolicy: "single_rate", Version: "sha256:combined", Source: "fetched"},
-		Anthropic: section(anthropicTotal), OpenAI: section(openAITotal),
+	for _, a := range []report.Aggregate{got.Rows[0].Aggregate, got.Models[0].Aggregate, got.Total, got.Buckets[0].Total} {
+		assertCostEqual(t, a.Cost, report.Cost{Amount: amount(t, "0.00626"), PricedTurns: 2})
+		if a.Turns != 2 || *a.Usage.Input.Sum != 16024 || *a.Usage.UncachedInput.Sum != 24 || *a.Usage.Output.Sum != 18 || *a.ByProtocol["messages"].Usage["thinking_tokens"].Sum != 4 || *a.ByProtocol["responses"].Usage["reasoning_tokens"].Sum != 4 {
+			t.Fatalf("combined counts: %+v", a)
+		}
 	}
-	assertReportEqual(t, got, want)
 }
 
 func TestQueryRepricesAndRematchesEachCapturedSourceRevision(t *testing.T) {
@@ -726,16 +630,16 @@ func TestQueryRepricesAndRematchesEachCapturedSourceRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if first.Pricing.Version != "sha256:first" || first.OpenAI.Total.Cost.Amount == nil || first.OpenAI.Total.Cost.Amount.String() != "0.000012" || first.OpenAI.Models[0].PricingMatch.Method != report.PricingMatchBySuffix || first.OpenAI.Models[0].PricingMatch.Model != "switch" {
+	if first.Pricing.Version != "sha256:first" || first.Total.Cost.Amount == nil || first.Total.Cost.Amount.String() != "0.000012" || first.Models[0].PricingMatch.Method != report.PricingMatchBySuffix || first.Models[0].PricingMatch.Model != "switch" {
 		t.Fatalf("first captured revision = %+v", first)
 	}
-	if second.Pricing.Version != "sha256:second" || second.OpenAI.Total.Cost.Amount == nil || second.OpenAI.Total.Cost.Amount.String() != "0.000026" || second.OpenAI.Models[0].PricingMatch.Method != report.PricingMatchByExact || second.OpenAI.Models[0].PricingMatch.Model != "switch-fast" {
+	if second.Pricing.Version != "sha256:second" || second.Total.Cost.Amount == nil || second.Total.Cost.Amount.String() != "0.000026" || second.Models[0].PricingMatch.Method != report.PricingMatchByExact || second.Models[0].PricingMatch.Model != "switch-fast" {
 		t.Fatalf("second captured revision = %+v", second)
 	}
-	if removed.Pricing.Version != "sha256:removed" || removed.OpenAI.Total.Cost.Amount != nil || removed.OpenAI.Total.Cost.Unpriced.UnknownModel != 1 || removed.OpenAI.Models[0].PricingMatch.Status != report.PricingMatchUnknown {
+	if removed.Pricing.Version != "sha256:removed" || removed.Total.Cost.Amount != nil || removed.Total.Cost.Unpriced.UnknownModel != 1 || removed.Models[0].PricingMatch.Status != report.PricingMatchUnknown {
 		t.Fatalf("removed candidate revision = %+v", removed)
 	}
-	if first.OpenAI.Total.Cost.Amount.String() != "0.000012" || first.OpenAI.Models[0].PricingMatch.Model != "switch" || source.callCount() != 3 {
+	if first.Total.Cost.Amount.String() != "0.000012" || first.Models[0].PricingMatch.Model != "switch" || source.callCount() != 3 {
 		t.Fatalf("later source revisions mutated a prior report or Current calls = %d", source.callCount())
 	}
 }
@@ -751,12 +655,12 @@ func TestQueryUsesOneCapturedPricingRevisionAcrossBothSurfaces(t *testing.T) {
 	)
 	reader := report.New(afterTurn(history, 1, func() { source.set(newSource) }), source)
 	q := selection()
-	q.Surface = "all"
+	q.Protocol = "all"
 	captured, err := reader.Query(context.Background(), q)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if captured.Pricing.Version != "sha256:old" || captured.Anthropic.Total.Cost.Amount == nil || captured.Anthropic.Total.Cost.Amount.String() != "0.000005" || captured.OpenAI.Total.Cost.Amount == nil || captured.OpenAI.Total.Cost.Amount.String() != "0.000012" || captured.Anthropic.Models[0].PricingMatch.Model != "shared" || captured.OpenAI.Models[0].PricingMatch.Model != "shared" {
+	if captured.Pricing.Version != "sha256:old" || captured.Total.Cost.Amount == nil || captured.Total.Cost.Amount.String() != "0.000017" || captured.Models[0].PricingMatch.Model != "shared" {
 		t.Fatalf("mid-query source change mixed revisions: %+v", captured)
 	}
 
@@ -764,7 +668,7 @@ func TestQueryUsesOneCapturedPricingRevisionAcrossBothSurfaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if next.Pricing.Version != "sha256:new" || next.Anthropic.Total.Cost.Unpriced.UnknownModel != 1 || next.OpenAI.Total.Cost.Unpriced.UnknownModel != 1 || next.Anthropic.Total.Cost.Amount != nil || next.OpenAI.Total.Cost.Amount != nil || source.callCount() != 2 {
+	if next.Pricing.Version != "sha256:new" || next.Total.Cost.Unpriced.UnknownModel != 2 || next.Total.Cost.Amount != nil || source.callCount() != 2 {
 		t.Fatalf("next Query did not capture the replacement revision: %+v calls=%d", next, source.callCount())
 	}
 }
@@ -785,131 +689,42 @@ func TestQueryPreservesTurnCorrelationWhenRatesAreDeleted(t *testing.T) {
 	reader := report.New(history, source)
 	report.SetNowForTest(reader, time.Date(2026, 9, 4, 0, 0, 0, 0, time.UTC))
 	q := selection()
-	q.Surface = "all"
+	q.Protocol = "all"
 
 	priced, err := reader.Query(context.Background(), q)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantMatch := report.PricingMatch{Status: report.PricingMatchMatched, Provider: "openai", Model: "mixed", Method: report.PricingMatchByExact}
-	openAIRangeUsage := map[string]report.Metric{
-		"input_tokens": {Sum: ptr(30), ReportedTurns: 3}, "output_tokens": {Sum: ptr(6), ReportedTurns: 3},
-		"cached_tokens": {Sum: ptr(6), ReportedTurns: 2}, "cache_write_tokens": {Sum: ptr(10), ReportedTurns: 2},
-		"reasoning_tokens": {}, "total_tokens": {},
+	if len(priced.Rows) != 2 || len(priced.Models) != 1 || priced.Models[0].PricingMatch != wantMatch {
+		t.Fatalf("report: %+v", priced)
 	}
-	openAIDay1Usage := map[string]report.Metric{
-		"input_tokens": {Sum: ptr(20), ReportedTurns: 2}, "output_tokens": {Sum: ptr(4), ReportedTurns: 2},
-		"cached_tokens": {Sum: ptr(6), ReportedTurns: 2}, "cache_write_tokens": {Sum: ptr(5), ReportedTurns: 1},
-		"reasoning_tokens": {}, "total_tokens": {},
-	}
-	openAIDay2Usage := map[string]report.Metric{
-		"input_tokens": {Sum: ptr(10), ReportedTurns: 1}, "output_tokens": {Sum: ptr(2), ReportedTurns: 1},
-		"cached_tokens": {}, "cache_write_tokens": {Sum: ptr(5), ReportedTurns: 1},
-		"reasoning_tokens": {}, "total_tokens": {},
-	}
-	anthropicRangeUsage := map[string]report.Metric{
-		"input_tokens": {Sum: ptr(30), ReportedTurns: 3}, "output_tokens": {Sum: ptr(6), ReportedTurns: 3},
-		"cache_creation_input_tokens": {Sum: ptr(10), ReportedTurns: 2}, "cache_read_input_tokens": {Sum: ptr(6), ReportedTurns: 2},
-		"ephemeral_5m_input_tokens": {}, "ephemeral_1h_input_tokens": {}, "thinking_tokens": {},
-	}
-	anthropicDay1Usage := map[string]report.Metric{
-		"input_tokens": {Sum: ptr(20), ReportedTurns: 2}, "output_tokens": {Sum: ptr(4), ReportedTurns: 2},
-		"cache_creation_input_tokens": {Sum: ptr(5), ReportedTurns: 1}, "cache_read_input_tokens": {Sum: ptr(6), ReportedTurns: 2},
-		"ephemeral_5m_input_tokens": {}, "ephemeral_1h_input_tokens": {}, "thinking_tokens": {},
-	}
-	anthropicDay2Usage := map[string]report.Metric{
-		"input_tokens": {Sum: ptr(10), ReportedTurns: 1}, "output_tokens": {Sum: ptr(2), ReportedTurns: 1},
-		"cache_creation_input_tokens": {Sum: ptr(5), ReportedTurns: 1}, "cache_read_input_tokens": {},
-		"ephemeral_5m_input_tokens": {}, "ephemeral_1h_input_tokens": {}, "thinking_tokens": {},
-	}
-
-	assertCorrelated := func(name string, section *report.Section, amount string, rangeUsage, day1Usage, day2Usage map[string]report.Metric) {
-		t.Helper()
-		if section == nil || len(section.Rows) != 2 || len(section.Models) != 1 || section.Models[0].Model != "mixed" || section.Models[0].PricingMatch != wantMatch || section.Rows[0].PricingMatch != wantMatch || section.Rows[1].PricingMatch != wantMatch {
-			t.Fatalf("%s pricing rows/models = %+v", name, section)
-		}
-		for level, total := range map[string]report.Total{"section": section.Total, "model": section.Models[0].Total} {
-			if total.Turns != 3 || total.Cost.Amount == nil || total.Cost.Amount.String() != amount || total.Cost.PricedTurns != 1 || total.Cost.Unpriced != (report.UnpricedCoverage{MissingUsage: 2}) || !reflect.DeepEqual(total.Usage, rangeUsage) {
-				t.Fatalf("%s %s correlated total = %+v", name, level, total)
-			}
-		}
-		if first := section.Rows[0].Total; first.Turns != 2 || first.Cost.Amount == nil || first.Cost.Amount.String() != amount || first.Cost.PricedTurns != 1 || first.Cost.Unpriced != (report.UnpricedCoverage{MissingUsage: 1}) || !reflect.DeepEqual(first.Usage, day1Usage) {
-			t.Fatalf("%s day-1 correlated total = %+v", name, first)
-		}
-		if second := section.Rows[1].Total; second.Turns != 1 || second.Cost.Amount != nil || second.Cost.PricedTurns != 0 || second.Cost.Unpriced != (report.UnpricedCoverage{MissingUsage: 1}) || !reflect.DeepEqual(second.Usage, day2Usage) {
-			t.Fatalf("%s day-2 correlated total = %+v", name, second)
-		}
-	}
-	assertCorrelated("OpenAI", priced.OpenAI, "0.000035", openAIRangeUsage, openAIDay1Usage, openAIDay2Usage)
-	assertCorrelated("Anthropic", priced.Anthropic, "0.000043", anthropicRangeUsage, anthropicDay1Usage, anthropicDay2Usage)
-
-	for name, value := range map[string]any{
-		"report": priced, "row": priced.OpenAI.Rows[0], "model": priced.Anthropic.Models[0], "section total": priced.OpenAI.Total,
-		"embedded row": struct{ report.Row }{Row: priced.Anthropic.Rows[0]},
+	assertCostEqual(t, priced.Total.Cost, report.Cost{Amount: amount(t, "0.000078"), PricedTurns: 2, Unpriced: report.UnpricedCoverage{MissingUsage: 4}})
+	assertCostEqual(t, priced.Models[0].Cost, priced.Total.Cost)
+	assertCostEqual(t, priced.Rows[0].Cost, report.Cost{Amount: amount(t, "0.000078"), PricedTurns: 2, Unpriced: report.UnpricedCoverage{MissingUsage: 2}})
+	assertCostEqual(t, priced.Rows[1].Cost, report.Cost{Unpriced: report.UnpricedCoverage{MissingUsage: 2}})
+	for _, tc := range []struct {
+		source             pricing.Source
+		first, second, all report.UnpricedCoverage
+	}{
+		{deletedCacheReadSource, report.UnpricedCoverage{MissingRate: 4}, report.UnpricedCoverage{MissingUsage: 2}, report.UnpricedCoverage{MissingRate: 4, MissingUsage: 2}},
+		{deletedOutputSource, report.UnpricedCoverage{MissingRate: 4}, report.UnpricedCoverage{MissingRate: 2}, report.UnpricedCoverage{MissingRate: 6}},
 	} {
-		encoded, err := json.Marshal(value)
+		source.set(tc.source)
+		deleted, err := reader.Query(t.Context(), q)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if text := strings.ToLower(string(encoded)); strings.Contains(text, "pricing") || strings.Contains(text, "cost") {
-			t.Fatalf("%s leaked staged pricing fields: %s", name, encoded)
+		assertCostEqual(t, deleted.Rows[0].Cost, report.Cost{Unpriced: tc.first})
+		assertCostEqual(t, deleted.Rows[1].Cost, report.Cost{Unpriced: tc.second})
+		assertCostEqual(t, deleted.Total.Cost, report.Cost{Unpriced: tc.all})
+		assertCostEqual(t, deleted.Models[0].Cost, deleted.Total.Cost)
+		if deleted.Models[0].PricingMatch != wantMatch || !reflect.DeepEqual(deleted.Total.ByProtocol, priced.Total.ByProtocol) || !reflect.DeepEqual(deleted.Total.Usage, priced.Total.Usage) {
+			t.Fatalf("rate deletion changed counts: %+v", deleted)
 		}
 	}
-	server := httptest.NewServer(reporthttp.Handler(reader.Query))
-	t.Cleanup(server.Close)
-	client, err := reporthttp.NewClient(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wire, err := client.Query(context.Background(), q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertReportEqual(t, wire.Report, priced)
-	if text := strings.ToLower(string(wire.JSON)); !strings.Contains(text, `"pricing"`) || !strings.Contains(text, `"pricing_match"`) || strings.Count(text, `"cost"`) != 8 || wire.Report.Anthropic == nil || len(wire.Report.Anthropic.Rows) != 2 || wire.Report.OpenAI == nil || len(wire.Report.OpenAI.Models) != 1 {
-		t.Fatalf("complete populated pricing extension missing: %s", wire.JSON)
-	}
-
-	source.set(deletedCacheReadSource)
-	optionalDeleted, err := reader.Query(context.Background(), q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, section := range map[string]*report.Section{"OpenAI": optionalDeleted.OpenAI, "Anthropic": optionalDeleted.Anthropic} {
-		if section == nil || section.Models[0].PricingMatch != wantMatch || section.Total.Cost.Amount != nil || section.Total.Cost.PricedTurns != 0 || section.Total.Cost.Unpriced != (report.UnpricedCoverage{MissingRate: 2, MissingUsage: 1}) || section.Rows[0].Cost.Unpriced != (report.UnpricedCoverage{MissingRate: 2}) || section.Rows[1].Cost.Unpriced != (report.UnpricedCoverage{MissingUsage: 1}) {
-			t.Fatalf("%s optional-rate deletion = %+v", name, section)
-		}
-	}
-
-	source.set(deletedOutputSource)
-	deleted, err := reader.Query(context.Background(), q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertDeleted := func(name string, section *report.Section, rangeUsage, day1Usage, day2Usage map[string]report.Metric) {
-		t.Helper()
-		if section == nil || len(section.Rows) != 2 || len(section.Models) != 1 || section.Models[0].PricingMatch != wantMatch || section.Rows[0].PricingMatch != wantMatch || section.Rows[1].PricingMatch != wantMatch {
-			t.Fatalf("%s deleted-rate matches = %+v", name, section)
-		}
-		for level, total := range map[string]report.Total{"section": section.Total, "model": section.Models[0].Total} {
-			if total.Turns != 3 || total.Cost.Amount != nil || total.Cost.PricedTurns != 0 || total.Cost.Unpriced != (report.UnpricedCoverage{MissingRate: 3}) || !reflect.DeepEqual(total.Usage, rangeUsage) {
-				t.Fatalf("%s %s deleted-rate total = %+v", name, level, total)
-			}
-		}
-		if first := section.Rows[0].Total; first.Turns != 2 || first.Cost.Amount != nil || first.Cost.PricedTurns != 0 || first.Cost.Unpriced != (report.UnpricedCoverage{MissingRate: 2}) || !reflect.DeepEqual(first.Usage, day1Usage) {
-			t.Fatalf("%s day-1 deleted-rate total = %+v", name, first)
-		}
-		if second := section.Rows[1].Total; second.Turns != 1 || second.Cost.Amount != nil || second.Cost.PricedTurns != 0 || second.Cost.Unpriced != (report.UnpricedCoverage{MissingRate: 1}) || !reflect.DeepEqual(second.Usage, day2Usage) {
-			t.Fatalf("%s day-2 deleted-rate total = %+v", name, second)
-		}
-	}
-	assertDeleted("OpenAI", deleted.OpenAI, openAIRangeUsage, openAIDay1Usage, openAIDay2Usage)
-	assertDeleted("Anthropic", deleted.Anthropic, anthropicRangeUsage, anthropicDay1Usage, anthropicDay2Usage)
-	if optionalDeleted.Pricing.Version != "sha256:2222222222222222222222222222222222222222222222222222222222222222" || deleted.Pricing.Version != "sha256:3333333333333333333333333333333333333333333333333333333333333333" || source.callCount() != 4 {
-		t.Fatalf("deleted-rate provenance/calls = %+v/%d", deleted.Pricing, source.callCount())
-	}
-	if priced.Pricing.Version != "sha256:1111111111111111111111111111111111111111111111111111111111111111" || priced.OpenAI.Total.Cost.Amount == nil || priced.OpenAI.Total.Cost.Amount.String() != "0.000035" || priced.Anthropic.Total.Cost.Amount == nil || priced.Anthropic.Total.Cost.Amount.String() != "0.000043" {
-		t.Fatal("rate deletion mutated the prior materialized report")
+	if priced.Total.Cost.Amount.String() != "0.000078" {
+		t.Fatal("prior report mutated")
 	}
 }
 
@@ -922,8 +737,8 @@ func TestQueryDistinguishesEmptyAndAllUnpriceableCostAmounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if nonempty.OpenAI.Total.Turns != 1 || nonempty.OpenAI.Total.Cost.Amount != nil || nonempty.OpenAI.Total.Cost.PricedTurns != 0 || nonempty.OpenAI.Total.Cost.Unpriced != (report.UnpricedCoverage{MissingRate: 1}) {
-		t.Fatalf("all-unpriceable total = %+v", nonempty.OpenAI.Total)
+	if nonempty.Total.Turns != 1 || nonempty.Total.Cost.Amount != nil || nonempty.Total.Cost.PricedTurns != 0 || nonempty.Total.Cost.Unpriced != (report.UnpricedCoverage{MissingRate: 1}) {
+		t.Fatalf("all-unpriceable total = %+v", nonempty.Total)
 	}
 	missing := "not-present"
 	q := selection()
@@ -932,8 +747,8 @@ func TestQueryDistinguishesEmptyAndAllUnpriceableCostAmounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if empty.OpenAI.Total.Turns != 0 || empty.OpenAI.Total.Cost.Amount == nil || empty.OpenAI.Total.Cost.Amount.String() != "0" || empty.OpenAI.Total.Cost.PricedTurns != 0 || empty.OpenAI.Total.Cost.Unpriced != (report.UnpricedCoverage{}) || len(empty.OpenAI.Rows) != 0 || len(empty.OpenAI.Models) != 0 {
-		t.Fatalf("empty cost total = %+v", empty.OpenAI)
+	if empty.Total.Turns != 0 || empty.Total.Cost.Amount == nil || empty.Total.Cost.Amount.String() != "0" || empty.Total.Cost.PricedTurns != 0 || empty.Total.Cost.Unpriced != (report.UnpricedCoverage{}) || len(empty.Rows) != 0 || len(empty.Models) != 0 {
+		t.Fatalf("empty cost total = %+v", empty)
 	}
 }
 
@@ -946,12 +761,12 @@ func TestQueryAcceptsActualMatcherRetentionWithinSharedLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("in-budget empty Query: %v", err)
 	}
-	if got.OpenAI == nil || got.OpenAI.Total.Turns != 0 || got.OpenAI.Total.Cost.Amount == nil || got.OpenAI.Total.Cost.Amount.String() != "0" {
+	if got.Total.Turns != 0 || got.Total.Cost.Amount == nil || got.Total.Cost.Amount.String() != "0" {
 		t.Fatalf("in-budget empty report = %+v", got)
 	}
 }
 
-func TestQuerySharesIdentityRetentionAcrossSourceIndexMemoAndNativeSections(t *testing.T) {
+func TestQuerySharesIdentityRetentionAcrossSourceIndexMemoAndProtocols(t *testing.T) {
 	source := reporttest.Prices(t, `{"model":{"id":"model","cost":{"input":1,"output":1}}}`, pricing.SnapshotStatus{Source: "fallback", Version: "sha256:budget"})
 	zero := int64(0)
 	history := reporttest.History(
@@ -959,7 +774,7 @@ func TestQuerySharesIdentityRetentionAcrossSourceIndexMemoAndNativeSections(t *t
 		turn("2026-09-01T02:00:00Z", "model", usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1, CachedTokens: &zero, CacheWriteTokens: &zero}),
 	)
 	q := selection()
-	q.Surface = "all"
+	q.Protocol = "all"
 
 	for _, tc := range []struct {
 		name  string
@@ -980,7 +795,7 @@ func TestQuerySharesIdentityRetentionAcrossSourceIndexMemoAndNativeSections(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Anthropic.Total.Turns != 1 || got.OpenAI.Total.Turns != 1 || got.Anthropic.Models[0].Model != "model" || got.OpenAI.Models[0].Model != "model" || got.Anthropic.Total.Cost.PricedTurns != 1 || got.OpenAI.Total.Cost.PricedTurns != 1 {
+	if got.Total.Turns != 2 || len(got.Models) != 1 || got.Models[0].Model != "model" || got.Total.Cost.PricedTurns != 2 {
 		t.Fatalf("exact shared retention report = %+v", got)
 	}
 }

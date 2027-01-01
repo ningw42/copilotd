@@ -67,8 +67,8 @@ func TestUsageStorageFailuresDoNotChangeInferenceReadinessOrWriterAdmission(t *t
 			if err := db.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil || journal != "wal" {
 				t.Fatalf("report failure changed WAL: %s %v", journal, err)
 			}
-			for _, line := range phase4LogLinesContaining(logs.String(), "msg=access", "inbound=/usage/v1/report") {
-				for _, forbidden := range []string{h.cfg.UsageDBPath, "private-row-id", "private-bad-model", "synthetic-do-not-log", "SELECT", "input_tokens", "timezone=", "surface="} {
+			for _, line := range phase4LogLinesContaining(logs.String(), "msg=access", "inbound=/usage/v2/report") {
+				for _, forbidden := range []string{h.cfg.UsageDBPath, "private-row-id", "private-bad-model", "synthetic-do-not-log", "SELECT", "input_tokens", "timezone=", "protocol="} {
 					if strings.Contains(line, forbidden) {
 						t.Fatalf("failure access leaked %q: %s", forbidden, line)
 					}

@@ -34,7 +34,7 @@ func TestUnifiedQueryAccountsBeforeMergingProtocols(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.SchemaVersion != 2 || got.Surface != "" || got.Protocol != "all" || got.Anthropic != nil || got.OpenAI != nil || len(got.Rows) != 1 || len(got.Models) != 1 || got.Rows[0].BucketStart != "2026-09-01" || got.Rows[0].Model != "grok" || got.Models[0].PricingMatch.Provider != "xai" {
+	if got.SchemaVersion != 2 || got.Protocol != "all" || len(got.Rows) != 1 || len(got.Models) != 1 || got.Rows[0].BucketStart != "2026-09-01" || got.Rows[0].Model != "grok" || got.Models[0].PricingMatch.Provider != "xai" {
 		t.Fatalf("unexpected grouping: %+v", got)
 	}
 	want := report.ComparableUsage{
@@ -42,7 +42,7 @@ func TestUnifiedQueryAccountsBeforeMergingProtocols(t *testing.T) {
 		CacheRead: report.Count{Sum: ptr(7), CoveredTurns: 2}, CacheWrite: report.Count{Sum: ptr(0), CoveredTurns: 2},
 		UncachedInput: report.Count{Sum: ptr(33), CoveredTurns: 3},
 	}
-	for _, a := range []report.Aggregate{got.Rows[0].Aggregate, *got.Buckets[0].Total, got.Models[0].Aggregate, got.Total} {
+	for _, a := range []report.Aggregate{got.Rows[0].Aggregate, got.Buckets[0].Total, got.Models[0].Aggregate, got.Total} {
 		if a.Turns != 3 || !reflect.DeepEqual(a.Usage, want) {
 			t.Fatalf("comparable usage: %+v", a)
 		}
@@ -88,7 +88,7 @@ func TestUnifiedPeriodsAndModelsKeepUnknownCountsDistinctFromZero(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, a := range []*report.Aggregate{got.Buckets[2].Total, &empty.Total} {
+	for _, a := range []report.Aggregate{got.Buckets[2].Total, empty.Total} {
 		if a.Turns != 0 || a.Transports == nil || len(a.Transports) != 0 || a.ByProtocol == nil || len(a.ByProtocol) != 0 {
 			t.Fatalf("empty: %+v", a)
 		}

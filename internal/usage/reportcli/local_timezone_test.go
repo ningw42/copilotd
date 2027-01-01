@@ -6,9 +6,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,44 +13,28 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/report"
-	"github.com/ningw42/copilotd/internal/usage/reporthttp"
 	"github.com/ningw42/copilotd/internal/usage/reporttest"
-	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
-// A real store and adapter keep discovery assertions at Run's HTTP/output seam.
-func localTimezoneCommand(t *testing.T) (*reporthttp.Client, Options, *[]string) {
+type timezoneClient struct {
+	reporter  *report.Reporter
+	requested []string
+}
+
+func (c *timezoneClient) FetchReport(ctx context.Context, q report.Query) (report.Report, []byte, error) {
+	c.requested = append(c.requested, q.Timezone)
+	r, err := c.reporter.Query(ctx, q)
+	return r, nil, err
+}
+
+func localTimezoneCommand(t *testing.T) (*timezoneClient, Options) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "private", "usage.db")
-	store, err := sqlitestore.Open(path, logging.ForComponent(slog.New(slog.NewTextHandler(io.Discard, nil)), "internal/usage/sqlitestore"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	at, _ := time.Parse(time.RFC3339, "2026-08-31T23:30:00Z")
-	store.Record(usage.Turn{At: at, Model: "boundary", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 17, OutputTokens: 3}})
-	if result := store.Close(context.Background()); !result.DriverCleanupCompleted || result.FinalFlushLosses != 0 {
-		t.Fatalf("fixture: %+v", result)
-	}
-	var requested []string
-	handler := reporthttp.Handler(report.New(sqlitestore.NewReader(path), reporttest.EmptyPrices(t)).Query)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requested = append(requested, r.URL.Query().Get("timezone"))
-		for _, key := range []string{"Authorization", "X-Api-Key", "Cookie"} {
-			if r.Header.Get(key) != "" {
-				t.Errorf("unexpected %s", key)
-			}
-		}
-		handler.ServeHTTP(w, r)
-	}))
-	t.Cleanup(server.Close)
-	client, err := reporthttp.NewClient(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return client, Options{Endpoint: server.URL, Query: report.Query{Surface: "openai", Since: "2026-09-01", Until: "2026-09-02"}, Timeout: 5 * time.Second}, &requested
+	history := reporttest.History(usage.Turn{At: at, Model: "boundary", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 17, OutputTokens: 3}})
+	client := &timezoneClient{reporter: report.New(history, reporttest.EmptyPrices(t))}
+	return client, Options{Query: report.Query{Protocol: "responses", Since: "2026-09-01", Until: "2026-09-02"}, Timeout: 5 * time.Second}
 }
 
 type timezoneFiles struct {
@@ -136,12 +117,12 @@ func TestCommandRelativeNamedAliasRemainsAmbiguous(t *testing.T) {
 	files.zone("/usr/share/zoneinfo/America/New_York")
 	files.link("/usr/share/zoneinfo/US/Eastern", "../America/New_York")
 	files.link("/etc/localtime", "../usr/share/zoneinfo/US/Eastern")
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = files.system
 	var out bytes.Buffer
 	err := Run(context.Background(), client, options, &out)
-	if err == nil || !strings.Contains(err.Error(), "ambiguous") || len(*requested) != 0 || out.Len() != 0 {
-		t.Fatalf("err=%v requests=%v stdout=%s", err, *requested, out.String())
+	if err == nil || !strings.Contains(err.Error(), "ambiguous") || len(client.requested) != 0 || out.Len() != 0 {
+		t.Fatalf("err=%v requests=%v stdout=%s", err, client.requested, out.String())
 	}
 }
 
@@ -181,12 +162,12 @@ func TestCommandPreviouslyObservedZoneinfoRootMissingFailsBeforeFileOpen(t *test
 		opened = true
 		return os.Open(files.path(name))
 	}
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = files.system
 	var out bytes.Buffer
 	err := Run(context.Background(), client, options, &out)
-	if err == nil || !strings.Contains(err.Error(), "cannot determine a named local timezone") || strings.Contains(err.Error(), "/usr/share/zoneinfo") || strings.Contains(err.Error(), os.ErrNotExist.Error()) || rootObservations != 2 || opened || len(*requested) != 0 || out.Len() != 0 {
-		t.Fatalf("err=%v root observations=%d opened=%t requests=%v stdout=%s", err, rootObservations, opened, *requested, out.String())
+	if err == nil || !strings.Contains(err.Error(), "cannot determine a named local timezone") || strings.Contains(err.Error(), "/usr/share/zoneinfo") || strings.Contains(err.Error(), os.ErrNotExist.Error()) || rootObservations != 2 || opened || len(client.requested) != 0 || out.Len() != 0 {
+		t.Fatalf("err=%v root observations=%d opened=%t requests=%v stdout=%s", err, rootObservations, opened, client.requested, out.String())
 	}
 }
 
@@ -195,14 +176,14 @@ func TestCommandPreservesMacOSVersionedRootAliasSuffix(t *testing.T) {
 	files.zone("/private/timezone-data/Europe/Berlin")
 	files.link("/private/var/db/timezone/tz/2026b.1.0/zoneinfo", "/private/timezone-data")
 	files.link("/etc/localtime", "/private/var/db/timezone/tz/2026b.1.0/zoneinfo/Europe/Berlin")
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = files.system
 	var out bytes.Buffer
 	if err := Run(context.Background(), client, options, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(*requested) != 1 || (*requested)[0] != "Europe/Berlin" {
-		t.Fatalf("requests=%v\n%s", *requested, out.String())
+	if len(client.requested) != 1 || client.requested[0] != "Europe/Berlin" {
+		t.Fatalf("requests=%v\n%s", client.requested, out.String())
 	}
 }
 
@@ -420,12 +401,12 @@ func TestCommandAmbiguousNamedSymlinkChainFailsBeforeHTTP(t *testing.T) {
 	files.zone("/usr/share/zoneinfo/America/New_York")
 	files.link("/usr/share/zoneinfo/US/Eastern", "../America/New_York")
 	files.link("/etc/localtime", "/usr/share/zoneinfo/US/Eastern")
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = files.system
 	var out bytes.Buffer
 	err := Run(context.Background(), client, options, &out)
-	if err == nil || !strings.Contains(err.Error(), "ambiguous") || len(*requested) != 0 || out.Len() != 0 {
-		t.Fatalf("err=%v requests=%v stdout=%s", err, *requested, out.String())
+	if err == nil || !strings.Contains(err.Error(), "ambiguous") || len(client.requested) != 0 || out.Len() != 0 {
+		t.Fatalf("err=%v requests=%v stdout=%s", err, client.requested, out.String())
 	}
 }
 
@@ -435,28 +416,28 @@ func TestCommandDiscoversMacOSVersionedZoneinfo(t *testing.T) {
 	files.link("/etc/localtime", "/var/db/timezone/zoneinfo/Europe/Berlin")
 	files.link("/var", "private/var")
 	files.link("/private/var/db/timezone/zoneinfo", "tz/2026b.1.0/zoneinfo")
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = files.system
 	var out bytes.Buffer
 	if err := Run(context.Background(), client, options, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(*requested) != 1 || (*requested)[0] != "Europe/Berlin" {
-		t.Fatalf("requests=%v\n%s", *requested, out.String())
+	if len(client.requested) != 1 || client.requested[0] != "Europe/Berlin" {
+		t.Fatalf("requests=%v\n%s", client.requested, out.String())
 	}
 }
 
 func TestCommandDiscoversAbsoluteTZZoneFile(t *testing.T) {
 	files := newTimezoneFiles(t, "linux", map[string]string{"TZ": ":/usr/share/lib/zoneinfo/Europe/Berlin"})
 	files.zone("/usr/share/lib/zoneinfo/Europe/Berlin")
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = files.system
 	var out bytes.Buffer
 	if err := Run(context.Background(), client, options, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(*requested) != 1 || (*requested)[0] != "Europe/Berlin" {
-		t.Fatalf("requests=%v\n%s", *requested, out.String())
+	if len(client.requested) != 1 || client.requested[0] != "Europe/Berlin" {
+		t.Fatalf("requests=%v\n%s", client.requested, out.String())
 	}
 }
 
@@ -475,14 +456,14 @@ func TestCommandAcceptsNixOSSystemZoneinfoDataRoot(t *testing.T) {
 			files.zone("/nix/store/fixture-tzdata/share/zoneinfo/Europe/Berlin")
 			files.link("/etc/zoneinfo", "/nix/store/fixture-tzdata/share/zoneinfo")
 			files.link("/etc/localtime", "/nix/store/fixture-tzdata/share/zoneinfo/Europe/Berlin")
-			client, options, requested := localTimezoneCommand(t)
+			client, options := localTimezoneCommand(t)
 			options.localSystem = files.system
 			var out bytes.Buffer
 			if err := Run(context.Background(), client, options, &out); err != nil {
 				t.Fatal(err)
 			}
-			if len(*requested) != 1 || (*requested)[0] != "Europe/Berlin" {
-				t.Fatalf("requests=%v\n%s", *requested, out.String())
+			if len(client.requested) != 1 || client.requested[0] != "Europe/Berlin" {
+				t.Fatalf("requests=%v\n%s", client.requested, out.String())
 			}
 		})
 	}
@@ -493,14 +474,14 @@ func TestCommandDiscoversRelativeSystemSymlinkChain(t *testing.T) {
 	files.zone("/usr/share/zoneinfo/Europe/Berlin")
 	files.link("/etc/localtime", "../etc/selected")
 	files.link("/etc/selected", "../usr/share/zoneinfo/Europe/Berlin")
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = files.system
 	var out bytes.Buffer
 	if err := Run(context.Background(), client, options, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(*requested) != 1 || (*requested)[0] != "Europe/Berlin" {
-		t.Fatalf("requests=%v\n%s", *requested, out.String())
+	if len(client.requested) != 1 || client.requested[0] != "Europe/Berlin" {
+		t.Fatalf("requests=%v\n%s", client.requested, out.String())
 	}
 }
 
@@ -508,19 +489,19 @@ func TestCommandDiscoversSystemTimezoneSymlink(t *testing.T) {
 	files := newTimezoneFiles(t, "linux", nil)
 	files.zone("/usr/share/zoneinfo/Europe/Berlin")
 	files.link("/etc/localtime", "/usr/share/zoneinfo/Europe/Berlin")
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = files.system
 	var out bytes.Buffer
 	if err := Run(context.Background(), client, options, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(*requested) != 1 || (*requested)[0] != "Europe/Berlin" || !strings.Contains(out.String(), "Timezone: Europe/Berlin") {
-		t.Fatalf("requests=%v\n%s", *requested, out.String())
+	if len(client.requested) != 1 || client.requested[0] != "Europe/Berlin" || !strings.Contains(out.String(), "Timezone: Europe/Berlin") {
+		t.Fatalf("requests=%v\n%s", client.requested, out.String())
 	}
 }
 
 func TestCommandInvalidUnixTZNeedsSafeGuidanceBeforeHTTP(t *testing.T) {
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = &localTimezoneSystem{goos: "linux", lookupEnv: func(key string) (string, bool) {
 		if key == "TZ" {
 			return "EST5EDT,M3.2.0,M11.1.0\x1b[31m", true
@@ -529,13 +510,13 @@ func TestCommandInvalidUnixTZNeedsSafeGuidanceBeforeHTTP(t *testing.T) {
 	}}
 	var out bytes.Buffer
 	err := Run(context.Background(), client, options, &out)
-	if err == nil || !strings.Contains(err.Error(), "cannot determine a named local timezone") || !strings.Contains(err.Error(), "--timezone Area/City") || strings.ContainsAny(err.Error(), "\x1b\n") || len(err.Error()) > 300 || len(*requested) != 0 || out.Len() != 0 {
-		t.Fatalf("err=%v requests=%v stdout=%s", err, *requested, out.String())
+	if err == nil || !strings.Contains(err.Error(), "cannot determine a named local timezone") || !strings.Contains(err.Error(), "--timezone Area/City") || strings.ContainsAny(err.Error(), "\x1b\n") || len(err.Error()) > 300 || len(client.requested) != 0 || out.Len() != 0 {
+		t.Fatalf("err=%v requests=%v stdout=%s", err, client.requested, out.String())
 	}
 }
 
 func TestCommandNativeWindowsUsesRepresentativeCLDRMappingAndIgnoresTZ(t *testing.T) {
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = &localTimezoneSystem{
 		goos: "windows",
 		lookupEnv: func(string) (string, bool) {
@@ -550,8 +531,8 @@ func TestCommandNativeWindowsUsesRepresentativeCLDRMappingAndIgnoresTZ(t *testin
 	if err := Run(context.Background(), client, options, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(*requested) != 1 || (*requested)[0] != "America/Chicago" || !strings.Contains(out.String(), "Timezone: America/Chicago") {
-		t.Fatalf("requests=%v stdout=%s", *requested, out.String())
+	if len(client.requested) != 1 || client.requested[0] != "America/Chicago" || !strings.Contains(out.String(), "Timezone: America/Chicago") {
+		t.Fatalf("requests=%v stdout=%s", client.requested, out.String())
 	}
 }
 
@@ -561,7 +542,7 @@ func TestCommandNativeWindowsForbidsNonIdentityHintsAndTerritoryAlone(t *testing
 	// time.Local are intentionally not part of windowsTimezoneEvidence.
 	time.Local = time.FixedZone("Central Standard Time", -6*60*60)
 	t.Cleanup(func() { time.Local = previous })
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = &localTimezoneSystem{
 		goos:      "windows",
 		lookupEnv: func(key string) (string, bool) { return "America/Chicago", key == "TZ" },
@@ -572,13 +553,13 @@ func TestCommandNativeWindowsForbidsNonIdentityHintsAndTerritoryAlone(t *testing
 	}
 	var out bytes.Buffer
 	err := Run(context.Background(), client, options, &out)
-	if err == nil || !strings.Contains(err.Error(), "key is empty or custom") || len(*requested) != 0 || out.Len() != 0 {
-		t.Fatalf("err=%v requests=%v stdout=%s", err, *requested, out.String())
+	if err == nil || !strings.Contains(err.Error(), "key is empty or custom") || len(client.requested) != 0 || out.Len() != 0 {
+		t.Fatalf("err=%v requests=%v stdout=%s", err, client.requested, out.String())
 	}
 }
 
 func TestCommandNativeWindowsDynamicDSTDisabledFailsBeforeHTTP(t *testing.T) {
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = &localTimezoneSystem{
 		goos: "windows",
 		windowsEvidence: func() windowsTimezoneEvidence {
@@ -587,8 +568,8 @@ func TestCommandNativeWindowsDynamicDSTDisabledFailsBeforeHTTP(t *testing.T) {
 	}
 	var out bytes.Buffer
 	err := Run(context.Background(), client, options, &out)
-	if err == nil || !strings.Contains(err.Error(), "dynamic daylight time is disabled") || !strings.Contains(err.Error(), "--timezone Area/City") || len(*requested) != 0 || out.Len() != 0 {
-		t.Fatalf("err=%v requests=%v stdout=%s", err, *requested, out.String())
+	if err == nil || !strings.Contains(err.Error(), "dynamic daylight time is disabled") || !strings.Contains(err.Error(), "--timezone Area/City") || len(client.requested) != 0 || out.Len() != 0 {
+		t.Fatalf("err=%v requests=%v stdout=%s", err, client.requested, out.String())
 	}
 }
 
@@ -596,12 +577,12 @@ func TestCommandCustomZONEINFORequiresOverrideBeforeHTTP(t *testing.T) {
 	t.Setenv("TZ", "") // Even configured UTC cannot bypass a custom data override.
 	t.Setenv("TZDIR", "")
 	t.Setenv("ZONEINFO", "/custom")
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = &localTimezoneSystem{goos: "linux", lookupEnv: os.LookupEnv}
 	var out bytes.Buffer
 	err := Run(context.Background(), client, options, &out)
-	if err == nil || !strings.Contains(err.Error(), "--timezone Area/City") || len(*requested) != 0 || out.Len() != 0 {
-		t.Fatalf("err=%v requests=%v stdout=%s", err, *requested, out.String())
+	if err == nil || !strings.Contains(err.Error(), "--timezone Area/City") || len(client.requested) != 0 || out.Len() != 0 {
+		t.Fatalf("err=%v requests=%v stdout=%s", err, client.requested, out.String())
 	}
 }
 
@@ -609,12 +590,12 @@ func TestCommandCustomTZDIRRequiresOverrideBeforeHTTP(t *testing.T) {
 	t.Setenv("TZ", "Europe/Berlin")
 	t.Setenv("TZDIR", "/custom\x1b[31m")
 	t.Setenv("ZONEINFO", "")
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	options.localSystem = &localTimezoneSystem{goos: "linux", lookupEnv: os.LookupEnv}
 	var out bytes.Buffer
 	err := Run(context.Background(), client, options, &out)
-	if err == nil || !strings.Contains(err.Error(), "cannot determine a named local timezone") || !strings.Contains(err.Error(), "--timezone Area/City") || strings.ContainsAny(err.Error(), "\x1b\n") || len(err.Error()) > 300 || len(*requested) != 0 || out.Len() != 0 {
-		t.Fatalf("unsupported automatic configuration: err=%v requests=%v stdout=%s", err, *requested, out.String())
+	if err == nil || !strings.Contains(err.Error(), "cannot determine a named local timezone") || !strings.Contains(err.Error(), "--timezone Area/City") || strings.ContainsAny(err.Error(), "\x1b\n") || len(err.Error()) > 300 || len(client.requested) != 0 || out.Len() != 0 {
+		t.Fatalf("unsupported automatic configuration: err=%v requests=%v stdout=%s", err, client.requested, out.String())
 	}
 }
 
@@ -625,13 +606,13 @@ func TestCommandUnixTZAllowsOneLeadingColon(t *testing.T) {
 	t.Setenv("TZ", ":US/Eastern")
 	t.Setenv("TZDIR", "")
 	t.Setenv("ZONEINFO", "")
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	var out bytes.Buffer
 	if err := Run(context.Background(), client, options, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(*requested) != 1 || (*requested)[0] != "US/Eastern" || !strings.Contains(out.String(), "Timezone: US/Eastern") {
-		t.Fatalf("requests=%v\n%s", *requested, out.String())
+	if len(client.requested) != 1 || client.requested[0] != "US/Eastern" || !strings.Contains(out.String(), "Timezone: US/Eastern") {
+		t.Fatalf("requests=%v\n%s", client.requested, out.String())
 	}
 }
 
@@ -642,13 +623,13 @@ func TestCommandEmptyUnixTZSelectsConfiguredUTC(t *testing.T) {
 	t.Setenv("TZ", "")
 	t.Setenv("TZDIR", "")
 	t.Setenv("ZONEINFO", "")
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	var out bytes.Buffer
 	if err := Run(context.Background(), client, options, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(*requested) != 1 || (*requested)[0] != "UTC" || !strings.Contains(out.String(), "Timezone: UTC") || !strings.Contains(out.String(), "No stored Turns in the selected range.") {
-		t.Fatalf("configured UTC: requests=%v\n%s", *requested, out.String())
+	if len(client.requested) != 1 || client.requested[0] != "UTC" || !strings.Contains(out.String(), "Timezone: UTC") || !strings.Contains(out.String(), "No stored Turns in the selected range.") {
+		t.Fatalf("configured UTC: requests=%v\n%s", client.requested, out.String())
 	}
 }
 
@@ -662,12 +643,12 @@ func TestCommandDiscoversNamedUnixTimezoneThroughHTTP(t *testing.T) {
 	previous := time.Local
 	time.Local = time.FixedZone("daemon", -7*3600)
 	t.Cleanup(func() { time.Local = previous })
-	client, options, requested := localTimezoneCommand(t)
+	client, options := localTimezoneCommand(t)
 	var out bytes.Buffer
 	if err := Run(context.Background(), client, options, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(*requested) != 1 || (*requested)[0] != "Europe/Berlin" || !strings.Contains(out.String(), "Timezone: Europe/Berlin") || !strings.Contains(out.String(), "boundary") || strings.Contains(out.String(), `"boundary"`) || !strings.Contains(out.String(), "  17 ") {
-		t.Fatalf("terminal-local selection: requests=%v\n%s", *requested, out.String())
+	if len(client.requested) != 1 || client.requested[0] != "Europe/Berlin" || !strings.Contains(out.String(), "Timezone: Europe/Berlin") || !strings.Contains(out.String(), "boundary") || strings.Contains(out.String(), `"boundary"`) || !strings.Contains(out.String(), "  17 ") {
+		t.Fatalf("terminal-local selection: requests=%v\n%s", client.requested, out.String())
 	}
 }

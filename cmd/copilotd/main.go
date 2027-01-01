@@ -203,7 +203,7 @@ func buildCommand(lookupEnv func(string) (string, bool), stdout, stderr io.Write
 
 	usageCmd := &ff.Command{
 		Name: "usage", Usage: "copilotd usage [FLAGS]",
-		ShortHelp: "report persisted Anthropic and OpenAI Turns", Flags: usageFlags,
+		ShortHelp: "report persisted Turns by period and Reported model", Flags: usageFlags,
 		Exec: func(ctx context.Context, args []string) error {
 			if err := rejectSurplusOperands("usage", args, 0); err != nil {
 				return err
@@ -220,7 +220,7 @@ func buildCommand(lookupEnv func(string) (string, bool), stdout, stderr io.Write
 			defer stop()
 			return reportcli.Run(ctx, client, reportcli.Options{
 				Endpoint: cfg.Endpoint, Timezone: cfg.Timezone, Details: cfg.Details, JSON: cfg.JSON, Timeout: cfg.Timeout,
-				Query: report.Query{Period: cfg.Period, Since: cfg.Since, Until: cfg.Until, Surface: cfg.Surface, Model: cfg.Model},
+				Query: report.Query{Period: cfg.Period, Since: cfg.Since, Until: cfg.Until, Protocol: report.ProtocolFilter(cfg.Protocol), Model: cfg.Model},
 			}, stdout)
 		},
 	}
