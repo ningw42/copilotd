@@ -76,7 +76,7 @@ func TestStoreConcurrentProcessesOpenRecordAndClose(t *testing.T) {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != sqlitestore.SchemaVersion() {
 		t.Fatalf("shared user_version = %d, %v; want %d", version, err, sqlitestore.SchemaVersion())
 	}
-	rows, err := db.Query("SELECT response_id, input_tokens, output_tokens FROM openai_turn ORDER BY response_id")
+	rows, err := db.Query("SELECT completion_id, native_usage->>'input_tokens', native_usage->>'output_tokens' FROM turn ORDER BY completion_id")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -30,7 +30,7 @@ func testStoreLogger(output io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(output, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
-func openStore(t *testing.T, output io.Writer) (string, *sqlitestore.Store) {
+func openStore(t testing.TB, output io.Writer) (string, *sqlitestore.Store) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "private", "usage.db")
 	store, err := sqlitestore.Open(path, testStoreLogger(output))
@@ -40,7 +40,7 @@ func openStore(t *testing.T, output io.Writer) (string, *sqlitestore.Store) {
 	return path, store
 }
 
-func closeStore(t *testing.T, store *sqlitestore.Store) sqlitestore.Report {
+func closeStore(t testing.TB, store *sqlitestore.Store) sqlitestore.Report {
 	t.Helper()
 	store.StopAdmission()
 	ctx, cancel := context.WithTimeout(context.Background(), fixtureStoreCloseTimeout)
@@ -75,7 +75,7 @@ func waitForStoreQueueToDrain(t *testing.T, store *sqlitestore.Store) {
 
 func ptr(value int64) *int64 { return &value }
 
-func TestStoreCreatesCurrentSchemaAndRoundTripsBothNativeTables(t *testing.T) {
+func TestStoreCreatesCurrentSchemaAndRoundTripsBothProtocols(t *testing.T) {
 	path, store := openStore(t, io.Discard)
 	at := time.UnixMilli(1_700_000_000_123)
 	store.Record(usage.Turn{
@@ -116,154 +116,62 @@ func TestStoreCreatesCurrentSchemaAndRoundTripsBothNativeTables(t *testing.T) {
 		t.Fatalf("journal_mode = %q, %v; want wal", journal, err)
 	}
 
-	var (
-		anthropicUTC, anthropicRequest, messageID, anthropicModel, anthropicTransport string
-		anthropicInput, anthropicOutput, cacheCreation, ephemeral5m, thinking         int64
-		cacheRead, ephemeral1h                                                        sql.NullInt64
-	)
-	err := db.QueryRow(`SELECT at_utc, request_id, message_id, model, transport,
-		input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens,
-		ephemeral_5m_input_tokens, ephemeral_1h_input_tokens, thinking_tokens
-		FROM anthropic_turn`).Scan(
-		&anthropicUTC, &anthropicRequest, &messageID, &anthropicModel, &anthropicTransport,
-		&anthropicInput, &anthropicOutput, &cacheCreation, &cacheRead, &ephemeral5m, &ephemeral1h, &thinking,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if anthropicUTC != "2023-11-14T22:13:20.123Z" || anthropicRequest != "same-correlation" || messageID != "msg-reused" ||
-		anthropicModel != "claude-reported" || anthropicTransport != "buffered" || anthropicInput != 12 || anthropicOutput != 9 ||
-		cacheCreation != 0 || cacheRead.Valid || ephemeral5m != 0 || ephemeral1h.Valid || thinking != 4 {
-		t.Errorf("Anthropic row = utc:%q request:%q message:%q model:%q transport:%q usage:[%d %d %d %#v %d %#v %d]",
-			anthropicUTC, anthropicRequest, messageID, anthropicModel, anthropicTransport,
-			anthropicInput, anthropicOutput, cacheCreation, cacheRead, ephemeral5m, ephemeral1h, thinking)
-	}
-
-	rows, err := db.Query(`SELECT response_id, turn_index, input_tokens, cached_tokens,
-		cache_write_tokens, output_tokens, reasoning_tokens, total_tokens
-		FROM openai_turn ORDER BY id`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	type openAIRow struct {
-		responseID                 string
-		turnIndex                  int
-		input, output              int64
-		cached, cacheWrite, reason sql.NullInt64
-		total                      sql.NullInt64
-	}
-	var got []openAIRow
-	for rows.Next() {
-		var row openAIRow
-		if err := rows.Scan(&row.responseID, &row.turnIndex, &row.input, &row.cached, &row.cacheWrite, &row.output, &row.reason, &row.total); err != nil {
-			t.Fatal(err)
-		}
-		got = append(got, row)
-	}
-	want := []openAIRow{
-		{responseID: "resp-reused", input: 8012, cached: sql.NullInt64{Int64: 6000, Valid: true}, cacheWrite: sql.NullInt64{Int64: 2000, Valid: true}, output: 9, reason: sql.NullInt64{Int64: 0, Valid: true}},
-		{responseID: "resp-reused", input: 0, output: 0},
+	got := externalRows(t, db, `SELECT at_utc,protocol,format_version,request_id,completion_id,turn_index,model,transport,native_usage,evidence FROM turn ORDER BY id`)
+	want := [][]any{
+		{"2023-11-14T22:13:20.123Z", "messages", int64(1), "same-correlation", "msg-reused", int64(0), "claude-reported", "buffered", `{"input_tokens":12,"output_tokens":9,"cache_creation_input_tokens":0,"ephemeral_5m_input_tokens":0,"thinking_tokens":4}`, nil},
+		{"2023-11-14T22:13:20.123Z", "responses", int64(1), "same-correlation", "resp-reused", int64(0), "gpt-reported", "buffered", `{"input_tokens":8012,"output_tokens":9,"cached_tokens":6000,"cache_write_tokens":2000,"reasoning_tokens":0}`, nil},
+		{"2023-11-14T22:13:20.123Z", "responses", int64(1), "same-correlation", "resp-reused", int64(0), "gpt-reported", "buffered", `{"input_tokens":0,"output_tokens":0}`, nil},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("OpenAI rows = %#v, want %#v", got, want)
+		t.Fatalf("stored Turns = %#v, want %#v", got, want)
 	}
 }
 
-func TestStoreCurrentSchemaPreservesNativeContractAndAppendsOptionalMetadata(t *testing.T) {
+func TestStoreCurrentSchemaIsProtocolNeutral(t *testing.T) {
 	path, store := openStore(t, io.Discard)
 	if report := closeStore(t, store); !report.DriverCleanupCompleted {
 		t.Fatalf("Close report = %+v", report)
 	}
 	db := openExternal(t, path)
 
-	type column struct {
-		name, typ string
-		notNull   int
-		hidden    int
+	columns := externalRows(t, db, `SELECT name,type,"notnull",hidden FROM pragma_table_xinfo('turn') ORDER BY cid`)
+	want := [][]any{
+		{"id", "INTEGER", int64(0), int64(0)}, {"at_ms", "INTEGER", int64(1), int64(0)}, {"at_utc", "TEXT", int64(0), int64(2)},
+		{"protocol", "TEXT", int64(1), int64(0)}, {"format_version", "INTEGER", int64(1), int64(0)}, {"transport", "TEXT", int64(1), int64(0)},
+		{"request_id", "TEXT", int64(1), int64(0)}, {"completion_id", "TEXT", int64(1), int64(0)}, {"turn_index", "INTEGER", int64(1), int64(0)},
+		{"model", "TEXT", int64(1), int64(0)}, {"requested_model", "TEXT", int64(0), int64(0)}, {"native_usage", "TEXT", int64(1), int64(0)}, {"evidence", "TEXT", int64(0), int64(0)},
 	}
-	assertColumns := func(table string, want []column) {
-		t.Helper()
-		rows, err := db.Query("PRAGMA table_xinfo(" + table + ")")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer rows.Close()
-		var got []column
-		for rows.Next() {
-			var cid, pk int
-			var name, typ string
-			var notNull, hidden int
-			var defaultValue any
-			if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk, &hidden); err != nil {
-				t.Fatal(err)
-			}
-			got = append(got, column{name: name, typ: typ, notNull: notNull, hidden: hidden})
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("%s columns = %#v, want %#v", table, got, want)
-		}
+	if !reflect.DeepEqual(columns, want) {
+		t.Fatalf("turn columns = %v, want %v", columns, want)
 	}
-	assertColumns("anthropic_turn", []column{
-		{name: "id", typ: "INTEGER"}, {name: "at_ms", typ: "INTEGER", notNull: 1},
-		{name: "at_utc", typ: "TEXT", hidden: 2}, {name: "request_id", typ: "TEXT", notNull: 1},
-		{name: "message_id", typ: "TEXT", notNull: 1}, {name: "turn_index", typ: "INTEGER", notNull: 1},
-		{name: "model", typ: "TEXT", notNull: 1}, {name: "transport", typ: "TEXT", notNull: 1},
-		{name: "input_tokens", typ: "INTEGER", notNull: 1}, {name: "output_tokens", typ: "INTEGER", notNull: 1},
-		{name: "cache_creation_input_tokens", typ: "INTEGER"}, {name: "cache_read_input_tokens", typ: "INTEGER"},
-		{name: "ephemeral_5m_input_tokens", typ: "INTEGER"}, {name: "ephemeral_1h_input_tokens", typ: "INTEGER"},
-		{name: "thinking_tokens", typ: "INTEGER"}, {name: "requested_model", typ: "TEXT"},
-	})
-	assertColumns("openai_turn", []column{
-		{name: "id", typ: "INTEGER"}, {name: "at_ms", typ: "INTEGER", notNull: 1},
-		{name: "at_utc", typ: "TEXT", hidden: 2}, {name: "request_id", typ: "TEXT", notNull: 1},
-		{name: "response_id", typ: "TEXT", notNull: 1}, {name: "turn_index", typ: "INTEGER", notNull: 1},
-		{name: "model", typ: "TEXT", notNull: 1}, {name: "transport", typ: "TEXT", notNull: 1},
-		{name: "input_tokens", typ: "INTEGER", notNull: 1}, {name: "cached_tokens", typ: "INTEGER"},
-		{name: "cache_write_tokens", typ: "INTEGER"}, {name: "output_tokens", typ: "INTEGER", notNull: 1},
-		{name: "reasoning_tokens", typ: "INTEGER"}, {name: "total_tokens", typ: "INTEGER"},
-		{name: "requested_model", typ: "TEXT"}, {name: "service_tier", typ: "TEXT"},
-	})
-
-	for table, fragments := range map[string][]string{
-		"anthropic_turn": {"STRICT", "strftime('%Y-%m-%dT%H:%M:%fZ', at_ms/1000.0, 'unixepoch')", "transport IN ('buffered','sse')"},
-		"openai_turn":    {"STRICT", "strftime('%Y-%m-%dT%H:%M:%fZ', at_ms/1000.0, 'unixepoch')", "transport IN ('buffered','sse','websocket')"},
+	if got := externalRows(t, db, "SELECT type,name FROM sqlite_schema ORDER BY name"); !reflect.DeepEqual(got, [][]any{{"table", "turn"}, {"index", "turn_at"}}) {
+		t.Fatalf("unexpected schema objects %v", got)
+	}
+	if got := externalRows(t, db, `SELECT strict FROM pragma_table_list WHERE name='turn'`); !reflect.DeepEqual(got, [][]any{{int64(1)}}) {
+		t.Fatal(got)
+	}
+	if got := externalRows(t, db, `SELECT name FROM pragma_index_info('turn_at')`); !reflect.DeepEqual(got, [][]any{{"at_ms"}}) {
+		t.Fatal(got)
+	}
+	// v4 permits a future Protocol but not an invalid representation.
+	if _, err := db.Exec(`INSERT INTO turn(at_ms,protocol,transport,request_id,completion_id,turn_index,model,native_usage)
+		VALUES(2,'future','buffered','r','c',0,'m','{}')`); err != nil {
+		t.Fatal(err)
+	}
+	if got := externalRows(t, db, "SELECT format_version FROM turn"); !reflect.DeepEqual(got, [][]any{{int64(1)}}) {
+		t.Fatal(got)
+	}
+	for _, change := range []string{
+		"protocol=''", "protocol=printf('%065d',0)", "format_version=0", "transport='other'", "turn_index='bad'",
+		"native_usage='[]'", "native_usage='not-json'", "native_usage=jsonb('{}')", "native_usage=json_object('long',printf('%01024d',0))",
+		"evidence='1'", "evidence='{bad:1}'", "evidence=jsonb('{}')",
 	} {
-		var ddl string
-		if err := db.QueryRow(`SELECT sql FROM sqlite_schema WHERE type='table' AND name=?`, table).Scan(&ddl); err != nil {
-			t.Fatal(err)
-		}
-		for _, fragment := range fragments {
-			if !strings.Contains(ddl, fragment) {
-				t.Errorf("%s DDL missing %q:\n%s", table, fragment, ddl)
-			}
+		if _, err := db.Exec("UPDATE turn SET " + change); err == nil {
+			t.Errorf("accepted %s", change)
 		}
 	}
-	for name, table := range map[string]string{"anthropic_turn_at": "anthropic_turn", "openai_turn_at": "openai_turn"} {
-		var ddl string
-		if err := db.QueryRow(`SELECT sql FROM sqlite_schema WHERE type='index' AND name=? AND tbl_name=?`, name, table).Scan(&ddl); err != nil {
-			t.Fatalf("index %s: %v", name, err)
-		}
-		if ddl != "CREATE INDEX "+name+" ON "+table+"(at_ms)" {
-			t.Errorf("index %s DDL = %q", name, ddl)
-		}
-	}
-
-	for _, statement := range []string{
-		`INSERT INTO anthropic_turn (at_ms,request_id,message_id,turn_index,model,transport,input_tokens,output_tokens) VALUES (1,'r','m',0,'x','websocket',1,1)`,
-		`INSERT INTO openai_turn (at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens) VALUES (1,'r','r',0,'x','bogus',1,1)`,
-		`INSERT INTO openai_turn (at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens) VALUES (1,'r','r',0,'x','buffered','not-an-int',1)`,
-	} {
-		if _, err := db.Exec(statement); err == nil {
-			t.Errorf("constraint accepted invalid SQL: %s", statement)
-		}
-	}
-	if _, err := db.Exec(`INSERT INTO openai_turn (at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens) VALUES (2,'r','numeric-text',0,'x','buffered','12','3')`); err != nil {
-		t.Errorf("STRICT rejected losslessly convertible numeric text: %v", err)
-	}
-	var inputType string
-	if err := db.QueryRow(`SELECT typeof(input_tokens) FROM openai_turn WHERE response_id='numeric-text'`).Scan(&inputType); err != nil || inputType != "integer" {
-		t.Errorf("numeric text stored type = %q, %v; want integer", inputType, err)
+	if got := externalRows(t, db, `SELECT json_valid('{"n":1}',1),json_valid('{n:1}',1),json_valid(jsonb('{}'),1),json_valid(jsonb('{}'),4)`); !reflect.DeepEqual(got, [][]any{{int64(1), int64(0), int64(0), int64(1)}}) {
+		t.Fatalf("pinned driver JSON flags: %v", got)
 	}
 }
 
@@ -297,7 +205,7 @@ func TestStoreConcurrentFreshOpenersShareOneMigratedDatabase(t *testing.T) {
 	db := openExternal(t, path)
 	var version, count int
 	_ = db.QueryRow("PRAGMA user_version").Scan(&version)
-	_ = db.QueryRow("SELECT count(*) FROM openai_turn").Scan(&count)
+	_ = db.QueryRow("SELECT count(*) FROM turn").Scan(&count)
 	if version != sqlitestore.SchemaVersion() || count != 2 {
 		t.Errorf("shared database version/count = %d/%d, want %d/2", version, count, sqlitestore.SchemaVersion())
 	}
@@ -371,7 +279,7 @@ func TestStoreReopenIsNoOpAndFutureSchemaFailsClosed(t *testing.T) {
 	}
 	db := openExternal(t, path)
 	var count int
-	if err := db.QueryRow(`SELECT count(*) FROM openai_turn WHERE response_id='preserved'`).Scan(&count); err != nil || count != 1 {
+	if err := db.QueryRow(`SELECT count(*) FROM turn WHERE completion_id='preserved'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("preserved rows = %d, %v; want 1", count, err)
 	}
 	future := sqlitestore.SchemaVersion() + 1
@@ -442,7 +350,7 @@ func TestStoreFlushesOnTimerAndShutdown(t *testing.T) {
 				deadline := time.Now().Add(2 * time.Second)
 				for {
 					var count int
-					err := db.QueryRow("SELECT count(*) FROM openai_turn").Scan(&count)
+					err := db.QueryRow("SELECT count(*) FROM turn").Scan(&count)
 					if err == nil && count == tc.count {
 						break
 					}
@@ -457,7 +365,7 @@ func TestStoreFlushesOnTimerAndShutdown(t *testing.T) {
 			}
 			db := openExternal(t, path)
 			var count int
-			if err := db.QueryRow("SELECT count(*) FROM openai_turn").Scan(&count); err != nil || count != tc.count {
+			if err := db.QueryRow("SELECT count(*) FROM turn").Scan(&count); err != nil || count != tc.count {
 				t.Fatalf("rows after Close = %d, %v; want %d", count, err, tc.count)
 			}
 		})
@@ -471,7 +379,7 @@ func TestStoreWALAllowsExternalReadSnapshotWhileWriterCommits(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	var snapshotCount int
 	for {
-		err := reader.QueryRow("SELECT count(*) FROM openai_turn").Scan(&snapshotCount)
+		err := reader.QueryRow("SELECT count(*) FROM turn").Scan(&snapshotCount)
 		if err == nil && snapshotCount == 1 {
 			break
 		}
@@ -484,7 +392,7 @@ func TestStoreWALAllowsExternalReadSnapshotWhileWriterCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Establish the held snapshot before admitting the later batch.
-	if err := reader.QueryRow("SELECT count(*) FROM openai_turn").Scan(&snapshotCount); err != nil || snapshotCount != 1 {
+	if err := reader.QueryRow("SELECT count(*) FROM turn").Scan(&snapshotCount); err != nil || snapshotCount != 1 {
 		t.Fatalf("initial reader snapshot = %d, %v; want 1", snapshotCount, err)
 	}
 	for i := range 128 {
@@ -494,7 +402,7 @@ func TestStoreWALAllowsExternalReadSnapshotWhileWriterCommits(t *testing.T) {
 	deadline = time.Now().Add(2 * time.Second)
 	for {
 		var count int
-		err := observer.QueryRow("SELECT count(*) FROM openai_turn").Scan(&count)
+		err := observer.QueryRow("SELECT count(*) FROM turn").Scan(&count)
 		if err == nil && count == 129 {
 			break
 		}
@@ -503,13 +411,13 @@ func TestStoreWALAllowsExternalReadSnapshotWhileWriterCommits(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := reader.QueryRow("SELECT count(*) FROM openai_turn").Scan(&snapshotCount); err != nil || snapshotCount != 1 {
+	if err := reader.QueryRow("SELECT count(*) FROM turn").Scan(&snapshotCount); err != nil || snapshotCount != 1 {
 		t.Errorf("held reader snapshot = %d, %v; want stable 1", snapshotCount, err)
 	}
 	if _, err := reader.Exec("COMMIT"); err != nil {
 		t.Fatal(err)
 	}
-	if err := reader.QueryRow("SELECT count(*) FROM openai_turn").Scan(&snapshotCount); err != nil || snapshotCount != 129 {
+	if err := reader.QueryRow("SELECT count(*) FROM turn").Scan(&snapshotCount); err != nil || snapshotCount != 129 {
 		t.Errorf("reader after commit = %d, %v; want 129", snapshotCount, err)
 	}
 	if report := closeStore(t, store); !report.DriverCleanupCompleted || report.RuntimeWriteLosses != 0 {
@@ -554,10 +462,10 @@ func TestStoreRuntimeContentionLosesOneBatchThenRecovers(t *testing.T) {
 	}
 	db := openExternal(t, path)
 	var count int
-	if err := db.QueryRow(`SELECT count(*) FROM openai_turn WHERE response_id='recovered-after-contention'`).Scan(&count); err != nil || count != 1 {
+	if err := db.QueryRow(`SELECT count(*) FROM turn WHERE completion_id='recovered-after-contention'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("recovery rows = %d, %v; want 1", count, err)
 	}
-	if err := db.QueryRow(`SELECT count(*) FROM openai_turn WHERE response_id LIKE 'lost-%'`).Scan(&count); err != nil || count != 0 {
+	if err := db.QueryRow(`SELECT count(*) FROM turn WHERE completion_id LIKE 'lost-%'`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("replayed failed rows = %d, %v; want 0", count, err)
 	}
 }
@@ -603,10 +511,10 @@ func TestStoreDeadlineEdgeBeginCleanupAllowsLaterBatchAndOtherWriter(t *testing.
 	}
 	db := openExternal(t, path)
 	var firstCount, recoveredCount int
-	if err := db.QueryRow(`SELECT count(*) FROM openai_turn WHERE response_id GLOB 'edge-[0-9]*'`).Scan(&firstCount); err != nil {
+	if err := db.QueryRow(`SELECT count(*) FROM turn WHERE completion_id GLOB 'edge-[0-9]*'`).Scan(&firstCount); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueryRow(`SELECT count(*) FROM openai_turn WHERE response_id='edge-recovered'`).Scan(&recoveredCount); err != nil {
+	if err := db.QueryRow(`SELECT count(*) FROM turn WHERE completion_id='edge-recovered'`).Scan(&recoveredCount); err != nil {
 		t.Fatal(err)
 	}
 	if uint64(firstCount)+report.RuntimeWriteLosses != 128 || recoveredCount != 1 {
@@ -645,6 +553,48 @@ func TestStoreFullQueueDropsPromptlyWithoutSynchronousLogging(t *testing.T) {
 	}
 }
 
+func TestStoreRejectsUnencodableBatchBeforeLock(t *testing.T) {
+	path, store := openStore(t, io.Discard)
+	locker := openExternal(t, path)
+	if _, err := locker.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Exec("ROLLBACK")
+	for range 128 {
+		store.Record(usage.Turn{Transport: usage.TransportSSE, Usage: usage.MessagesUsage{OutputTokens: -1}})
+	}
+	store.StopAdmission()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if got := store.Close(ctx); got != (sqlitestore.Report{EncodeLosses: 128, DriverCleanupCompleted: true}) {
+		t.Fatalf("invalid batch waited for SQLite or lost accounting: %+v", got)
+	}
+}
+
+func TestStoreEncodeLossesIsolateInvalidTurns(t *testing.T) {
+	path, store := openStore(t, io.Discard)
+	good := usage.Turn{Transport: usage.TransportSSE, Usage: usage.MessagesUsage{InputTokens: 2}, CompletionID: "keep"}
+	store.Record(good)
+	for _, bad := range []usage.Turn{
+		{}, {Transport: usage.TransportSSE, Usage: (*usage.ResponsesUsage)(nil)},
+		{Transport: usage.TransportWebSocket, Usage: usage.MessagesUsage{}},
+		{Transport: "bad", Usage: usage.ResponsesUsage{}},
+		{Transport: usage.TransportWebSocket, RequestedModel: textPtr(""), Usage: usage.ResponsesUsage{}},
+		{Transport: usage.TransportSSE, TurnIndex: -1, Usage: usage.ResponsesUsage{}},
+		{Transport: usage.TransportSSE, Usage: usage.ResponsesUsage{TotalTokens: ptr(-1)}},
+		{Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{}, Evidence: usage.Evidence{ServiceTier: textPtr("\xff")}},
+	} {
+		store.Record(bad)
+	}
+	store.Record(good)
+	store.StopAdmission()
+	store.Record(good)
+	result := closeStore(t, store)
+	if got := externalRows(t, openExternal(t, path), "SELECT completion_id FROM turn"); !reflect.DeepEqual(got, [][]any{{"keep"}, {"keep"}}) || result != (sqlitestore.Report{EncodeLosses: 8, LateAfterCutoffDrops: 1, DriverCleanupCompleted: true}) {
+		t.Fatalf("persisted=%v, settlement=%+v", got, result)
+	}
+}
+
 func TestStoreFailedBatchIsLostAndWriterContinuesWithoutReplay(t *testing.T) {
 	handler := &storeLogHandler{}
 	path := filepath.Join(t.TempDir(), "private", "usage.db")
@@ -652,10 +602,10 @@ func TestStoreFailedBatchIsLostAndWriterContinuesWithoutReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// One invalid transport poisons this complete transaction. The valid row in
-	// the same batch must not be replayed later.
+	// A real INSERT error rolls back even the earlier valid peer.
+	rejectInsert(t, path, "failed-invalid")
 	store.Record(usage.Turn{At: time.UnixMilli(1), CompletionID: "failed-valid", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
-	store.Record(usage.Turn{At: time.UnixMilli(2), CompletionID: "failed-invalid", Model: "m", Transport: usage.Transport("invalid"), Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+	store.Record(usage.Turn{At: time.UnixMilli(2), CompletionID: "failed-invalid", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
 	waitForStoreLog(t, handler, "usage observations lost", 3*time.Second)
 	store.Record(usage.Turn{At: time.UnixMilli(3), CompletionID: "recovered", Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 2, OutputTokens: 3}})
 	waitForStoreLog(t, handler, "usage storage recovered", 3*time.Second)
@@ -664,7 +614,7 @@ func TestStoreFailedBatchIsLostAndWriterContinuesWithoutReplay(t *testing.T) {
 		t.Fatalf("Close report = %+v, want two runtime losses and completed cleanup", report)
 	}
 	db := openExternal(t, path)
-	rows, err := db.Query("SELECT response_id FROM openai_turn ORDER BY id")
+	rows, err := db.Query("SELECT completion_id FROM turn ORDER BY id")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -730,7 +680,7 @@ func TestStoreConcurrentSettlementNeverDoubleCountsInFlightAdmissions(t *testing
 		}()
 		producers.Wait()
 		report := <-closeResult
-		losses := report.QueueFullDrops + report.RuntimeWriteLosses + report.LateAfterCutoffDrops + report.FinalFlushLosses
+		losses := report.QueueFullDrops + report.EncodeLosses + report.RuntimeWriteLosses + report.LateAfterCutoffDrops + report.FinalFlushLosses
 		if losses > calls {
 			t.Fatalf("attempt %d reported %d outcomes for %d Record calls: %+v", attempt, losses, calls, report)
 		}
@@ -752,6 +702,7 @@ func TestStoreFinalSettlementCountsEveryCompletedRecordExactlyOnce(t *testing.T)
 				t.Fatal(err)
 			}
 			const admitted = 17
+			store.Record(usage.Turn{})
 			for index := range admitted {
 				store.Record(usage.Turn{At: time.UnixMilli(int64(index + 1)), CompletionID: fmt.Sprintf("held-%d", index), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
 			}
@@ -764,8 +715,8 @@ func TestStoreFinalSettlementCountsEveryCompletedRecordExactlyOnce(t *testing.T)
 			report := store.Close(ctx)
 			cancel()
 			_, _ = locker.Exec("ROLLBACK")
-			if report.QueueFullDrops != 0 || report.RuntimeWriteLosses != 0 || report.LateAfterCutoffDrops != late || report.FinalFlushLosses != admitted {
-				t.Fatalf("settled report = %+v, want exactly %d admitted unconfirmed plus %d late", report, admitted, late)
+			if report.QueueFullDrops != 0 || report.RuntimeWriteLosses != 0 || report.LateAfterCutoffDrops != late || report.EncodeLosses != 1 || report.FinalFlushLosses != admitted {
+				t.Fatalf("settled report = %+v, want exactly %d admitted unconfirmed plus one encode loss and %d late", report, admitted, late)
 			}
 			// A worker finishing after the published unconfirmed settlement cannot
 			// settle the same Turns again or change a later Close result.
@@ -829,11 +780,11 @@ func TestStoreRecordsImmutableValuesWithConcurrentProducersAndCutoff(t *testing.
 	}
 	db := openExternal(t, path)
 	var cached int64
-	if err := db.QueryRow(`SELECT cached_tokens FROM openai_turn WHERE response_id='immutable'`).Scan(&cached); err != nil || cached != 7 {
+	if err := db.QueryRow(`SELECT native_usage->>'cached_tokens' FROM turn WHERE completion_id='immutable'`).Scan(&cached); err != nil || cached != 7 {
 		t.Fatalf("immutable cached_tokens = %d, %v; want submitted value 7", cached, err)
 	}
 	var count int
-	if err := db.QueryRow("SELECT count(*) FROM openai_turn").Scan(&count); err != nil || count != 401 {
+	if err := db.QueryRow("SELECT count(*) FROM turn").Scan(&count); err != nil || count != 401 {
 		t.Fatalf("rows = %d, %v; want 401 admitted Turns", count, err)
 	}
 }
@@ -946,7 +897,7 @@ func TestStoreFinalAggregateUsesGovernedBoundedLossFields(t *testing.T) {
 	}
 	line := logs.String()
 	for _, want := range []string{
-		"usage store finalized", logging.QueueFullDropsKey + "=0", logging.RuntimeWriteLossesKey + "=0",
+		"usage store finalized", logging.QueueFullDropsKey + "=0", logging.EncodeLossesKey + "=0", logging.RuntimeWriteLossesKey + "=0",
 		logging.LateAfterCutoffDropsKey + "=1", logging.FinalFlushLossesKey + "=0",
 		logging.DriverCleanupCompletedKey + "=true",
 	} {

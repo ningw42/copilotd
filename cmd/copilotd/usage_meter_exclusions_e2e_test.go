@@ -60,7 +60,7 @@ func TestServeLifecycleUsageMeterExcludesCountTokensAndCatalogs(t *testing.T) {
 	// Positive controls keep an accidentally disabled meter from satisfying
 	// every exclusion. The only rows after all requests must be these two.
 	for _, surface := range bufferedUsageSurfaceCases {
-		resp, body := doUsagePOST(t, context.Background(), harness.baseURL, surface.path, "included-"+surface.table, `{}`)
+		resp, body := doUsagePOST(t, context.Background(), harness.baseURL, surface.path, "included-"+surface.protocol, `{}`)
 		if resp.StatusCode != http.StatusOK || string(body) != surface.completion {
 			t.Fatalf("inference control = %d %q, want unchanged completion", resp.StatusCode, body)
 		}
@@ -144,12 +144,12 @@ func TestServeLifecycleUsageMeterExcludesCountTokensAndCatalogs(t *testing.T) {
 			t.Errorf("unexpected Chain for non-inference request: %s", line)
 		}
 	}
-	for _, table := range []string{"openai_turn", "anthropic_turn"} {
-		if got := queryUsageCount(t, db, table, ""); got != 1 {
-			t.Errorf("%s rows = %d, want only the inference control and no excluded-route rows", table, got)
+	for _, protocol := range []string{"responses", "messages"} {
+		if got := queryUsageCount(t, db, protocol, ""); got != 1 {
+			t.Errorf("%s rows = %d, want only the inference control and no excluded-route rows", protocol, got)
 		}
-		if got := queryUsageCount(t, db, table, "request_id = ?", "included-"+table); got != 1 {
-			t.Errorf("%s inference control rows = %d, want 1", table, got)
+		if got := queryUsageCount(t, db, protocol, "request_id = ?", "included-"+protocol); got != 1 {
+			t.Errorf("%s inference control rows = %d, want 1", protocol, got)
 		}
 	}
 }

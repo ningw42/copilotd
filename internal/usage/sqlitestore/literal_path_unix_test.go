@@ -37,7 +37,7 @@ func queryLiteralVersionAndCount(t *testing.T, path string) (int, int) {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("query literal %q version: %v", path, err)
 	}
-	if err := db.QueryRow("SELECT count(*) FROM openai_turn").Scan(&count); err != nil {
+	if err := db.QueryRow("SELECT count(*) FROM turn").Scan(&count); err != nil {
 		t.Fatalf("query literal %q rows: %v", path, err)
 	}
 	return version, count

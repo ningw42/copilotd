@@ -6,7 +6,7 @@ import (
 )
 
 // NativeCount declares one Protocol-native token count of U. Its name is also
-// the storage column, the Usage report metric name and the report wire key.
+// the storage JSON key, the Usage report metric name and the report wire key.
 // Its path locates the count inside the provider's usage object, with a dot
 // separating a detail container from the count within it. A required count
 // must be reported by every qualifying completion. The semantic meaning of the
@@ -20,7 +20,7 @@ type NativeCount[U Usage] struct {
 	set      func(*U, int64)
 }
 
-// Name is the count's column, report metric and wire key.
+// Name is the count's storage key, report metric and wire key.
 func (c NativeCount[U]) Name() string { return c.name }
 
 // Path locates the count in the provider's usage object, for example

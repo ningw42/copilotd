@@ -26,6 +26,7 @@ func TestRunServeUsageSchemaFailurePrecedesBind(t *testing.T) {
 		pragma  string
 		wantErr []string
 	}{
+		{name: "negative version", version: -1, pragma: "PRAGMA user_version=-1", wantErr: []string{"schema version -1"}},
 		{name: "future version", version: future, pragma: fmt.Sprintf("PRAGMA user_version=%d", future), wantErr: []string{fmt.Sprintf("schema version %d", future), fmt.Sprintf("supported version %d", sqlitestore.SchemaVersion())}},
 		{name: "conflicting migration", version: 0, pragma: "PRAGMA user_version=0", wantErr: []string{"migration 1", "openai_turn"}},
 	} {

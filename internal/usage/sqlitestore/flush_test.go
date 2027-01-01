@@ -19,7 +19,7 @@ func TestStoreBatchFillFlushesBeforeTimer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "private", "usage.db")
-	store, err := openStore(path, slog.New(slog.NewTextHandler(io.Discard, nil)), sql.Open, time.Hour)
+	store, err := openStore(t.Context(), path, slog.New(slog.NewTextHandler(io.Discard, nil)), sql.Open, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestStoreBatchFillFlushesBeforeTimer(t *testing.T) {
 	defer poll.Stop()
 	for {
 		var count int
-		err := db.QueryRowContext(ctx, "SELECT count(*) FROM openai_turn").Scan(&count)
+		err := db.QueryRowContext(ctx, "SELECT count(*) FROM turn").Scan(&count)
 		if err == nil && count == 128 {
 			return
 		}

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ningw42/copilotd/internal/usage/pricing"
+	"github.com/ningw42/copilotd/internal/usage/report"
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
@@ -76,7 +76,7 @@ func TestPinnedDriverFirstReadOnlyWALConnections(t *testing.T) {
 	}
 }
 
-func TestPinnedDriverServiceTierLookupCandidates(t *testing.T) {
+func TestPinnedDriverEvidenceCandidates(t *testing.T) {
 	// Synthetic values characterize the prescribed SQL expression at the real
 	// driver boundary. This is NOT the production-query regression oracle:
 	// TestQueryBoundsUnrecognizedOpenAIServiceTierBeforeLookup measures actual
@@ -87,7 +87,7 @@ func TestPinnedDriverServiceTierLookupCandidates(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE evidence(service_tier)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE evidence(payload)`); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -99,11 +99,11 @@ func TestPinnedDriverServiceTierLookupCandidates(t *testing.T) {
 		{name: "empty text", stored: "", want: sql.NullString{Valid: true}},
 		{name: "ASCII casing unchanged", stored: "PrIoRiTy", want: sql.NullString{String: "PrIoRiTy", Valid: true}},
 		{name: "default unchanged", stored: "DEFAULT", want: sql.NullString{String: "DEFAULT", Valid: true}},
-		{name: "at byte limit", stored: "12345678", want: sql.NullString{String: "12345678", Valid: true}},
+		{name: "at byte limit", stored: strings.Repeat("x", 64), want: sql.NullString{String: strings.Repeat("x", 64), Valid: true}},
 		{name: "in-range NUL unchanged", stored: "fast\x00", want: sql.NullString{String: "fast\x00", Valid: true}},
 		{name: "overlong", stored: strings.Repeat("x", 1<<20)},
-		{name: "embedded NUL does not hide overlong bytes", stored: "fast\x00tail"},
-		{name: "byte count not character count", stored: "界界界"},
+		{name: "embedded NUL does not hide overlong bytes", stored: "fast\x00" + strings.Repeat("x", 64)},
+		{name: "byte count not character count", stored: strings.Repeat("界", 22)},
 		{name: "blob that spells priority", stored: []byte("priority")},
 		{name: "nontext integer", stored: int64(42)},
 	} {
@@ -115,15 +115,15 @@ func TestPinnedDriverServiceTierLookupCandidates(t *testing.T) {
 				t.Fatal(err)
 			}
 			var candidate sql.NullString
-			if err := db.QueryRow(`SELECT CASE WHEN typeof(service_tier)='text'
-				AND octet_length(service_tier)<=? THEN service_tier ELSE NULL END FROM evidence`, pricing.MaxServiceTierLookupBytes).Scan(&candidate); err != nil {
+			if err := db.QueryRow(`SELECT CASE WHEN typeof(payload)='text'
+				AND octet_length(payload)<=? THEN payload ELSE NULL END FROM evidence`, report.MaxEvidenceBytes).Scan(&candidate); err != nil {
 				t.Fatal(err)
 			}
 			if candidate != tc.want {
 				t.Fatalf("lookup candidate: valid=%t bytes=%d, want valid=%t bytes=%d", candidate.Valid, len(candidate.String), tc.want.Valid, len(tc.want.String))
 			}
 			var unchanged any
-			if err := db.QueryRow("SELECT service_tier FROM evidence").Scan(&unchanged); err != nil {
+			if err := db.QueryRow("SELECT payload FROM evidence").Scan(&unchanged); err != nil {
 				t.Fatal(err)
 			}
 			if !reflect.DeepEqual(unchanged, tc.stored) {

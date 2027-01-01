@@ -5,15 +5,13 @@ import (
 	"errors"
 
 	"github.com/ningw42/copilotd/internal/usage"
-	"github.com/ningw42/copilotd/internal/usage/pricing"
 )
 
-// Transfer bounds for history fields, in bytes. v3 needs only a lookup
-// candidate from the potentially much longer stored service tier.
+// Transfer bounds for history fields, in bytes.
 const (
-	MaxModelBytes       = 1 << 20
-	MaxTransportBytes   = 64
-	MaxServiceTierBytes = pricing.MaxServiceTierLookupBytes
+	MaxModelBytes     = 1 << 20
+	MaxTransportBytes = 64
+	MaxEvidenceBytes  = 64
 )
 
 var (
@@ -59,7 +57,7 @@ func (s HistoryScan) Validate() error {
 }
 
 // StoredTurn contains only the completion facts needed for reporting. Evidence
-// is bounded to service-tier lookup candidates, not the raw stored metadata.
+// is bounded independently of service-tier pricing eligibility.
 type StoredTurn struct {
 	AtMS      int64
 	Model     string

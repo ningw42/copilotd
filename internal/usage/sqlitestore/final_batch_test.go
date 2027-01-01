@@ -16,7 +16,7 @@ func TestFinishWritesFullAndPartialFinalBatches(t *testing.T) {
 	path, store := newFinalBatchStore(t)
 	const turnCount = 257
 	for index := range turnCount {
-		store.Record(finalBatchTurn(index, usage.TransportBuffered))
+		store.Record(finalBatchTurn(index))
 	}
 
 	// Model the partial batch already owned by runWriter when finalization starts.
@@ -30,7 +30,7 @@ func TestFinishWritesFullAndPartialFinalBatches(t *testing.T) {
 	store.finish(ctx, initial)
 
 	assertFinalBatchCleanup(t, store)
-	if report := store.settleFinalReport(store.cleanupSuccessful.Load()); report != (Report{DriverCleanupCompleted: true}) {
+	if report, _ := store.settleFinalReport(store.cleanupSuccessful.Load()); report != (Report{DriverCleanupCompleted: true}) {
 		t.Fatalf("final report = %+v, want all %d Turns committed", report, turnCount)
 	}
 	if got, want := finalBatchResponseIDs(t, path), finalBatchIDs(0, turnCount); !slices.Equal(got, want) {
@@ -41,16 +41,16 @@ func TestFinishWritesFullAndPartialFinalBatches(t *testing.T) {
 func TestFinishStopsAfterFailedFullBatchAndDiscardsRemainingPartial(t *testing.T) {
 	path, store := newFinalBatchStore(t)
 	const turnCount = 257
+	if _, err := store.conn.ExecContext(t.Context(), `CREATE TRIGGER reject BEFORE INSERT ON turn WHEN NEW.completion_id='final-200'
+		BEGIN SELECT RAISE(ABORT,'injected failure'); END`); err != nil {
+		t.Fatal(err)
+	}
 	for index := range turnCount {
-		transport := usage.TransportBuffered
-		if index == 200 {
-			transport = usage.Transport("invalid")
-		}
-		store.Record(finalBatchTurn(index, transport))
+		store.Record(finalBatchTurn(index))
 	}
 
-	// The first final batch combines writer-owned and queued Turns. The invalid
-	// Turn poisons the second full transaction; Turn 256 remains queued.
+	// The first final batch combines writer-owned and queued Turns. The trigger
+	// aborts the second full transaction; Turn 256 remains queued.
 	initial := make([]usage.Turn, 0, batchCapacity)
 	for range 17 {
 		initial = append(initial, <-store.queue)
@@ -65,7 +65,7 @@ func TestFinishStopsAfterFailedFullBatchAndDiscardsRemainingPartial(t *testing.T
 		t.Errorf("queued Turns after failed final batch = %d, want discarded", queued)
 	}
 	wantReport := Report{FinalFlushLosses: 129, DriverCleanupCompleted: true}
-	if report := store.settleFinalReport(store.cleanupSuccessful.Load()); report != wantReport {
+	if report, _ := store.settleFinalReport(store.cleanupSuccessful.Load()); report != wantReport {
 		t.Fatalf("final report = %+v, want %+v (failed batch and later partial lost without runtime classification)", report, wantReport)
 	}
 	if got, want := finalBatchResponseIDs(t, path), finalBatchIDs(0, batchCapacity); !slices.Equal(got, want) {
@@ -79,7 +79,7 @@ func newFinalBatchStore(t *testing.T) (string, *Store) {
 	if err := preparePrivateDatabase(path); err != nil {
 		t.Fatal(err)
 	}
-	db, conn, err := admit(path, sql.Open)
+	db, conn, err := admit(t.Context(), path, sql.Open)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,13 +101,13 @@ func newFinalBatchStore(t *testing.T) (string, *Store) {
 	return path, store
 }
 
-func finalBatchTurn(index int, transport usage.Transport) usage.Turn {
+func finalBatchTurn(index int) usage.Turn {
 	return usage.Turn{
 		At:           time.UnixMilli(int64(index + 1)),
 		CompletionID: fmt.Sprintf("final-%03d", index),
 		Model:        "m",
-		Transport:    transport,
-		Usage:        usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1},
+		Transport:    usage.TransportBuffered,
+		Usage:        usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1},
 	}
 }
 
@@ -126,7 +126,7 @@ func finalBatchResponseIDs(t *testing.T, path string) []string {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	rows, err := db.Query("SELECT response_id FROM openai_turn ORDER BY id")
+	rows, err := db.Query("SELECT completion_id FROM turn ORDER BY id")
 	if err != nil {
 		t.Fatal(err)
 	}

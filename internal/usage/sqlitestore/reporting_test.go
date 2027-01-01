@@ -64,15 +64,17 @@ func (h *storeLogHandler) snapshot() []observedStoreLog {
 	return append([]observedStoreLog(nil), h.records...)
 }
 
+func rejectInsert(t *testing.T, path, id string) {
+	t.Helper()
+	mutateHistory(t, path, fmt.Sprintf(`CREATE TRIGGER reject BEFORE INSERT ON turn WHEN NEW.completion_id='%s'
+		BEGIN SELECT RAISE(ABORT,'injected failure'); END`, id))
+}
+
 func fillRejectedRuntimeBatch(store *sqlitestore.Store) {
 	for index := range 128 {
-		transport := usage.TransportBuffered
-		if index == 127 {
-			transport = usage.Transport("invalid")
-		}
 		store.Record(usage.Turn{
 			At: time.UnixMilli(int64(index + 1)), CompletionID: fmt.Sprintf("rejected-%d", index),
-			Model: "m", Transport: transport,
+			Model: "m", Transport: usage.TransportBuffered,
 			Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1},
 		})
 	}
@@ -107,6 +109,7 @@ func TestStoreRecoveredWriteFailureDoesNotPoisonLaterOrFinalLevels(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	rejectInsert(t, path, "rejected-127")
 	fillRejectedRuntimeBatch(store)
 	first := waitForStoreLog(t, handler, "usage observations lost", 2*time.Second)
 	if first.level != slog.LevelWarn {
@@ -158,7 +161,7 @@ func TestStoreRecoveredWriteFailureDoesNotPoisonLaterOrFinalLevels(t *testing.T)
 	defer drainCancel()
 	for {
 		var committed uint64
-		if err := locker.QueryRowContext(drainCtx, "SELECT count(*) FROM openai_turn").Scan(&committed); err != nil {
+		if err := locker.QueryRowContext(drainCtx, "SELECT count(*) FROM turn").Scan(&committed); err != nil {
 			t.Fatalf("await committed admitted history (want %d): %v", expected, err)
 		}
 		if committed == expected {
@@ -191,6 +194,7 @@ func TestStoreRepeatedWriteFailuresEscalateCurrentPersistentState(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	rejectInsert(t, path, "rejected-127")
 	fillRejectedRuntimeBatch(store)
 	fillRejectedRuntimeBatch(store)
 	failure := waitForStoreLog(t, handler, "usage observations lost", 2*time.Second)
@@ -211,6 +215,7 @@ func TestStoreFinalLogWaitsForInProgressRuntimeLogAndRemainsTerminal(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	rejectInsert(t, path, "rejected-127")
 	fillRejectedRuntimeBatch(store)
 	select {
 	case <-handler.runtimeEntered:

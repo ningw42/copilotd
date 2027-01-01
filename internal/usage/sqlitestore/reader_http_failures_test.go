@@ -78,8 +78,8 @@ func TestInterruptedRealSQLiteScanUsesHTTPDeadlinePrecedenceAndReleasesAdmission
 	}
 	defer db.Close()
 	if _, err := db.Exec(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000)
-		INSERT INTO openai_turn(at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens)
-		SELECT 1788220800000,'','',0,'native-scan','buffered',1,2 FROM n`); err != nil {
+		INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage)
+		SELECT 'responses',1788220800000,'','',0,'native-scan','buffered','{"input_tokens":1,"output_tokens":2}' FROM n`); err != nil {
 		t.Fatal(err)
 	}
 	reader := newReporter(t, path)

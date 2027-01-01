@@ -16,7 +16,7 @@ func TestAdmissionConfiguresActualDedicatedConnection(t *testing.T) {
 	// Use the same admission seam as Open, before handing the returned physical
 	// connection to the writer. An unrelated external connection cannot verify
 	// connection-local synchronous or busy_timeout settings.
-	db, conn, err := admit(path, sql.Open)
+	db, conn, err := admit(t.Context(), path, sql.Open)
 	if err != nil {
 		t.Fatal(err)
 	}

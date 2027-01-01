@@ -6,12 +6,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/report"
 )
 
-// Exercise the actual compound statement against the pinned driver. Sorting
-// after concatenating the tables would buffer history before the first visit.
-func TestHistoryReaderMergesTimestampIndexesWithoutSorting(t *testing.T) {
+// Exercise the actual statement: sorting would delay the first visit.
+func TestHistoryReaderStreamsTurnIndexWithoutSorting(t *testing.T) {
 	db, err := sql.Open("sqlite", sqliteFileURL(filepath.Join(t.TempDir(), "plan.db")).String())
 	if err != nil {
 		t.Fatal(err)
@@ -26,8 +26,9 @@ func TestHistoryReaderMergesTimestampIndexesWithoutSorting(t *testing.T) {
 		t.Fatal(err)
 	}
 	model := "exact"
-	for _, filter := range []*string{nil, &model} {
-		query, args := historyQuery(report.HistoryScan{EndMS: 20, Model: filter})
+	for _, scan := range []report.HistoryScan{{}, {Model: &model}, {Protocol: usage.ProtocolResponses}, {Protocol: usage.ProtocolMessages, Model: &model}} {
+		scan.EndMS = 20
+		query, args := historyQuery(scan)
 		rows, err := conn.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, args...)
 		if err != nil {
 			t.Fatal(err)
@@ -46,7 +47,7 @@ func TestHistoryReaderMergesTimestampIndexesWithoutSorting(t *testing.T) {
 		}
 		details := strings.Join(plan, "\n")
 		t.Log(details)
-		if strings.Contains(details, "TEMP B-TREE") || !strings.Contains(details, "USING INDEX anthropic_turn_at") || !strings.Contains(details, "USING INDEX openai_turn_at") {
+		if strings.Contains(details, "TEMP B-TREE") || strings.Count(details, "USING INDEX turn_at") != 1 {
 			t.Fatalf("expected indexed chronological stream, got %s", details)
 		}
 	}

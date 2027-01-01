@@ -4,6 +4,7 @@ package reporttest
 import (
 	"cmp"
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"slices"
 	"testing"
@@ -29,8 +30,13 @@ func History(turns ...usage.Turn) report.HistoryReader {
 	h := make(history, 0, len(turns))
 	for _, turn := range turns {
 		row := report.StoredTurn{AtMS: turn.At.UnixMilli(), Model: turn.Model, Transport: turn.Transport, Usage: turn.Usage}
-		if tier := turn.Evidence.ServiceTier; turn.Usage.Protocol() == usage.ProtocolResponses && tier != nil && len(*tier) <= report.MaxServiceTierBytes {
-			row.Evidence.ServiceTier = tier
+		if tier := turn.Evidence.ServiceTier; turn.Usage.Protocol() == usage.ProtocolResponses && tier != nil && len(*tier) <= report.MaxEvidenceBytes {
+			// Match the v1 reader’s 64-byte encoded evidence bound, including
+			// escaping. Retain malformed text so only a selected row fails Scan.
+			quoted, err := jsontext.AppendQuote(nil, *tier)
+			if err != nil || len(quoted)+len(`{"service_tier":}`) <= report.MaxEvidenceBytes {
+				row.Evidence.ServiceTier = tier
+			}
 		}
 		h = append(h, row)
 	}
@@ -64,6 +70,9 @@ func (h history) Scan(ctx context.Context, scan report.HistoryScan, visit func(r
 			return report.ErrRowTooLarge
 		}
 		if !utf8.ValidString(row.Model) || len(row.Transport) > report.MaxTransportBytes || !validCounts(row.Usage) {
+			return report.ErrHistoryUnavailable
+		}
+		if tier := row.Evidence.ServiceTier; tier != nil && !utf8.ValidString(*tier) {
 			return report.ErrHistoryUnavailable
 		}
 		if err := visit(row); err != nil {

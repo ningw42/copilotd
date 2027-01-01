@@ -8,80 +8,12 @@ import (
 	"io"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
-
-// The literal table_xinfo contract test remains the independent witness of the
-// exact schema; this test checks the migrated schema against the declaration.
-func TestStoreSchemaConformsToDeclaredNativeCounts(t *testing.T) {
-	path, store := openStore(t, io.Discard)
-	if report := closeStore(t, store); !report.DriverCleanupCompleted {
-		t.Fatalf("Close report = %+v", report)
-	}
-	db := openExternal(t, path)
-	assertDeclaredCountColumns(t, db, sqlitestore.AnthropicTable, usage.MessagesProjection(),
-		"id", "at_ms", "at_utc", "request_id", "message_id", "turn_index", "model", "transport", "requested_model")
-	assertDeclaredCountColumns(t, db, sqlitestore.OpenAITable, usage.ResponsesProjection(),
-		"id", "at_ms", "at_utc", "request_id", "response_id", "turn_index", "model", "transport", "requested_model", "service_tier")
-}
-
-// assertDeclaredCountColumns requires the table's columns to be exactly the
-// declared counts plus the writer-owned non-count columns, and every declared
-// count to be INTEGER with NOT NULL exactly when it is required.
-func assertDeclaredCountColumns[U usage.Usage](t *testing.T, db *sql.DB, table string, projection usage.Projection[U], nonCount ...string) {
-	t.Helper()
-	type column struct {
-		typ     string
-		notNull bool
-	}
-	columns := map[string]column{}
-	rows, err := db.Query("SELECT name, type, \"notnull\" FROM pragma_table_xinfo(?)", table)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name, typ string
-		var notNull bool
-		if err := rows.Scan(&name, &typ, &notNull); err != nil {
-			t.Fatal(err)
-		}
-		columns[name] = column{typ: typ, notNull: notNull}
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-
-	want := slices.Clone(nonCount)
-	for _, count := range projection.All() {
-		if slices.Contains(nonCount, count.Name()) {
-			t.Errorf("%s declared count %s is also a non-count column", table, count.Name())
-		}
-		want = append(want, count.Name())
-		got, ok := columns[count.Name()]
-		if !ok {
-			continue
-		}
-		if got.typ != "INTEGER" || got.notNull != count.Required() {
-			t.Errorf("%s.%s = %s notnull=%t, want INTEGER notnull=%t", table, count.Name(), got.typ, got.notNull, count.Required())
-		}
-	}
-	var got []string
-	for name := range columns {
-		got = append(got, name)
-	}
-	slices.Sort(got)
-	slices.Sort(want)
-	if !slices.Equal(got, want) {
-		t.Errorf("%s columns = %v, want declared counts plus non-count columns %v", table, got, want)
-	}
-}
 
 func TestCreateCurrentSchemaMatchesWriterSchemaOnACallerConfiguredConnection(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fixture.db")

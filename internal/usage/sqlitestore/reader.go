@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -17,6 +16,11 @@ import (
 
 // NativeBusyWait caps each native wait even without a work deadline.
 const NativeBusyWait = 100 * time.Millisecond
+
+const (
+	maxNativeBytes   = 1024
+	maxProtocolBytes = 64
+)
 
 // Reader opens a dedicated read-only snapshot per scan, independent of Store.
 type Reader struct {
@@ -113,12 +117,6 @@ func readFailure(ctx context.Context) error {
 	return report.ErrHistoryUnavailable
 }
 
-var (
-	messageColumns  = countColumns(usage.MessagesProjection())
-	responseColumns = countColumns(usage.ResponsesProjection())
-	countWidth      = max(len(messageColumns), len(responseColumns))
-)
-
 func probeHistory(ctx context.Context, conn *sql.Conn) error {
 	var version int
 	var encoding string
@@ -137,70 +135,71 @@ func probeHistory(ctx context.Context, conn *sql.Conn) error {
 	if version != SchemaVersion() || encoding != "UTF-8" {
 		return errors.New("incompatible usage schema or encoding")
 	}
-	// A partial schema is incompatible even when only one Protocol is selected.
-	for _, query := range []string{
-		"SELECT at_ms,model,requested_model,transport," + strings.Join(messageColumns, ",") + " FROM " + AnthropicTable + " LIMIT 0",
-		"SELECT at_ms,model,requested_model,transport,service_tier," + strings.Join(responseColumns, ",") + " FROM " + OpenAITable + " LIMIT 0",
-	} {
-		if err := capBusy(ctx, conn); err != nil {
-			return err
-		}
-		rows, err := conn.QueryContext(ctx, query)
-		if err != nil {
-			return err
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return err
-		}
+	if err := capBusy(ctx, conn); err != nil {
+		return err
+	}
+	if err := checkTurnIndex(ctx, conn); err != nil {
+		return err
+	}
+	if err := capBusy(ctx, conn); err != nil {
+		return err
+	}
+	return probeTurn(ctx, conn)
+}
+
+// A missing or misdirected index could force SQLite to sort unbounded history
+// before it returns even one row to the visitor.
+func checkTurnIndex(ctx context.Context, conn *sql.Conn) error {
+	var valid bool
+	if err := conn.QueryRowContext(ctx, `SELECT count(*)=1 AND min(name)='at_ms' AND min(coll)='BINARY'
+		AND EXISTS (SELECT 1 FROM pragma_index_list('turn')
+			WHERE name='turn_at' AND partial=0 AND "unique"=0)
+		FROM pragma_index_xinfo('turn_at') WHERE key=1`).Scan(&valid); err != nil {
+		return err
+	}
+	if !valid {
+		return errors.New("missing or incompatible turn_at index")
 	}
 	return nil
 }
 
-// SQLite merges the two timestamp-indexed scans without sorting or deduplicating.
-// Pad the shorter native projection with NULL; each row is decoded only through
-// its own projection. No caller-controlled value is interpolated into SQL.
+func probeTurn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `SELECT id,at_ms,at_utc,protocol,format_version,transport,
+		request_id,completion_id,turn_index,model,requested_model,native_usage,evidence FROM turn LIMIT 0`)
+	if err != nil {
+		return err
+	}
+	return errors.Join(rows.Err(), rows.Close())
+}
+
+// Bound each text transfer in SQLite. In particular, length() would stop at
+// an embedded NUL and could let an arbitrarily long suffix cross into Go.
 func historyQuery(scan report.HistoryScan) (string, []any) {
-	var selects []string
-	var args []any
-	add := func(table string, protocol usage.Protocol, columns []string) {
-		args = append(args, protocol, report.MaxTransportBytes, report.MaxModelBytes)
-		tier := "NULL"
-		if protocol == usage.ProtocolResponses {
-			tier = `CASE WHEN typeof(service_tier)='text' AND octet_length(service_tier)<=? THEN service_tier END`
-			args = append(args, report.MaxServiceTierBytes)
-		}
-		query := `SELECT at_ms, ?,
-			CASE WHEN typeof(transport)='text' AND octet_length(transport)<=? THEN transport END,
-			octet_length(model), CASE WHEN typeof(model)='text' AND octet_length(model)<=? THEN model END,
-			` + tier + "," + strings.Join(columns, ",") + strings.Repeat(",NULL", countWidth-len(columns)) +
-			" FROM " + table + " WHERE at_ms>=? AND at_ms<?"
-		args = append(args, scan.StartMS, scan.EndMS)
-		if scan.Model != nil {
-			// CASE, not AND evaluation order, guards the exact byte comparison.
-			query += ` AND CASE WHEN typeof(model)='text' AND octet_length(model)=? THEN model=? COLLATE BINARY ELSE 0 END`
-			args = append(args, len(*scan.Model), *scan.Model)
-		}
-		selects = append(selects, query)
+	query := `SELECT at_ms,
+		CASE WHEN typeof(protocol)='text' AND octet_length(protocol)<=? THEN protocol END,
+		CASE WHEN typeof(format_version)='integer' THEN format_version END,
+		CASE WHEN typeof(transport)='text' AND octet_length(transport)<=? THEN transport END,
+		octet_length(model), CASE WHEN typeof(model)='text' AND octet_length(model)<=? THEN model END,
+		octet_length(native_usage), CASE WHEN typeof(native_usage)='text' AND octet_length(native_usage)<=? THEN native_usage END,
+		CASE WHEN format_version=1 AND typeof(evidence)='text' AND octet_length(evidence)<=? THEN evidence END
+		FROM turn INDEXED BY turn_at WHERE at_ms>=? AND at_ms<?`
+	args := []any{maxProtocolBytes, report.MaxTransportBytes, report.MaxModelBytes, maxNativeBytes, report.MaxEvidenceBytes, scan.StartMS, scan.EndMS}
+	if scan.Protocol != "" {
+		query += " AND protocol=?"
+		args = append(args, scan.Protocol)
 	}
-	if scan.Includes(usage.ProtocolMessages) {
-		add(AnthropicTable, usage.ProtocolMessages, messageColumns)
+	if scan.Model != nil {
+		// CASE, not AND evaluation order, guards the exact byte comparison.
+		query += ` AND CASE WHEN typeof(model)='text' AND octet_length(model)=? THEN model=? COLLATE BINARY ELSE 0 END`
+		args = append(args, len(*scan.Model), *scan.Model)
 	}
-	if scan.Includes(usage.ProtocolResponses) {
-		add(OpenAITable, usage.ProtocolResponses, responseColumns)
-	}
-	return strings.Join(selects, " UNION ALL ") + " ORDER BY at_ms", args
+	return query + " ORDER BY at_ms", args
 }
 
 func visitRows(ctx context.Context, rows *sql.Rows, scan report.HistoryScan, visit func(report.StoredTurn) error) error {
-	var at, modelBytes int64
-	var protocol usage.Protocol
-	var transport, model, tier sql.NullString
-	counts := make([]sql.NullInt64, countWidth)
-	reported := make([]*int64, countWidth)
-	dest := []any{&at, &protocol, &transport, &modelBytes, &model, &tier}
-	for i := range counts {
-		dest = append(dest, &counts[i])
-	}
+	var at, version, modelBytes, nativeBytes int64
+	var protocol, transport, model, native sql.NullString
+	var evidence *string
 	examined := 0
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
@@ -210,43 +209,21 @@ func visitRows(ctx context.Context, rows *sql.Rows, scan report.HistoryScan, vis
 		if err := scan.CheckRow(examined); err != nil {
 			return err
 		}
-		if err := rows.Scan(dest...); err != nil {
+		if err := rows.Scan(&at, &protocol, &version, &transport, &modelBytes, &model, &nativeBytes, &native, &evidence); err != nil {
 			return readFailure(ctx)
 		}
-		if modelBytes > report.MaxModelBytes {
+		if modelBytes > report.MaxModelBytes || nativeBytes > maxNativeBytes {
 			return report.ErrRowTooLarge
 		}
-		if !transport.Valid || !model.Valid || !utf8.ValidString(model.String) || modelBytes != int64(len(model.String)) {
+		if !protocol.Valid || !transport.Valid || !model.Valid || !native.Valid || !utf8.ValidString(model.String) || modelBytes != int64(len(model.String)) {
 			return report.ErrHistoryUnavailable
 		}
-		for i := range counts {
-			reported[i] = nil
-			if counts[i].Valid {
-				if counts[i].Int64 < 0 {
-					return report.ErrHistoryUnavailable
-				}
-				reported[i] = &counts[i].Int64
-			}
-		}
-		// Usage copies the nullable counts out of the reused scan buffers.
-		row := report.StoredTurn{AtMS: at, Model: model.String, Transport: usage.Transport(transport.String)}
-		var err error
-		switch protocol {
-		case usage.ProtocolMessages:
-			row.Usage, err = usage.MessagesProjection().Usage(reported[:len(messageColumns)])
-		case usage.ProtocolResponses:
-			row.Usage, err = usage.ResponsesProjection().Usage(reported[:len(responseColumns)])
-			if tier.Valid {
-				value := tier.String
-				row.Evidence.ServiceTier = &value
-			}
-		default:
-			return report.ErrHistoryUnavailable
-		}
+		payload := encodedUsage{protocol: usage.Protocol(protocol.String), version: version, native: native.String, evidence: evidence}
+		counts, facts, err := payload.decode(usage.Transport(transport.String))
 		if err != nil {
 			return report.ErrHistoryUnavailable
 		}
-		if err := visit(row); err != nil {
+		if err := visit(report.StoredTurn{AtMS: at, Model: model.String, Transport: usage.Transport(transport.String), Usage: counts, Evidence: facts}); err != nil {
 			return err
 		}
 	}
