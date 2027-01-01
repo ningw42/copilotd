@@ -103,8 +103,8 @@ func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 	surface := ep.Surface()
 	plan := f.registry.BindHTTP(ep)
 	return func(w http.ResponseWriter, r *http.Request) {
-		if rejected := upstream.CheckQuery(upstreamRoute, r.URL.RawQuery); rejected != nil {
-			apierror.Write(w, surface, rejected.Kind, rejected.Msg)
+		if failure := upstream.CheckQuery(upstreamRoute, r.URL.RawQuery); failure != nil {
+			failure.RespondTo(w, surface)
 			return
 		}
 		body, ok := f.readBody(w, r, surface)
@@ -112,16 +112,12 @@ func (f *Forwarder) Handler(ep endpoint.HTTPForward) http.HandlerFunc {
 			return
 		}
 		chain := plan.NewChain(r.Context())
-		header, body, err := chain.RunRequest(r.Context(), r.URL.RawQuery, r.Header, body)
-		if err != nil {
-			writeShimError(w, surface, err)
+		body = chain.RunRequest(body)
+		if message := checkBackground(ep, body); message != "" {
+			apierror.Write(w, surface, apierror.BackgroundUnsupported, message)
 			return
 		}
-		if rejected := checkBackground(ep, body); rejected != nil {
-			apierror.Write(w, surface, rejected.Kind, rejected.Msg)
-			return
-		}
-		f.forward(w, r, header, body, ep, chain)
+		f.forward(w, r, body, ep, chain)
 	}
 }
 
@@ -170,15 +166,6 @@ func (f *Forwarder) PassthroughHandler(ep endpoint.Passthrough) http.HandlerFunc
 	}
 }
 
-func writeShimError(w http.ResponseWriter, surface endpoint.Surface, err error) {
-	var rejected *apierror.Error
-	if errors.As(err, &rejected) {
-		apierror.Write(w, surface, rejected.Kind, rejected.Msg)
-		return
-	}
-	apierror.Write(w, surface, apierror.ShimError, "copilotd: shim failed")
-}
-
 // readBody bounds r.Body to maxRequestBytes and reads it fully into memory,
 // returning false (after a 413) if the cap is exceeded. A different read error
 // means the client vanished mid-body, so nothing useful can be sent and it
@@ -195,11 +182,12 @@ func (f *Forwarder) readBody(w http.ResponseWriter, r *http.Request, surface end
 	return body, true
 }
 
-// checkBackground applies the foreground-only policy after Request Shims.
+// checkBackground returns the rejection message for a background request,
+// or an empty string if the request can be forwarded.
 // Keep the matching rule and rejection message together for each Surface.
-func checkBackground(ep endpoint.HTTPForward, body []byte) *apierror.Error {
+func checkBackground(ep endpoint.HTTPForward, body []byte) string {
 	if !ep.RejectsBackground() {
-		return nil
+		return ""
 	}
 	var message string
 	var ignoreCase bool
@@ -213,9 +201,9 @@ func checkBackground(ep endpoint.HTTPForward, body []byte) *apierror.Error {
 		panic("forward: missing background policy for foreground-only Endpoint")
 	}
 	if peekBackground(body, ignoreCase) {
-		return apierror.Reject(apierror.BackgroundUnsupported, message)
+		return message
 	}
-	return nil
+	return ""
 }
 
 // peekBackground checks only the last top-level background value. RawMessage
@@ -235,11 +223,8 @@ func peekBackground(body []byte, ignoreCase bool) bool {
 	return string(p.Background) == "true"
 }
 
-// forward performs one upstream call with the original bytes and rewritten
-// headers, then copies the response back verbatim. Copilotd-originated failures
-// are rendered through the call's classification (and a client disconnect is
-// swallowed because the caller has already left).
-func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.Header, body []byte, ep endpoint.HTTPForward, chain *shim.Chain) {
+// forward sends the upstream-bound request and relays the response verbatim.
+func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, body []byte, ep endpoint.HTTPForward, chain *shim.Chain) {
 	upstreamRoute := ep.Upstream()
 	surface := ep.Surface()
 	ctx, cancelCause := context.WithCancelCause(r.Context())
@@ -250,7 +235,7 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.
 		Method:                 http.MethodPost,
 		Query:                  r.URL.RawQuery,
 		ForceQuery:             r.URL.ForceQuery,
-		ClientHeader:           header,
+		ClientHeader:           r.Header,
 		Body:                   bytes.NewReader(body),
 		ContentLength:          int64(len(body)),
 		AcceptIdentityEncoding: true,
@@ -268,35 +253,15 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.
 		_ = resp.Body.Close()
 	}()
 
-	// A synchronous completion keeps the existing total-duration backstop. SSE
-	// responses deliberately do not have a total-duration cap.
-	eventStream := ep.AllowsSSE(resp.StatusCode) && isEventStream(resp.Header.Get("Content-Type"))
-	var outboundTimer *time.Timer
-	if !eventStream {
-		outboundTimer = time.AfterFunc(f.outboundTimeout, func() {
-			cancelCause(context.DeadlineExceeded)
-		})
-		defer outboundTimer.Stop()
-	}
-
-	if eventStream {
+	if ep.AllowsSSE(resp.StatusCode) && isEventStream(resp.Header.Get("Content-Type")) {
 		if !identityContentEncoding(resp.Header) {
 			apierror.Write(w, surface, apierror.BadGateway, "upstream returned unsupported Content-Encoding for an event stream")
 			return
 		}
-		resp.Header.Del("Content-Encoding")
-	}
-	preludeHeader := make(http.Header)
-	upstream.CopyResponseHeaders(preludeHeader, resp.Header)
-	status, preludeHeader, err := chain.RunPrelude(r.Context(), resp.StatusCode, preludeHeader)
-	if err != nil {
-		writeShimError(w, surface, err)
-		return
-	}
-	if eventStream {
-		upstream.CopyResponseHeaders(w.Header(), preludeHeader)
+		upstream.CopyResponseHeaders(w.Header(), resp.Header)
+		w.Header().Del("Content-Encoding")
 		w.Header().Del("Content-Length")
-		w.WriteHeader(status)
+		w.WriteHeader(resp.StatusCode)
 		policy := streamPolicy(ep, f.writeTimeout, f.streamIdleTimeout, f.streamKeepaliveInterval, f.clock, f.fallbacks.Increment)
 		policy.SuppressedShimErrors = f.suppressedShimErrors
 		result := sse.Pump(responseCtx, cancel, resp.Body, w, f.sseLogger, policy, chain.StreamAdapter(responseCtx, f.shimMonitor))
@@ -309,9 +274,16 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.
 		})
 		return
 	}
-	if !chain.HasBufferedTransformer() || !identityContentEncoding(resp.Header) {
-		upstream.CopyResponseHeaders(w.Header(), preludeHeader)
-		w.WriteHeader(status)
+
+	// Only synchronous responses have a total-duration cap after headers.
+	outboundTimer := time.AfterFunc(f.outboundTimeout, func() {
+		cancelCause(context.DeadlineExceeded)
+	})
+	defer outboundTimer.Stop()
+
+	if !chain.HasBufferedObserver() || !identityContentEncoding(resp.Header) {
+		upstream.CopyResponseHeaders(w.Header(), resp.Header)
+		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(sse.NewWriter(w, f.writeTimeout, time.Now), resp.Body)
 		return
 	}
@@ -320,14 +292,10 @@ func (f *Forwarder) forward(w http.ResponseWriter, r *http.Request, header http.
 		failure.RespondTo(w, surface)
 		return
 	}
-	buffered, err = chain.RunBuffered(r.Context(), buffered)
-	if err != nil {
-		writeShimError(w, surface, err)
-		return
-	}
-	preludeHeader.Set("Content-Length", strconv.Itoa(len(buffered)))
-	upstream.CopyResponseHeaders(w.Header(), preludeHeader)
-	w.WriteHeader(status)
+	chain.ObserveBuffered(buffered)
+	upstream.CopyResponseHeaders(w.Header(), resp.Header)
+	w.Header().Set("Content-Length", strconv.Itoa(len(buffered)))
+	w.WriteHeader(resp.StatusCode)
 	_, _ = sse.NewWriter(w, f.writeTimeout, time.Now).Write(buffered)
 }
 

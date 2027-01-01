@@ -9,11 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/requestsummary"
-	"github.com/ningw42/copilotd/internal/shim/shimtest"
-	"github.com/ningw42/copilotd/internal/sse"
 )
 
 type fakeMonitorClock struct {
@@ -663,49 +660,6 @@ func TestWatchdogThresholdCompletionRaceIsAbsentOrPaired(t *testing.T) {
 			t.Fatalf("iteration %d: paired states = %q/%q, want in_flight/returned", iteration, recordedHookState(records[0]), recordedHookState(records[1]))
 		}
 	}
-}
-
-type preCommitAdvancingShim struct{ clock *fakeMonitorClock }
-
-func (s preCommitAdvancingShim) TransformRequest(context.Context, *Request) error {
-	s.clock.Advance(2 * time.Second)
-	return nil
-}
-
-func (s preCommitAdvancingShim) TransformPrelude(context.Context, *Prelude) error {
-	s.clock.Advance(2 * time.Second)
-	return nil
-}
-
-func (s preCommitAdvancingShim) TransformBuffered(context.Context, *Body) error {
-	s.clock.Advance(2 * time.Second)
-	return nil
-}
-
-func TestPreCommitHooksAreNotMonitored(t *testing.T) {
-	clock := newFakeMonitorClock()
-	logs := &hookLogRecorder{minimum: slog.LevelDebug}
-	_ = NewMonitor(slog.New(logs), time.Second, WithClock(clock))
-	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
-	chain := (Registry{shimtest.HTTP("pre-commit-only", func(context.Context) any {
-		return preCommitAdvancingShim{clock: clock}
-	}, endpoint.OpenAIResponsesHTTP())}).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
-
-	if _, _, err := chain.RunRequest(ctx, "", nil, nil); err != nil {
-		t.Fatalf("RunRequest() error = %v", err)
-	}
-	if _, _, err := chain.RunPrelude(ctx, 200, nil); err != nil {
-		t.Fatalf("RunPrelude() error = %v", err)
-	}
-	if _, err := chain.RunBuffered(ctx, nil); err != nil {
-		t.Fatalf("RunBuffered() error = %v", err)
-	}
-	publication := summary.Finish(requestsummary.ResponseResult{})
-
-	if clock.created != 0 || len(logs.snapshot()) != 0 {
-		t.Fatalf("pre-commit path created %d timers and %d records, want none", clock.created, len(logs.snapshot()))
-	}
-	assertHookOverrunsAttr(t, publication, 0)
 }
 
 func TestPermanentOverrunPublishesOneWarningAndWarningExecutionReturns(t *testing.T) {

@@ -31,10 +31,7 @@ func TestCanonicalRegistryShipsDisabledNop(t *testing.T) {
 	registry[0].Enabled = true
 	ctx := t.Context()
 	for _, plan := range []shim.Plan{registry.BindHTTP(endpoint.AnthropicMessages()), registry.BindWS(endpoint.OpenAIResponsesWS())} {
-		c := plan.NewChain(ctx)
-		if c.HasBufferedTransformer() || c.StreamAdapter(ctx, nil) != nil || c.WSClientAdapter(ctx, nil) != nil || c.WSServerAdapter(ctx, nil) != nil {
-			t.Fatal("nop installed a transport hook")
-		}
+		assertNoTransportHooks(t, plan.NewChain(ctx))
 	}
 }
 
@@ -55,12 +52,12 @@ func TestCanonicalRegistryKeepsUsageMeterExactLastWithOpenAIStreamingHooksActive
 		for _, ep := range []endpoint.HTTPForward{endpoint.AnthropicMessages(), endpoint.OpenAIResponsesHTTP(), endpoint.AnthropicCountTokens(), endpoint.OpenAIChatCompletions(), endpoint.GoogleInteractions()} {
 			chain := registry.BindHTTP(ep).NewChain(ctx)
 			want := hasSink && (ep == endpoint.AnthropicMessages() || ep == endpoint.OpenAIResponsesHTTP())
-			if chain.HasBufferedTransformer() != want || (chain.StreamAdapter(ctx, nil) != nil) != want || chain.WSServerAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil {
+			if chain.HasBufferedObserver() != want || (chain.StreamAdapter(ctx, nil) != nil) != want || chain.WSServerAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil {
 				t.Errorf("%s: want buffered and SSE only = %v", ep.Upstream(), want)
 			}
 		}
 		chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
-		if chain.HasBufferedTransformer() || chain.StreamAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil || (chain.WSServerAdapter(ctx, nil) != nil) != hasSink {
+		if chain.HasBufferedObserver() || chain.StreamAdapter(ctx, nil) != nil || chain.WSClientAdapter(ctx, nil) != nil || (chain.WSServerAdapter(ctx, nil) != nil) != hasSink {
 			t.Errorf("WebSocket: want server hook only = %v", hasSink)
 		}
 	}
@@ -106,7 +103,7 @@ func TestUsageMeterBindsOnlyThroughObserverSlots(t *testing.T) {
 	registration.ResponsesWS = nil
 	for _, ep := range []endpoint.HTTPForward{endpoint.AnthropicMessages(), endpoint.OpenAIResponsesHTTP()} {
 		request := registry.BindHTTP(ep).NewChain(ctx)
-		if request.HasBufferedTransformer() || request.StreamAdapter(ctx, nil) != nil {
+		if request.HasBufferedObserver() || request.StreamAdapter(ctx, nil) != nil {
 			t.Errorf("%s: observations still active without typed factory", ep.Upstream())
 		}
 	}

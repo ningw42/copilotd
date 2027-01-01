@@ -12,6 +12,7 @@ import (
 
 	"github.com/ningw42/copilotd/internal/config"
 	"github.com/ningw42/copilotd/internal/endpoint"
+	"github.com/ningw42/copilotd/internal/protocol/interactions"
 	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/sse"
@@ -343,31 +344,9 @@ type interactionProbe struct {
 }
 
 var (
-	_ shim.RequestTransformer  = interactionProbe{}
-	_ shim.PreludeTransformer  = interactionProbe{}
-	_ shim.BufferedTransformer = interactionProbe{}
-	_ shim.EventTransformer    = (*interactionProbe)(nil)
-	_ shim.StreamFinalizer     = (*interactionProbe)(nil)
+	_ shim.EventTransformer = (*interactionProbe)(nil)
+	_ shim.StreamFinalizer  = (*interactionProbe)(nil)
 )
-
-func (p interactionProbe) TransformRequest(_ context.Context, req *shim.Request) error {
-	req.Header.Set("X-Request-Order", req.Header.Get("X-Request-Order")+p.name)
-	req.Header["x-GOOG-api-key"] = []string{"shim-secret"}
-	if req.Header.Get("X-Background") == "yes" {
-		req.Body = []byte(`{"background":true}`)
-	}
-	return nil
-}
-
-func (p interactionProbe) TransformPrelude(_ context.Context, prelude *shim.Prelude) error {
-	prelude.Header.Set("X-Prelude-Order", prelude.Header.Get("X-Prelude-Order")+p.name)
-	return nil
-}
-
-func (p interactionProbe) TransformBuffered(_ context.Context, body *shim.Body) error {
-	body.Bytes = []byte(`{"` + p.name + `":` + string(body.Bytes) + `}`)
-	return nil
-}
 
 func (p *interactionProbe) waitForRelease(ctx context.Context) {
 	select {
@@ -398,12 +377,10 @@ func (p *interactionProbe) Finalize(ctx context.Context) []sse.Frame {
 func TestGoogleInteractionsShims(t *testing.T) {
 	const terminal = "event: interaction.completed\ndata: " + `{"event_type":"interaction.completed","interaction":{"status":"completed"}}` + "\n\n"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Request-Order") != "outerinner" || r.Header.Values("X-Goog-Api-Key") != nil {
-			t.Error("expected outer then inner Request hooks and no reintroduced API key")
+		if r.Header.Values("X-Goog-Api-Key") != nil {
+			t.Error("client API key reached Copilot")
 		}
-		if r.Header.Get("X-Background") != "" {
-			t.Error("background request reached Copilot")
-		}
+		checkGoogleRequestBody(t, r, `{"model":"base-outer-inner"}`)
 		if r.Header.Get("Accept") == "text/event-stream" {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, terminal)
@@ -415,6 +392,11 @@ func TestGoogleInteractionsShims(t *testing.T) {
 	t.Cleanup(upstream.Close)
 	release := make(chan struct{}, 1)
 	defer close(release)
+	rewrite := func(name string) shim.Registration {
+		return shim.Registration{Name: "rewrite-" + name, Enabled: true, Interactions: func(context.Context) interactions.Hooks {
+			return interactions.Hooks{RewriteRequestModel: func(model string) (string, bool) { return model + "-" + name, true }}
+		}}
+	}
 	probe := func(name string) shim.Registration {
 		return shimtest.HTTP(name, func(context.Context) any {
 			return &interactionProbe{name: name, release: release}
@@ -427,21 +409,20 @@ func TestGoogleInteractionsShims(t *testing.T) {
 		Config: cfg,
 		Edges:  exchangeServeEdges(newPhase4ExchangeStub(t, upstream.URL)),
 		DecorateRegistry: func(registry shim.Registry) shim.Registry {
-			return append(registry, probe("outer"), probe("inner"))
+			return append(registry, rewrite("outer"), rewrite("inner"), probe("outer"), probe("inner"))
 		},
 	})
-	resp, body := doPhase4Request(t, nil, "POST", base+googleBeta, strings.NewReader("{}"), func(r *http.Request) {
-		r.Header.Set("Authorization", "Bearer "+testAPIKey)
-	})
-	if resp.StatusCode != 200 || resp.Header.Get("X-Prelude-Order") != "innerouter" || string(body) != `{"outer":{"inner":{"ok":true}}}` {
-		t.Errorf("response hooks out of order: %d %v %s", resp.StatusCode, resp.Header, body)
-	}
-	resp, body = doPhase4Request(t, nil, "POST", base+googleBeta, strings.NewReader("{}"), func(r *http.Request) {
+	resp, body := doPhase4Request(t, nil, "POST", base+googleBeta, strings.NewReader(`{"model":"base"}`), func(r *http.Request) {
 		r.Header.Set("X-Goog-Api-Key", testAPIKey)
-		r.Header.Set("X-Background", "yes")
+	})
+	if resp.StatusCode != 200 || string(body) != `{"ok":true}` {
+		t.Errorf("response changed: %d %v %s", resp.StatusCode, resp.Header, body)
+	}
+	resp, body = doPhase4Request(t, nil, "POST", base+googleBeta, strings.NewReader(`{"model":"base","background":true}`), func(r *http.Request) {
+		r.Header.Set("X-Goog-Api-Key", testAPIKey)
 	})
 	if resp.StatusCode != 400 || string(body) != googleBackgroundError {
-		t.Errorf("background added by Request Shim: got %d %s", resp.StatusCode, body)
+		t.Errorf("background with model replacement: got %d %s", resp.StatusCode, body)
 	}
 
 	// Release each held hook only after its watchdog publishes the crossing.
@@ -449,7 +430,7 @@ func TestGoogleInteractionsShims(t *testing.T) {
 	var err error
 	go func() {
 		defer close(done)
-		resp, body, err = performPhase4Request(nil, "POST", base+googleQuota, strings.NewReader(`{"stream":true}`), func(r *http.Request) {
+		resp, body, err = performPhase4Request(nil, "POST", base+googleQuota, strings.NewReader(`{"model":"base"}`), func(r *http.Request) {
 			r.Header.Set("Authorization", "Bearer "+testAPIKey)
 			r.Header.Set("Accept", "text/event-stream")
 		})
@@ -464,7 +445,7 @@ func TestGoogleInteractionsShims(t *testing.T) {
 		t.Fatal(err)
 	}
 	const want = ": transform outer\n: finalize inner\n: transform inner\n" + terminal
-	if resp.StatusCode != 200 || resp.Header.Get("X-Prelude-Order") != "innerouter" || string(body) != want {
+	if resp.StatusCode != 200 || string(body) != want {
 		t.Errorf("stream hooks out of order: %d %v %s", resp.StatusCode, resp.Header, body)
 	}
 	logs.await(t, "msg=access", "request_id="+resp.Header.Get("X-Request-Id"), "surface=google", "outcome=clean", "hook_overruns=2")

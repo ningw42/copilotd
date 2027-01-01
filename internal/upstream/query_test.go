@@ -15,18 +15,27 @@ import (
 func TestCheckQueryOnlyRestrictsGoogleParameterNames(t *testing.T) {
 	for _, raw := range []string{"", "alt=sse"} {
 		if allocs := testing.AllocsPerRun(100, func() {
-			if err := CheckQuery(endpoint.RouteGoogleInteractions, raw); err != nil {
-				t.Fatal(err)
+			if failure := CheckQuery(endpoint.RouteGoogleInteractions, raw); failure != nil {
+				t.Fatal(failure)
 			}
 		}); allocs != 0 {
 			t.Errorf("query %q: %v allocations, want zero", raw, allocs)
 		}
 	}
-	if err := CheckQuery(endpoint.RouteGoogleInteractions, "monkey=key;keys=%zz&%61lt=sse&k+y=1"); err != nil {
-		t.Errorf("unrelated names or malformed value rejected: %v", err)
+	if failure := CheckQuery(endpoint.RouteGoogleInteractions, "monkey=key;keys=%zz&%61lt=sse&k+y=1"); failure != nil {
+		t.Errorf("unrelated names or malformed value rejected: %+v", failure)
 	}
-	if err := CheckQuery(endpoint.RouteOpenAIResponses, "key=value&%zz"); err != nil {
-		t.Errorf("non-Google query rejected: %v", err)
+	if failure := CheckQuery(endpoint.RouteOpenAIResponses, "key=value&%zz"); failure != nil {
+		t.Errorf("non-Google query rejected: %+v", failure)
+	}
+}
+
+func TestCheckQueryReturnsSanitizedFailure(t *testing.T) {
+	failure := CheckQuery(endpoint.RouteGoogleInteractions, "alt=sse&%6bey=secret")
+	const want = "invalid query parameters for /interactions"
+	if failure == nil || failure.Kind != apierror.InvalidRequest || failure.ClientGone ||
+		failure.Message != want || failure.Err == nil || failure.Err.Error() != want {
+		t.Fatalf("CheckQuery failure = %+v, want a sanitized InvalidRequest", failure)
 	}
 }
 

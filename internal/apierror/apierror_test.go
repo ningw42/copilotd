@@ -28,7 +28,6 @@ func TestWriteShapesAndStatus(t *testing.T) {
 		{PayloadTooLarge, 413, "invalid_request_error", "invalid_request_error", "", "invalid_request"},
 		{BadGateway, 502, "api_error", "api_error", "", "api_error"},
 		{GatewayTimeout, 504, "api_error", "api_error", "", "deadline_exceeded"},
-		{ShimError, 500, "api_error", "api_error", "", "api_error"},
 		{InvalidRequest, 400, "invalid_request_error", "invalid_request_error", "", "invalid_request"},
 	}
 
@@ -150,19 +149,8 @@ func kindName(kind Kind) string {
 		PayloadTooLarge:       "PayloadTooLarge",
 		BadGateway:            "BadGateway",
 		GatewayTimeout:        "GatewayTimeout",
-		ShimError:             "ShimError",
 		InvalidRequest:        "InvalidRequest",
 	}[kind]
-}
-
-func TestRejectCarriesKindAndMessageAsAnError(t *testing.T) {
-	err := Reject(InvalidRequest, "unsupported option")
-	if err.Kind != InvalidRequest {
-		t.Errorf("Kind = %v, want InvalidRequest", err.Kind)
-	}
-	if err.Msg != "unsupported option" || err.Error() != "unsupported option" {
-		t.Errorf("message = %q / %q, want unsupported option", err.Msg, err.Error())
-	}
 }
 
 func TestWriteStreamErrorInteractions(t *testing.T) {

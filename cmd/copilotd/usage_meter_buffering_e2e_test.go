@@ -17,9 +17,9 @@ import (
 	"time"
 
 	"github.com/ningw42/copilotd/internal/config"
-	"github.com/ningw42/copilotd/internal/endpoint"
+	"github.com/ningw42/copilotd/internal/protocol/messages"
+	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/shim"
-	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
@@ -216,13 +216,25 @@ func TestServeLifecycleUsageMeterIdentityEncodingPredicateAndOpaqueBypass(t *tes
 
 func TestServeLifecycleUsageMeterAloneActivatesBoundedRead(t *testing.T) {
 	for _, surface := range bufferedUsageSurfaceCases {
-		for _, enabled := range []bool{false, true} {
-			name := "meter-off"
-			if enabled {
-				name = "meter-on"
-			}
-			t.Run(surface.name+"/"+name, func(t *testing.T) {
-				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for _, tc := range []struct {
+			name                 string
+			nop, override, meter bool
+		}{
+			{name: "disabled"},
+			{name: "nop", nop: true},
+			{name: "override", override: true},
+			{name: "meter", meter: true},
+			{name: "combined", override: true, meter: true},
+		} {
+			t.Run(surface.name+"/"+tc.name, func(t *testing.T) {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					want := `{"model":"source"}`
+					if tc.override {
+						want = `{"model":"target"}`
+					}
+					if got, err := io.ReadAll(r.Body); err != nil || string(got) != want {
+						t.Errorf("upstream request = %q, %v, want %q", got, err, want)
+					}
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusAccepted)
 					w.(http.Flusher).Flush() // force honest chunked upstream framing
@@ -230,27 +242,28 @@ func TestServeLifecycleUsageMeterAloneActivatesBoundedRead(t *testing.T) {
 				}))
 				t.Cleanup(upstream.Close)
 				harness := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), func(cfg *config.ServeConfig) {
-					cfg.ShimUsageMeterEnabled = enabled
+					cfg.ShimNopEnabled = tc.nop
+					cfg.ShimModelOverrideEnabled = tc.override
+					cfg.ModelOverrides = map[string]string{"source": "target"}
+					cfg.ShimUsageMeterEnabled = tc.meter
 					cfg.MaxBufferedResponseBytes = 8
 				}, nil)
 
-				resp, body := doUsagePOST(t, context.Background(), harness.baseURL, surface.path, "over-cap-"+name, `{}`)
-				if !enabled {
+				resp, body := doUsagePOST(t, context.Background(), harness.baseURL, surface.path, "over-cap-"+tc.name, `{"model":"source"}`)
+				if !tc.meter {
 					if resp.StatusCode != http.StatusAccepted || string(body) != surface.completion {
 						t.Errorf("meter off response = %d %q, want upstream passthrough", resp.StatusCode, body)
 					}
-				} else if resp.StatusCode != http.StatusBadGateway || !bytes.Contains(body, []byte("exceeds the maximum allowed size")) {
+					assertDisabledUsageStore(t, harness)
+					return
+				}
+				if resp.StatusCode != http.StatusBadGateway || !bytes.Contains(body, []byte("exceeds the maximum allowed size")) {
 					t.Errorf("meter on response = %d %q, want precommit 502", resp.StatusCode, body)
 				}
-
-				if !enabled {
-					assertDisabledUsageStore(t, harness)
-				} else {
-					db, report := externalUsageDB(t, harness)
-					assertCleanUsageReport(t, report)
-					if got := queryUsageCount(t, db, surface.table, ""); got != 0 {
-						t.Errorf("over-cap rows = %d, want none", got)
-					}
+				db, report := externalUsageDB(t, harness)
+				assertCleanUsageReport(t, report)
+				if got := queryUsageCount(t, db, surface.table, ""); got != 0 {
+					t.Errorf("over-cap rows = %d, want none", got)
 				}
 			})
 		}
@@ -267,14 +280,14 @@ func TestServeLifecycleUsageMeterClassifiesBufferedReadFailures(t *testing.T) {
 					return
 				}
 				defer func() { _ = conn.Close() }()
-				_, _ = fmt.Fprintf(rw, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n%s", surface.completion[:8])
+				_, _ = fmt.Fprintf(rw, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Upstream: hidden\r\nContent-Length: %d\r\n\r\n%s", len(surface.completion)+1, surface.completion)
 				_ = rw.Flush()
 			}))
 			t.Cleanup(upstream.Close)
 			harness := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), nil, nil)
-			resp, _ := doUsagePOST(t, context.Background(), harness.baseURL, surface.path, "buffered-read-failure", `{}`)
-			if resp.StatusCode != http.StatusBadGateway {
-				t.Errorf("read failure status = %d, want 502", resp.StatusCode)
+			resp, body := doUsagePOST(t, context.Background(), harness.baseURL, surface.path, "buffered-read-failure", `{}`)
+			if resp.StatusCode != http.StatusBadGateway || resp.Header.Get("X-Upstream") != "" || !bytes.Contains(body, []byte("could not read the upstream response")) {
+				t.Errorf("read failure = %d %v %q, want native 502 without upstream headers", resp.StatusCode, resp.Header, body)
 			}
 			db, report := externalUsageDB(t, harness)
 			assertCleanUsageReport(t, report)
@@ -368,31 +381,37 @@ func TestServeLifecycleUsageMeterClassifiesBufferedReadFailures(t *testing.T) {
 
 func TestServeLifecycleUsageMeterDelaysCommitAndRecomputesChunkedLength(t *testing.T) {
 	for _, surface := range bufferedUsageSurfaceCases {
-		for _, meterEnabled := range []bool{false, true} {
-			mode := "meter-off-control"
-			if meterEnabled {
-				mode = "meter-on"
-			}
-			t.Run(surface.name+"/"+mode, func(t *testing.T) {
-				completion := strings.TrimSuffix(surface.completion, "}") + `,"padding":"` + strings.Repeat("x", 16<<10) + `"}`
+		for _, tc := range []struct {
+			name     string
+			meter    bool
+			status   int
+			payload  string
+			wantRows int
+		}{
+			{name: "meter-off-control", status: http.StatusCreated, payload: surface.completion},
+			{name: "meter-on", meter: true, status: http.StatusCreated, payload: surface.completion, wantRows: 1},
+			{name: "meter-declines", meter: true, status: http.StatusBadRequest, payload: `{"error":"not a completion"}`},
+		} {
+			t.Run(surface.name+"/"+tc.name, func(t *testing.T) {
+				payload := strings.TrimSuffix(tc.payload, "}") + `,"padding":"` + strings.Repeat("x", 16<<10) + `"}`
 				firstChunkWritten := make(chan struct{})
 				releaseRemainder := make(chan struct{})
 				var releaseOnce sync.Once
 				release := func() { releaseOnce.Do(func() { close(releaseRemainder) }) }
-				midpoint := len(completion) / 2
+				midpoint := len(payload) / 2
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusCreated)
+					w.WriteHeader(tc.status)
 					w.(http.Flusher).Flush()
-					_, _ = io.WriteString(w, completion[:midpoint])
+					_, _ = io.WriteString(w, payload[:midpoint])
 					w.(http.Flusher).Flush()
 					close(firstChunkWritten)
 					<-releaseRemainder
-					_, _ = io.WriteString(w, completion[midpoint:])
+					_, _ = io.WriteString(w, payload[midpoint:])
 				}))
 				t.Cleanup(upstream.Close)
 				harness := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), func(cfg *config.ServeConfig) {
-					cfg.ShimUsageMeterEnabled = meterEnabled
+					cfg.ShimUsageMeterEnabled = tc.meter
 				}, nil)
 				// This cleanup is acquired after the harness so it runs first: a fatal
 				// assertion must release the upstream before either server is joined.
@@ -403,7 +422,7 @@ func TestServeLifecycleUsageMeterDelaysCommitAndRecomputesChunkedLength(t *testi
 					body []byte
 					err  error
 				}
-				requestID := "delayed-buffered-commit-" + mode
+				requestID := "delayed-buffered-commit-" + tc.name
 				req, err := http.NewRequest(http.MethodPost, harness.baseURL+surface.path, strings.NewReader(`{}`))
 				if err != nil {
 					t.Fatal(err)
@@ -431,7 +450,7 @@ func TestServeLifecycleUsageMeterDelaysCommitAndRecomputesChunkedLength(t *testi
 				}
 
 				var headerResult responseResult
-				if meterEnabled {
+				if tc.meter {
 					select {
 					case <-headers:
 						t.Fatal("downstream response headers arrived before the metered body was read in full")
@@ -471,30 +490,27 @@ func TestServeLifecycleUsageMeterDelaysCommitAndRecomputesChunkedLength(t *testi
 				if got.resp != headerResult.resp {
 					t.Error("header and body observations did not describe the same downstream response")
 				}
-				if got.resp.StatusCode != http.StatusCreated || !bytes.Equal(got.body, []byte(completion)) {
-					t.Errorf("downstream response = status %d length %d, want unchanged %d-byte chunked upstream body", got.resp.StatusCode, len(got.body), len(completion))
+				if got.resp.StatusCode != tc.status || !bytes.Equal(got.body, []byte(payload)) {
+					t.Errorf("downstream response = status %d length %d, want unchanged %d-byte chunked upstream body", got.resp.StatusCode, len(got.body), len(payload))
 				}
-				if !meterEnabled {
+				if !tc.meter {
+					if got.resp.ContentLength != -1 || got.resp.Header.Get("Content-Length") != "" {
+						t.Errorf("direct copy advertised a length: %d, %v", got.resp.ContentLength, got.resp.Header)
+					}
 					assertDisabledUsageStore(t, harness)
 					return
 				}
 				db, report := externalUsageDB(t, harness)
 				assertCleanUsageReport(t, report)
-				if got.resp.ContentLength != int64(len(completion)) || got.resp.Header.Get("Content-Length") != strconv.Itoa(len(completion)) || len(got.resp.TransferEncoding) != 0 {
-					t.Errorf("downstream length = parsed:%d header:%q transfer:%v, want recomputed %d", got.resp.ContentLength, got.resp.Header.Get("Content-Length"), got.resp.TransferEncoding, len(completion))
+				if got.resp.ContentLength != int64(len(payload)) || got.resp.Header.Get("Content-Length") != strconv.Itoa(len(payload)) || len(got.resp.TransferEncoding) != 0 {
+					t.Errorf("downstream length = parsed:%d header:%q transfer:%v, want recomputed %d", got.resp.ContentLength, got.resp.Header.Get("Content-Length"), got.resp.TransferEncoding, len(payload))
 				}
-				if got := queryUsageCount(t, db, surface.table, "request_id = ?", requestID); got != 1 {
-					t.Errorf("persisted rows = %d, want 1", got)
+				if got := queryUsageCount(t, db, surface.table, "request_id = ?", requestID); got != tc.wantRows {
+					t.Errorf("persisted rows = %d, want %d", got, tc.wantRows)
 				}
 			})
 		}
 	}
-}
-
-type rejectingComposedBufferedShim struct{}
-
-func (rejectingComposedBufferedShim) TransformBuffered(context.Context, *shim.Body) error {
-	return errors.New("outer composed rejection")
 }
 
 type heldComposedBufferedShim struct {
@@ -517,7 +533,9 @@ func newHeldComposedBufferedShim() *heldComposedBufferedShim {
 	}
 }
 
-func (s *heldComposedBufferedShim) TransformBuffered(ctx context.Context, _ *shim.Body) error {
+// Pause only the test observer to force a disconnect after the real meter
+// submits the Turn, but before the Forwarder can write the response.
+func (s *heldComposedBufferedShim) hold(ctx context.Context) {
 	s.enteredOnce.Do(func() { close(s.entered) })
 	select {
 	case <-ctx.Done():
@@ -526,39 +544,25 @@ func (s *heldComposedBufferedShim) TransformBuffered(ctx context.Context, _ *shi
 	}
 	<-s.release
 	s.returnOnce.Do(func() { close(s.returned) })
-	return nil
 }
 
 func (s *heldComposedBufferedShim) Release() {
 	s.releaseOnce.Do(func() { close(s.release) })
 }
 
-func composedOuterBufferedRegistration(name string, transformer shim.BufferedTransformer) func(shim.Registry) shim.Registry {
-	return withOuterShim(shimtest.HTTP(name, func(context.Context) any { return transformer },
-		endpoint.AnthropicMessages(), endpoint.OpenAIResponsesHTTP()))
+func (s *heldComposedBufferedShim) registration() shim.Registration {
+	return shim.Registration{Name: "hold-buffered-after-usage", Enabled: true,
+		Messages: func(ctx context.Context) messages.Hooks {
+			return messages.Hooks{ObserveCompletion: func(messages.Completion) { s.hold(ctx) }}
+		},
+		ResponsesHTTP: func(ctx context.Context) responses.HTTPHooks {
+			return responses.HTTPHooks{ObserveCompletion: func(responses.Completion) { s.hold(ctx) }}
+		},
+	}
 }
 
-func TestServeLifecycleRetainsBufferedUsageAfterDownstreamOrOuterFailure(t *testing.T) {
+func TestServeLifecycleRetainsBufferedUsageAfterDownstreamDisconnect(t *testing.T) {
 	for _, surface := range bufferedUsageSurfaceCases {
-		t.Run(surface.name+"/outer-rejection", func(t *testing.T) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, surface.completion)
-			}))
-			t.Cleanup(upstream.Close)
-			harness := startUsageMeterServeHarness(t, upstream.URL, discardLogger(t), nil,
-				composedOuterBufferedRegistration("outer-buffered-rejection", rejectingComposedBufferedShim{}))
-			resp, _ := doUsagePOST(t, context.Background(), harness.baseURL, surface.path, "outer-buffered-rejection", `{}`)
-			if resp.StatusCode != http.StatusInternalServerError {
-				t.Errorf("outer rejection status = %d, want 500", resp.StatusCode)
-			}
-			db, report := externalUsageDB(t, harness)
-			assertCleanUsageReport(t, report)
-			if got := queryUsageCount(t, db, surface.table, "request_id = ?", "outer-buffered-rejection"); got != 1 {
-				t.Errorf("retained rows = %d, want completion observed before outer rejection", got)
-			}
-		})
-
 		t.Run(surface.name+"/downstream-disconnect", func(t *testing.T) {
 			const (
 				requestID   = "buffered-downstream-disconnect"
@@ -576,7 +580,7 @@ func TestServeLifecycleRetainsBufferedUsageAfterDownstreamOrOuterFailure(t *test
 			held := newHeldComposedBufferedShim()
 			var logs bytes.Buffer
 			harness := startUsageMeterServeHarness(t, upstream.URL, newPhase4Logger(t, &logs), nil,
-				composedOuterBufferedRegistration("hold-buffered-after-usage", held))
+				withOuterShim(held.registration()))
 			// Acquire the unblocker after the harness so fatal assertions release the
 			// held request before the serve lifecycle and its upstream are joined.
 			t.Cleanup(held.Release)

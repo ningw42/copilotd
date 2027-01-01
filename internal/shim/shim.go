@@ -1,57 +1,16 @@
 // Package shim projects protocol-specific registrations onto mounted Endpoints
 // and executes the selected hooks in onion order. Hooks run synchronously and
-// must be prompt and non-blocking. See ADR-0021. The raw transport interfaces
-// below survive only for transport tests (#323).
+// must be prompt and non-blocking. See ADR-0021. Only SSE tests still use the raw
+// transport interfaces below (#330).
 package shim
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/sse"
 )
-
-// Request carries the mutable inbound payload. Query is deliberately private:
-// hooks may inspect it with Query but cannot replace the core-owned query.
-type Request struct {
-	Header http.Header
-	Body   []byte
-	query  string
-}
-
-// Query returns the inbound query exactly as received.
-func (r *Request) Query() string { return r.query }
-
-// Prelude carries the mutable response envelope before it is committed.
-type Prelude struct {
-	Status int
-	Header http.Header
-}
-
-// Body carries a mutable buffered response body.
-type Body struct {
-	Bytes []byte
-}
-
-// RequestTransformer transforms one inbound request before forwarding.
-// Implementations should include a compile-time guard such as:
-//
-//	var _ shim.RequestTransformer = (*myShim)(nil)
-type RequestTransformer interface {
-	TransformRequest(context.Context, *Request) error
-}
-
-// PreludeTransformer transforms one response envelope before commit.
-type PreludeTransformer interface {
-	TransformPrelude(context.Context, *Prelude) error
-}
-
-// BufferedTransformer transforms one complete buffered response body.
-type BufferedTransformer interface {
-	TransformBuffered(context.Context, *Body) error
-}
 
 // EventTransformer transforms one upstream SSE frame into zero or more frames.
 // It runs synchronously in the SSE pump and must be prompt and non-blocking
@@ -74,13 +33,12 @@ type StreamFinalizer interface {
 
 // hooks is the private execution step, not a feature-facing contract.
 type hooks struct {
-	request        func(context.Context, *Request) error
-	observeRequest func([]byte)
-	prelude        func(context.Context, *Prelude) error
-	buffered       func(context.Context, *Body) error
-	event          func(context.Context, sse.Frame) []sse.Frame
-	finalize       func(context.Context) []sse.Frame
-	ws             responses.WSHooks
+	rewriteModel    func([]byte) []byte
+	observeRequest  func([]byte)
+	observeBuffered func([]byte)
+	event           func(context.Context, sse.Frame) []sse.Frame
+	finalize        func(context.Context) []sse.Frame
+	ws              responses.WSHooks
 }
 
 type namedInstance struct {
@@ -94,61 +52,40 @@ type Chain struct {
 	overruns  *requestsummary.HookOverrunRecorder
 }
 
-// RunRequest applies the request half of the onion.
-func (c *Chain) RunRequest(ctx context.Context, query string, header http.Header, body []byte) (http.Header, []byte, error) {
-	request := &Request{Header: header, Body: body, query: query}
-	for _, registered := range c.instances {
-		if transform := registered.request; transform != nil {
-			if err := transform(ctx, request); err != nil {
-				return request.Header, request.Body, err
-			}
+// RunRequest rewrites eligible model values in order, then observes the
+// final upstream-bound Requested model. Each step decodes its own input.
+func (c *Chain) RunRequest(body []byte) []byte {
+	for _, step := range c.instances {
+		if step.rewriteModel != nil {
+			body = step.rewriteModel(body)
 		}
 	}
-	// Attribution observes the final upstream-bound bytes, even when a
-	// later registration rewrites the model. Each observer decodes afresh.
-	for _, registered := range c.instances {
-		if observe := registered.observeRequest; observe != nil {
-			observe(request.Body)
+	for _, step := range c.instances {
+		if step.observeRequest != nil {
+			step.observeRequest(body)
 		}
 	}
-	return request.Header, request.Body, nil
+	return body
 }
 
-// RunPrelude applies the response-envelope half of the onion.
-func (c *Chain) RunPrelude(ctx context.Context, status int, header http.Header) (int, http.Header, error) {
-	prelude := &Prelude{Status: status, Header: header}
-	for i := len(c.instances) - 1; i >= 0; i-- {
-		if transform := c.instances[i].prelude; transform != nil {
-			if err := transform(ctx, prelude); err != nil {
-				return prelude.Status, prelude.Header, err
-			}
-		}
-	}
-	return prelude.Status, prelude.Header, nil
-}
-
-// RunBuffered applies the complete buffered response half of the onion.
-func (c *Chain) RunBuffered(ctx context.Context, body []byte) ([]byte, error) {
-	buffered := &Body{Bytes: body}
-	for i := len(c.instances) - 1; i >= 0; i-- {
-		if transform := c.instances[i].buffered; transform != nil {
-			if err := transform(ctx, buffered); err != nil {
-				return buffered.Bytes, err
-			}
-		}
-	}
-	return buffered.Bytes, nil
-}
-
-// HasBufferedTransformer reports whether hook presence opts this response into
-// whole-body buffering.
-func (c *Chain) HasBufferedTransformer() bool {
-	for _, registered := range c.instances {
-		if registered.buffered != nil {
+// HasBufferedObserver reports whether any active hook needs a complete body.
+func (c *Chain) HasBufferedObserver() bool {
+	for _, step := range c.instances {
+		if step.observeBuffered != nil {
 			return true
 		}
 	}
 	return false
+}
+
+// ObserveBuffered offers the same response bytes to each observer in reverse
+// order before the Forwarder commits them.
+func (c *Chain) ObserveBuffered(body []byte) {
+	for i := len(c.instances) - 1; i >= 0; i-- {
+		if observe := c.instances[i].observeBuffered; observe != nil {
+			observe(body)
+		}
+	}
 }
 
 // StreamAdapter composes the enabled stream hooks into the SSE engine's single

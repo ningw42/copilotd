@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"net/http"
 	"reflect"
 	"sync"
 	"testing"
@@ -19,30 +18,6 @@ import (
 	"github.com/ningw42/copilotd/internal/sse"
 )
 
-type wrappingShim struct {
-	name   string
-	events *[]string
-}
-
-var (
-	_ RequestTransformer = (*wrappingShim)(nil)
-	_ PreludeTransformer = (*wrappingShim)(nil)
-)
-
-func (s *wrappingShim) TransformRequest(_ context.Context, r *Request) error {
-	*s.events = append(*s.events, "request:"+s.name)
-	r.Body = []byte(s.name + "(" + string(r.Body) + ")")
-	r.Header = http.Header{"X-Request-Order": {s.name + "(" + r.Header.Get("X-Request-Order") + ")"}}
-	return nil
-}
-
-func (s *wrappingShim) TransformPrelude(_ context.Context, p *Prelude) error {
-	*s.events = append(*s.events, "prelude:"+s.name)
-	p.Status++
-	p.Header = http.Header{"X-Prelude-Order": {s.name + "(" + p.Header.Get("X-Prelude-Order") + ")"}}
-	return nil
-}
-
 type streamOutcomeObserverFunc func(string, sse.Outcome)
 
 func (f streamOutcomeObserverFunc) ObserveStreamOutcome(surface string, outcome sse.Outcome) {
@@ -55,132 +30,6 @@ func TestChainConstructionMarksHookOverrunCountApplicable(t *testing.T) {
 
 	publication := summary.Finish(requestsummary.ResponseResult{})
 	assertHookOverrunsAttr(t, publication, 0)
-}
-
-func TestChainRunsRequestOutwardAndPreludeInward(t *testing.T) {
-	ctx := context.Background()
-	events := []string{}
-	registry := Registry{}
-	for _, name := range []string{"one", "two", "three"} {
-		name := name
-		registry = append(registry, shimtest.HTTP(name, func(context.Context) any {
-			return &wrappingShim{name: name, events: &events}
-		}, endpoint.AnthropicMessages()))
-	}
-	chain := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
-
-	header, body, err := chain.RunRequest(ctx, "model=x%2Fy", http.Header{"X-Request-Order": {"seed"}}, []byte("seed"))
-	if err != nil {
-		t.Fatalf("RunRequest: %v", err)
-	}
-	status, prelude, err := chain.RunPrelude(ctx, http.StatusOK, http.Header{"X-Prelude-Order": {"seed"}})
-	if err != nil {
-		t.Fatalf("RunPrelude: %v", err)
-	}
-
-	if got, want := string(body), "three(two(one(seed)))"; got != want {
-		t.Errorf("request body = %q, want %q", got, want)
-	}
-	if got, want := header.Get("X-Request-Order"), "three(two(one(seed)))"; got != want {
-		t.Errorf("request header = %q, want %q", got, want)
-	}
-	if got, want := prelude.Get("X-Prelude-Order"), "one(two(three(seed)))"; got != want {
-		t.Errorf("prelude header = %q, want %q", got, want)
-	}
-	if status != http.StatusOK+3 {
-		t.Errorf("prelude status = %d, want %d", status, http.StatusOK+3)
-	}
-	wantEvents := []string{
-		"request:one", "request:two", "request:three",
-		"prelude:three", "prelude:two", "prelude:one",
-	}
-	if !reflect.DeepEqual(events, wantEvents) {
-		t.Errorf("events = %v, want %v", events, wantEvents)
-	}
-}
-
-type queryReadingShim struct {
-	query string
-}
-
-var _ RequestTransformer = (*queryReadingShim)(nil)
-
-func (s *queryReadingShim) TransformRequest(_ context.Context, r *Request) error {
-	s.query = r.Query()
-	r.Header = http.Header{"X-Reassigned": {"yes"}}
-	r.Body = []byte("reassigned")
-	return nil
-}
-
-func TestRunRequestOwnsCarrierAndReturnsWholeFieldReassignments(t *testing.T) {
-	instance := &queryReadingShim{}
-	chain := (Registry{shimtest.HTTP("reader", func(context.Context) any {
-		return instance
-	}, endpoint.AnthropicMessages())}).BindHTTP(endpoint.AnthropicMessages()).NewChain(context.Background())
-
-	header, body, err := chain.RunRequest(context.Background(), "q=a%2Fb", http.Header{"X-Old": {"value"}}, []byte("old"))
-	if err != nil {
-		t.Fatalf("RunRequest: %v", err)
-	}
-	if instance.query != "q=a%2Fb" {
-		t.Errorf("Query() = %q, want exact query", instance.query)
-	}
-	if header.Get("X-Reassigned") != "yes" || string(body) != "reassigned" {
-		t.Errorf("returned header/body = %v, %q, want whole-field reassignments", header, body)
-	}
-}
-
-type bufferedWrappingShim struct {
-	name   string
-	events *[]string
-}
-
-var _ BufferedTransformer = (*bufferedWrappingShim)(nil)
-
-func (s *bufferedWrappingShim) TransformBuffered(_ context.Context, b *Body) error {
-	*s.events = append(*s.events, "buffered:"+s.name)
-	b.Bytes = []byte(s.name + "(" + string(b.Bytes) + ")")
-	return nil
-}
-
-func TestChainRunsBufferedResponseInwardAndOwnsCarrier(t *testing.T) {
-	events := []string{}
-	registry := Registry{}
-	for _, name := range []string{"one", "two", "three"} {
-		name := name
-		registry = append(registry, shimtest.HTTP(name, func(context.Context) any {
-			return &bufferedWrappingShim{name: name, events: &events}
-		}, endpoint.AnthropicMessages()))
-	}
-	chain := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(context.Background())
-
-	body, err := chain.RunBuffered(context.Background(), []byte("seed"))
-	if err != nil {
-		t.Fatalf("RunBuffered: %v", err)
-	}
-
-	if got, want := string(body), "one(two(three(seed)))"; got != want {
-		t.Errorf("buffered body = %q, want %q", got, want)
-	}
-	wantEvents := []string{"buffered:three", "buffered:two", "buffered:one"}
-	if !reflect.DeepEqual(events, wantEvents) {
-		t.Errorf("events = %v, want %v", events, wantEvents)
-	}
-}
-
-func TestChainBuffersResponseOnlyWhenEnabledInstanceImplementsHook(t *testing.T) {
-	ctx := context.Background()
-	withoutHook := (Registry{{Name: "nop", Enabled: true}}).BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
-	withHook := (Registry{shimtest.HTTP("buffered", func(context.Context) any {
-		return &bufferedWrappingShim{}
-	}, endpoint.AnthropicMessages())}).BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx)
-
-	if withoutHook.HasBufferedTransformer() {
-		t.Error("nop chain unexpectedly opts into buffering")
-	}
-	if !withHook.HasBufferedTransformer() {
-		t.Error("buffered hook presence did not opt into buffering")
-	}
 }
 
 type eventTransformFunc func(context.Context, sse.Frame) []sse.Frame

@@ -14,6 +14,7 @@ import (
 
 	"github.com/ningw42/copilotd/internal/config"
 	"github.com/ningw42/copilotd/internal/endpoint"
+	"github.com/ningw42/copilotd/internal/protocol/messages"
 	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/sse"
@@ -254,9 +255,6 @@ func TestPhase3EnabledNopMatchesEmptyChainStreamingEndToEnd(t *testing.T) {
 
 type phase3HookCalls struct {
 	constructed atomic.Int64
-	request     atomic.Int64
-	prelude     atomic.Int64
-	buffered    atomic.Int64
 	event       atomic.Int64
 	finalize    atomic.Int64
 }
@@ -264,27 +262,9 @@ type phase3HookCalls struct {
 type phase3IdentityShim struct{ calls *phase3HookCalls }
 
 var (
-	_ shim.RequestTransformer  = (*phase3IdentityShim)(nil)
-	_ shim.PreludeTransformer  = (*phase3IdentityShim)(nil)
-	_ shim.BufferedTransformer = (*phase3IdentityShim)(nil)
-	_ shim.EventTransformer    = (*phase3IdentityShim)(nil)
-	_ shim.StreamFinalizer     = (*phase3IdentityShim)(nil)
+	_ shim.EventTransformer = (*phase3IdentityShim)(nil)
+	_ shim.StreamFinalizer  = (*phase3IdentityShim)(nil)
 )
-
-func (s *phase3IdentityShim) TransformRequest(context.Context, *shim.Request) error {
-	s.calls.request.Add(1)
-	return nil
-}
-
-func (s *phase3IdentityShim) TransformPrelude(context.Context, *shim.Prelude) error {
-	s.calls.prelude.Add(1)
-	return nil
-}
-
-func (s *phase3IdentityShim) TransformBuffered(context.Context, *shim.Body) error {
-	s.calls.buffered.Add(1)
-	return nil
-}
 
 func (s *phase3IdentityShim) TransformEvent(_ context.Context, frame sse.Frame) []sse.Frame {
 	s.calls.event.Add(1)
@@ -303,9 +283,16 @@ func phase3IdentityRegistration(calls *phase3HookCalls) shim.Registration {
 	}, endpoint.AnthropicMessages())
 }
 
-func TestPhase3IdentityDoublePreservesBufferedRequestAndResponseEndToEnd(t *testing.T) {
-	calls := &phase3HookCalls{}
-	got := runPhase3Buffered(t, e2eConfig("gho-phase3"), withOuterShim(phase3IdentityRegistration(calls)))
+func TestPhase3DecliningHooksPreserveBufferedRequestAndResponseEndToEnd(t *testing.T) {
+	var constructed, request, completions atomic.Int64
+	probe := shim.Registration{Name: "decline", Enabled: true, Messages: func(context.Context) messages.Hooks {
+		constructed.Add(1)
+		return messages.Hooks{
+			RewriteRequestModel: func(string) (string, bool) { request.Add(1); return "", false },
+			ObserveCompletion:   func(messages.Completion) { completions.Add(1) },
+		}
+	}}
+	got := runPhase3Buffered(t, e2eConfig("gho-phase3"), withOuterShim(probe))
 	want := phase3BufferedTranscript{
 		requestBody:  phase3RequestBody,
 		status:       http.StatusCreated,
@@ -314,12 +301,10 @@ func TestPhase3IdentityDoublePreservesBufferedRequestAndResponseEndToEnd(t *test
 		responseBody: phase3BufferedBody,
 	}
 	if got != want {
-		t.Errorf("identity-shim buffered transcript = %#v, want byte-exact %#v", got, want)
+		t.Errorf("declining Shim buffered transcript = %#v, want byte-exact %#v", got, want)
 	}
-	if constructed, request, prelude, buffered, event, finalize :=
-		calls.constructed.Load(), calls.request.Load(), calls.prelude.Load(), calls.buffered.Load(), calls.event.Load(), calls.finalize.Load(); constructed != 1 || request != 1 || prelude != 1 || buffered != 1 || event != 0 || finalize != 0 {
-		t.Errorf("buffered hook dispatch = constructed:%d request:%d prelude:%d buffered:%d event:%d finalize:%d, want 1,1,1,1,0,0",
-			constructed, request, prelude, buffered, event, finalize)
+	if constructed.Load() != 1 || request.Load() != 1 || completions.Load() != 0 {
+		t.Errorf("constructed:%d request:%d completions:%d, want 1,1,0", constructed.Load(), request.Load(), completions.Load())
 	}
 }
 
@@ -336,10 +321,9 @@ func TestPhase3IdentityDoublePreservesStreamFramesAndFlushEndToEnd(t *testing.T)
 	if got != want {
 		t.Errorf("identity-shim stream transcript = %#v, want exact frames and incremental first flush %#v", got, want)
 	}
-	if constructed, request, prelude, buffered, event, finalize :=
-		calls.constructed.Load(), calls.request.Load(), calls.prelude.Load(), calls.buffered.Load(), calls.event.Load(), calls.finalize.Load(); constructed != 1 || request != 1 || prelude != 1 || buffered != 0 || event != 2 || finalize != 0 {
-		t.Errorf("stream hook dispatch = constructed:%d request:%d prelude:%d buffered:%d event:%d finalize:%d, want 1,1,1,0,2,0",
-			constructed, request, prelude, buffered, event, finalize)
+	if calls.constructed.Load() != 1 || calls.event.Load() != 2 || calls.finalize.Load() != 0 {
+		t.Errorf("stream hook dispatch = constructed:%d event:%d finalize:%d, want 1,2,0",
+			calls.constructed.Load(), calls.event.Load(), calls.finalize.Load())
 	}
 }
 

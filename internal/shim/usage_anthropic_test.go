@@ -342,16 +342,9 @@ func TestAnthropicUsageMeterRecordsGeneratedBufferedMessageWithoutChangingBody(t
 	sink := &memoryUsageSink{}
 	constructionCtx := logging.WithRequestID(context.Background(), "anthropic-inbound-correlation")
 	chain := enabledAnthropicUsageChain(constructionCtx, sink)
-	body := append([]byte(nil), fixture...)
 	before := time.Now()
 
-	got, err := chain.RunBuffered(logging.WithRequestID(context.Background(), "later-context-id"), body)
-	if err != nil {
-		t.Fatalf("RunBuffered: %v", err)
-	}
-	if !reflect.DeepEqual(got, fixture) || &got[0] != &body[0] {
-		t.Fatalf("buffered payload changed or was replaced:\n got: %q\nwant: %q", got, fixture)
-	}
+	observeBufferedUnchanged(t, chain, fixture)
 	turns := sink.snapshot()
 	if len(turns) != 1 {
 		t.Fatalf("recorded Turns = %d, want 1", len(turns))
@@ -384,10 +377,7 @@ func TestAnthropicUsageMeterPreservesNullZeroAndImmutableSnapshotsForReusedIDs(t
 		[]byte(`{"id":"msg-reused","type":"message","model":"reported","stop_reason":"tool_use","usage":{"input_tokens":8,"output_tokens":9,"cache_creation_input_tokens":null,"cache_creation":null,"output_tokens_details":{"thinking_tokens":null}}}`),
 	}
 	for _, raw := range bodies {
-		got, err := chain.RunBuffered(context.Background(), raw)
-		if err != nil || !reflect.DeepEqual(got, raw) || &got[0] != &raw[0] {
-			t.Fatalf("RunBuffered = %v body %q, want nil and same unchanged slice %q", err, got, raw)
-		}
+		observeBufferedUnchanged(t, chain, raw)
 	}
 
 	turns := sink.snapshot()
@@ -452,13 +442,7 @@ func TestAnthropicUsageMeterDeclinesInvalidAndIncompleteCandidatesWithoutErrorOr
 			sink := &memoryUsageSink{}
 			chain := enabledAnthropicUsageChain(context.Background(), sink)
 			raw := []byte(literal)
-			got, err := chain.RunBuffered(context.Background(), raw)
-			if err != nil {
-				t.Fatalf("RunBuffered error = %v, want nil decline", err)
-			}
-			if !reflect.DeepEqual(got, raw) || &got[0] != &raw[0] {
-				t.Errorf("declined body changed or was replaced: got %q want %q", got, raw)
-			}
+			observeBufferedUnchanged(t, chain, raw)
 			if turns := sink.snapshot(); len(turns) != 0 {
 				t.Errorf("declined candidate recorded %+v", turns)
 			}
@@ -471,10 +455,7 @@ func TestAnthropicUsageMeterAcceptsUnknownStopReasonAndFutureFieldsWithoutArithm
 	chain := enabledAnthropicUsageChain(context.Background(), sink)
 	raw := []byte(`{"id":"msg-native","type":"message","model":"reported","stop_reason":"provider_future_reason","future_top":{"kept":true},"usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":8,"cache_creation":{"ephemeral_5m_input_tokens":9,"ephemeral_1h_input_tokens":10,"future_ttl":11},"output_tokens_details":{"thinking_tokens":7,"future_output":12},"future_usage":13}}`)
 
-	got, err := chain.RunBuffered(context.Background(), raw)
-	if err != nil || !reflect.DeepEqual(got, raw) || &got[0] != &raw[0] {
-		t.Fatalf("RunBuffered = %v body %q, want nil and same unchanged slice %q", err, got, raw)
-	}
+	observeBufferedUnchanged(t, chain, raw)
 	turns := sink.snapshot()
 	if len(turns) != 1 {
 		t.Fatalf("native report with future fields recorded %d Turns, want 1", len(turns))
@@ -493,12 +474,8 @@ func TestAnthropicUsageMeterInvalidCandidateDoesNotPoisonTheNextBody(t *testing.
 	invalid := []byte(`{"id":"bad","type":"message","model":"reported","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":"3"}}`)
 	valid := []byte(`{"id":"good","type":"message","model":"reported","stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":5}}`)
 
-	if _, err := chain.RunBuffered(context.Background(), invalid); err != nil {
-		t.Fatalf("invalid candidate returned error: %v", err)
-	}
-	if _, err := chain.RunBuffered(context.Background(), valid); err != nil {
-		t.Fatalf("valid candidate returned error: %v", err)
-	}
+	observeBufferedUnchanged(t, chain, invalid)
+	observeBufferedUnchanged(t, chain, valid)
 	turns := sink.snapshot()
 	if len(turns) != 1 || turns[0].ResponseID != "good" || turns[0].TurnIndex != 0 {
 		t.Fatalf("recorded Turns = %+v, want only the later valid candidate at ordinal zero", turns)
@@ -523,9 +500,7 @@ func TestAnthropicUsageMeterAdvancesSubmissionOrdinalWhenSinkDrops(t *testing.T)
 	chain := enabledAnthropicUsageChain(context.Background(), sink)
 	for _, id := range []string{"dropped", "kept"} {
 		raw := []byte(`{"id":"` + id + `","type":"message","model":"reported","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}`)
-		if _, err := chain.RunBuffered(context.Background(), raw); err != nil {
-			t.Fatalf("RunBuffered(%q): %v", id, err)
-		}
+		observeBufferedUnchanged(t, chain, raw)
 	}
 
 	turns := sink.kept.snapshot()

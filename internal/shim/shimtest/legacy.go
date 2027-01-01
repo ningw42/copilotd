@@ -1,5 +1,5 @@
-// Package shimtest adapts pre-contraction transport probes. Never link it
-// into the daemon. Remove with the raw transport tests in #329–#330.
+// Package shimtest adapts legacy SSE probes. Never link it into the daemon.
+// Remove with the raw SSE tests in #330.
 package shimtest
 
 import (

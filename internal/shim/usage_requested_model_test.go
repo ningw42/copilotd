@@ -3,7 +3,6 @@ package shim_test
 import (
 	"bytes"
 	"context"
-	"net/http"
 	"reflect"
 	"testing"
 
@@ -13,6 +12,15 @@ import (
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
+func observeRequestUnchanged(t *testing.T, chain *shim.Chain, request []byte) {
+	t.Helper()
+	want := bytes.Clone(request)
+	got := chain.RunRequest(request)
+	if !bytes.Equal(got, want) || len(got) > 0 && &got[0] != &request[0] {
+		t.Fatalf("request changed or was replaced: got %q, want %q", got, want)
+	}
+}
+
 func TestUsageMeterObservesRequestedModelWithoutChangingRequestOrReportedModel(t *testing.T) {
 	ctx := context.Background()
 	sink := &memoryUsageSink{}
@@ -20,19 +28,11 @@ func TestUsageMeterObservesRequestedModelWithoutChangingRequestOrReportedModel(t
 	// Synthetic request and response literals isolate Requested-model intent
 	// from the response-authoritative tier without altering recorded fixtures.
 	request := []byte(`{"model":"gpt-5.6-sol-fast","service_tier":"priority","input":"private prompt"}`)
-	original := bytes.Clone(request)
-	header := http.Header{"X-Test": {"unchanged"}}
-	gotHeader, gotRequest, err := chain.RunRequest(ctx, "keep=query", header, request)
-	if err != nil || !reflect.DeepEqual(gotHeader, header) || !bytes.Equal(gotRequest, original) || &gotRequest[0] != &request[0] {
-		t.Fatalf("request changed: header=%v body=%q err=%v", gotHeader, gotRequest, err)
-	}
+	observeRequestUnchanged(t, chain, request)
 	// The submitted metadata must not retain the mutable request bytes.
 	clear(request)
 	response := []byte(`{"id":"response","model":"gpt-5.6-sol","status":"completed","service_tier":"default","usage":{"input_tokens":12,"output_tokens":6}}`)
-	gotResponse, err := chain.RunBuffered(ctx, response)
-	if err != nil || !bytes.Equal(gotResponse, response) || &gotResponse[0] != &response[0] {
-		t.Fatalf("response changed: %q, %v", gotResponse, err)
-	}
+	observeBufferedUnchanged(t, chain, response)
 	turns := sink.snapshot()
 	if len(turns) != 1 || turns[0].RequestedModel == nil || *turns[0].RequestedModel != "gpt-5.6-sol-fast" ||
 		turns[0].Model != "gpt-5.6-sol" || turns[0].OpenAIServiceTier == nil || *turns[0].OpenAIServiceTier != "default" {
@@ -47,12 +47,8 @@ func TestUsageMeterNeverInfersOpenAIServiceTierFromRequestIntent(t *testing.T) {
 	// This synthetic request asks for priority/Fast while the synthetic
 	// completion deliberately omits service_tier.
 	request := []byte(`{"model":"gpt-5.6-sol-fast","service_tier":"priority"}`)
-	if _, got, err := chain.RunRequest(ctx, "", nil, request); err != nil || !bytes.Equal(got, request) {
-		t.Fatalf("request changed or failed: got=%q err=%v", got, err)
-	}
-	if got, err := chain.RunBuffered(ctx, response); err != nil || !bytes.Equal(got, response) {
-		t.Fatalf("response changed or failed: got=%q err=%v", got, err)
-	}
+	observeRequestUnchanged(t, chain, request)
+	observeBufferedUnchanged(t, chain, response)
 	turns := sink.snapshot()
 	if len(turns) != 1 || turns[0].RequestedModel == nil || *turns[0].RequestedModel != "gpt-5.6-sol-fast" ||
 		turns[0].OpenAIServiceTier != nil {
@@ -67,10 +63,7 @@ func TestUsageMeterOpenAISSEUsesResponseTierWithoutRequestFallback(t *testing.T)
 	// Synthetic SSE literals exercise a priority/Fast request followed by one
 	// downgraded default response and one response with no tier evidence.
 	request := []byte(`{"model":"gpt-5.6-sol-fast","service_tier":"priority"}`)
-	requestWant := bytes.Clone(request)
-	if _, got, err := chain.RunRequest(ctx, "", nil, request); err != nil || !bytes.Equal(got, requestWant) || &got[0] != &request[0] {
-		t.Fatalf("request changed or failed: got=%q err=%v", got, err)
-	}
+	observeRequestUnchanged(t, chain, request)
 	clear(request)
 	adapter := chain.StreamAdapter(ctx, nil)
 	responses := [][]byte{
@@ -144,14 +137,9 @@ func TestUsageMeterRequestedModelNullableSemantics(t *testing.T) {
 					sink := &memoryUsageSink{}
 					chain, response := enabledBufferedUsageFixture(ctx, surface, sink)
 					body := []byte(tc.body)
-					_, got, err := chain.RunRequest(ctx, "", nil, body)
-					if err != nil || string(got) != tc.body {
-						t.Fatalf("request changed or rejected: %q, %v", got, err)
-					}
+					observeRequestUnchanged(t, chain, body)
 					clear(body)
-					if _, err := chain.RunBuffered(ctx, response); err != nil {
-						t.Fatal(err)
-					}
+					observeBufferedUnchanged(t, chain, response)
 					turns := sink.snapshot()
 					if len(turns) != 1 {
 						t.Fatalf("Turns = %+v, want qualifying completion even without attribution", turns)
@@ -171,9 +159,7 @@ func TestUsageMeterWebSocketIgnoresSyntheticRequestMetadataAndHasNoClientHook(t 
 	registry := enabledUsageMeterRegistry(sink)
 	chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 	// A session must not install the HTTP attribution hook.
-	if _, _, err := chain.RunRequest(ctx, "", nil, []byte(`{"model":"not-websocket-attribution"}`)); err != nil {
-		t.Fatal(err)
-	}
+	chain.RunRequest([]byte(`{"model":"not-websocket-attribution"}`))
 	if chain.WSClientAdapter(ctx, nil) != nil {
 		t.Fatal("meter installed a WebSocket client-message hook")
 	}
@@ -193,17 +179,13 @@ func TestUsageMeterRequestedModelNeverBackfillsCompletionRequirements(t *testing
 		t.Run(surface.String(), func(t *testing.T) {
 			sink := &memoryUsageSink{}
 			chain, response := enabledBufferedUsageFixture(ctx, surface, sink)
-			if _, _, err := chain.RunRequest(ctx, "", nil, []byte(`{"model":"requested"}`)); err != nil {
-				t.Fatal(err)
-			}
+			chain.RunRequest([]byte(`{"model":"requested"}`))
 			for _, invalid := range [][]byte{
 				bytes.ReplaceAll(response, []byte(`"model":"reported",`), nil),
 				bytes.ReplaceAll(response, []byte(`"model":"reported"`), []byte(`"model":""`)),
 				bytes.ReplaceAll(response, []byte(`"input_tokens":1`), []byte(`"input_tokens":-1`)),
 			} {
-				if _, err := chain.RunBuffered(ctx, invalid); err != nil {
-					t.Fatal(err)
-				}
+				observeBufferedUnchanged(t, chain, invalid)
 			}
 			if turns := sink.snapshot(); len(turns) != 0 {
 				t.Fatalf("requested model made invalid completions eligible: %+v", turns)

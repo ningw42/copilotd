@@ -1,11 +1,8 @@
 // Package apierror renders copilotd-originated signals in the inbound
 // Surface's dialect from a single table, so no other package hand-rolls
 // an error body. The Forwarder passes upstream (Copilot) error responses
-// through verbatim. This package covers only errors copilotd originates: auth
-// (401), unavailable credentials/readiness (503), the unsupported
-// background-mode and shim rejects (400), body bounding (413), unexpected shim
-// failures (500), copilotd-originated 502/504, and native terminal SSE errors
-// after a streaming response is committed.
+// through verbatim. This package covers only errors copilotd originates,
+// including native terminal SSE errors after a streaming response is committed.
 package apierror
 
 import (
@@ -14,18 +11,6 @@ import (
 
 	"github.com/ningw42/copilotd/internal/endpoint"
 )
-
-// Error carries a deliberate surface-native pre-commit rejection.
-type Error struct {
-	Kind Kind
-	Msg  string
-}
-
-// Error implements error.
-func (e *Error) Error() string { return e.Msg }
-
-// Reject constructs a deliberate surface-native pre-commit rejection.
-func Reject(kind Kind, msg string) *Error { return &Error{Kind: kind, Msg: msg} }
 
 // StreamReason identifies why copilotd must originate a terminal SSE error
 // after the HTTP response has already been committed.
@@ -57,8 +42,7 @@ const (
 	PayloadTooLarge                   // 413 — inbound body over the cap
 	BadGateway                        // 502 — could not reach the upstream
 	GatewayTimeout                    // 504 — upstream call exceeded the deadline
-	ShimError                         // 500 — unexpected pre-commit shim failure
-	InvalidRequest                    // 400 — invalid request or deliberate shim rejection
+	InvalidRequest                    // 400 — invalid request
 )
 
 // entry is one row of the mapping: the HTTP status and each surface's error
@@ -80,7 +64,6 @@ var table = map[Kind]entry{
 	PayloadTooLarge:       {http.StatusRequestEntityTooLarge, "invalid_request_error", "invalid_request_error", "", "invalid_request"},
 	BadGateway:            {http.StatusBadGateway, "api_error", "api_error", "", "api_error"},
 	GatewayTimeout:        {http.StatusGatewayTimeout, "api_error", "api_error", "", "deadline_exceeded"},
-	ShimError:             {http.StatusInternalServerError, "api_error", "api_error", "", "api_error"},
 	InvalidRequest:        {http.StatusBadRequest, "invalid_request_error", "invalid_request_error", "", "invalid_request"},
 }
 
