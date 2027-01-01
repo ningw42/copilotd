@@ -67,7 +67,7 @@ func seedLargeUsageReport(t *testing.T, path string) {
 	// escaping makes a little over 6 MiB: below 8 MiB, beyond this fixture's
 	// explicitly bounded TCP buffers (not arbitrary platform defaults).
 	prepareUsageReportHistory(t, path, "UTF-8",
-		`INSERT INTO openai_turn(at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens) VALUES(1788220800000,'synthetic-private-row','',0,?,'buffered',1,2)`, strings.Repeat("\x01", 524288))
+		`INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage) VALUES('responses',1788220800000,'synthetic-private-row','',0,?,'buffered','{"input_tokens":1,"output_tokens":2}')`, strings.Repeat("\x01", 524288))
 }
 
 const largeReportQuery = "?timezone=UTC&since=2026-09-01&until=2026-09-02&surface=openai"
@@ -357,20 +357,22 @@ func TestUsageForcedDrainCancelsRealSQLiteReadAndInference(t *testing.T) {
 	logs := newUsageReportLogs()
 	h := startUsageMeterServeHarness(t, upstream.URL, newPhase4Logger(t, logs), func(cfg *config.ServeConfig) {
 		cfg.ShutdownTimeout = 20 * time.Millisecond
-		// Keep the real SQLite read in flight until interrupted, regardless of
-		// how late the checkpoint observer runs. Only this fixture's view is
-		// special: UNION ALL streams the same row in constant space and EXISTS
-		// never finds a 1. No progress hook or replacement report handler.
-		prepareUsageReportHistory(t, cfg.UsageDBPath, "UTF-8", `
-			INSERT INTO openai_turn(at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens)
-			VALUES(1788220800000,'','',0,'scan-in-flight','buffered',1,2);
-			ALTER TABLE openai_turn RENAME TO recorded_turn;
-			CREATE VIEW openai_turn AS SELECT * FROM recorded_turn WHERE EXISTS (
-				WITH RECURSIVE waiting(n) AS (VALUES(0) UNION ALL SELECT n FROM waiting)
-				SELECT 1 FROM waiting WHERE n=1
-			)`)
 	}, nil)
 	writer := openReportWriter(t, h.cfg.UsageDBPath)
+	// Keep the real SQLite read in flight until interrupted, regardless of
+	// how late the checkpoint observer runs. Only this fixture's view is
+	// special: UNION ALL streams the same row in constant space and EXISTS
+	// never finds a 1. No progress hook or replacement report handler.
+	if _, err := writer.Exec(`
+			INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage)
+			VALUES('responses',1788220800000,'','',0,'scan-in-flight','buffered','{"input_tokens":1,"output_tokens":2}');
+			ALTER TABLE turn RENAME TO recorded_turn;
+			CREATE VIEW turn AS SELECT * FROM recorded_turn WHERE EXISTS (
+				WITH RECURSIVE waiting(n) AS (VALUES(0) UNION ALL SELECT n FROM waiting)
+				SELECT 1 FROM waiting WHERE n=1
+			)`); err != nil {
+		t.Fatal(err)
+	}
 	req, _ := http.NewRequest("POST", h.baseURL+"/openai/v1/responses", strings.NewReader(`{"stream":true}`))
 	req.Header.Set("Authorization", "Bearer "+testAPIKey)
 	stream, err := http.DefaultClient.Do(req)
@@ -409,7 +411,7 @@ func TestUsageForcedDrainCancelsRealSQLiteReadAndInference(t *testing.T) {
 			t.Fatal("never observed a real pinned read snapshot")
 		case <-probe.C:
 		}
-		if _, err := writer.Exec(`INSERT INTO anthropic_turn(at_ms,request_id,message_id,turn_index,model,transport,input_tokens,output_tokens) VALUES(0,'','',0,'outside-selection','buffered',0,0)`); err != nil {
+		if _, err := writer.Exec(`INSERT INTO recorded_turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage) VALUES('messages',0,'','',0,'outside-selection','buffered','{"input_tokens":0,"output_tokens":0}')`); err != nil {
 			t.Fatal(err)
 		}
 		var busy, pages, checkpointed int
@@ -495,7 +497,7 @@ func TestUsageSlowTCPReportsHoldSlotsReleaseSQLiteAndDoNotDeadlineSSE(t *testing
 	}
 	requestReportStatus(t, h, "POST", "?timezone=%xx", 405, "method_not_allowed")
 	writer := openReportWriter(t, h.cfg.UsageDBPath)
-	if _, err := writer.Exec(`INSERT INTO anthropic_turn(at_ms,request_id,message_id,turn_index,model,transport,input_tokens,output_tokens) VALUES(1788220800000,'','',0,'committed-while-output-blocked','buffered',12,9)`); err != nil {
+	if _, err := writer.Exec(`INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage) VALUES('messages',1788220800000,'','',0,'committed-while-output-blocked','buffered','{"input_tokens":12,"output_tokens":9}')`); err != nil {
 		t.Fatal(err)
 	}
 	var busy, pages, checkpointed int

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ningw42/copilotd/internal/usage/report"
+	"github.com/ningw42/copilotd/internal/usage/reporthttp"
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
@@ -18,16 +19,23 @@ func TestQueryIndexedStreamingNativeEvidence(t *testing.T) {
 	}
 	defer db.Close()
 	if _, err := db.Exec(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<50000)
-		INSERT INTO anthropic_turn(at_ms,request_id,message_id,turn_index,model,transport,input_tokens,output_tokens)
-		SELECT 1788220800000,'','',0,'native','sse',12,9 FROM n;
+		INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage)
+		SELECT 'messages',1788220800000,'','',0,'native','sse','{"input_tokens":12,"output_tokens":9}' FROM n;
 		WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<50000)
-		INSERT INTO openai_turn(at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens)
-		SELECT 1788220800000,'','',0,'native','sse',8012,9 FROM n`); err != nil {
+		INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage)
+		SELECT 'responses',1788220800000,'','',0,'native','sse','{"input_tokens":8012,"output_tokens":9}' FROM n`); err != nil {
 		t.Fatal(err)
 	}
 	q := selection()
 	q.Surface = "all"
 	started := time.Now()
+	seen := 0
+	if err := sqlitestore.NewReader(path).Scan(t.Context(), report.HistoryScan{EndMS: 1788220800001}, func(report.StoredTurn) error { seen++; return nil }); err != nil || seen != 100000 {
+		t.Fatalf("read %d Turns: %v", seen, err)
+	}
+	elapsedScan := time.Since(started)
+	t.Logf("100k-Turn JSON scan: %s (%.0f Turns/s), report work budget %s", elapsedScan, 100000/elapsedScan.Seconds(), reporthttp.WorkTimeout)
+	started = time.Now()
 	got, err := newReporter(t, path).Query(context.Background(), q)
 	elapsed := time.Since(started)
 	if err != nil {
@@ -48,6 +56,6 @@ func TestQueryIndexedStreamingNativeEvidence(t *testing.T) {
 	}
 	// Observation, not a portable wall-clock performance guarantee. The fixed
 	// HTTP work budget is exercised separately; slower native/race runs still
-	// provide a useful measurement of the unchanged timestamp-indexed reader.
+	// provide a useful measurement of the timestamp-indexed reader.
 	t.Logf("100000 committed Turns, 2 native groups, no summaries/caches: Query=%s; Anthropic input=600000, OpenAI input=400600000, each output=450000", elapsed)
 }

@@ -17,10 +17,8 @@ import (
 
 func TestUsageStorageFailuresDoNotChangeInferenceReadinessOrWriterAdmission(t *testing.T) {
 	for _, fixture := range []struct{ name, encoding, alter string }{
-		{"missing native table", "UTF-8", "DROP TABLE anthropic_turn"},
-		{"incompatible UTF16", "UTF-16le", ""},
-		{"negative count", "UTF-8", `INSERT INTO openai_turn(at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens) VALUES(1788220800000,'private-row-id','',0,'private-bad-model','buffered',-1,2)`},
-		{"invalid model encoding", "UTF-8", `INSERT INTO openai_turn(at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens) VALUES(1788220800000,'private-row-id','',0,CAST(x'ff' AS TEXT),'buffered',1,2)`},
+		{"negative count", "UTF-8", `INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage) VALUES('responses',1788220800000,'private-row-id','',0,'private-bad-model','buffered','{"input_tokens":-1,"output_tokens":2}')`},
+		{"invalid model encoding", "UTF-8", `INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage) VALUES('responses',1788220800000,'private-row-id','',0,CAST(x'ff' AS TEXT),'buffered','{"input_tokens":1,"output_tokens":2}')`},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -30,7 +28,7 @@ func TestUsageStorageFailuresDoNotChangeInferenceReadinessOrWriterAdmission(t *t
 			t.Cleanup(upstream.Close)
 			logs := newUsageReportLogs()
 			h := startUsageMeterServeHarness(t, upstream.URL, newPhase4Logger(t, logs), func(cfg *config.ServeConfig) {
-				// Prepare damaged/incompatible history BEFORE opening the daemon's
+				// Prepare damaged rows BEFORE opening the daemon's
 				// writer. No live replacement, deletion, or schema upgrade is tested
 				// as though it were a supported operation.
 				prepareUsageReportHistory(t, cfg.UsageDBPath, fixture.encoding, fixture.alter)
@@ -61,7 +59,7 @@ func TestUsageStorageFailuresDoNotChangeInferenceReadinessOrWriterAdmission(t *t
 			assertCleanUsageReport(t, h.stopClean(t))
 			db := openReportWriter(t, h.cfg.UsageDBPath)
 			var n, input int
-			if err := db.QueryRow("SELECT count(*),sum(input_tokens) FROM openai_turn WHERE response_id='still-admitted'").Scan(&n, &input); err != nil || n != 1 || input != 8012 {
+			if err := db.QueryRow("SELECT count(*),sum(native_usage->>'input_tokens') FROM turn WHERE protocol='responses' AND completion_id='still-admitted'").Scan(&n, &input); err != nil || n != 1 || input != 8012 {
 				t.Fatalf("report failure changed writer admission: count=%d input=%d %v", n, input, err)
 			}
 			var journal string
@@ -79,12 +77,31 @@ func TestUsageStorageFailuresDoNotChangeInferenceReadinessOrWriterAdmission(t *t
 	}
 }
 
+func TestUsageRefusesInvalidV4SchemaAtStartup(t *testing.T) {
+	for _, tc := range []struct{ name, encoding, alter string }{
+		{"missing table", "UTF-8", "DROP TABLE turn"},
+		{"missing index", "UTF-8", "DROP INDEX turn_at"},
+		{"unique timestamps", "UTF-8", "DROP INDEX turn_at; CREATE UNIQUE INDEX turn_at ON turn(at_ms)"},
+		{"additional required column", "UTF-8", "ALTER TABLE turn ADD COLUMN extra TEXT NOT NULL"},
+		{"incompatible encoding", "UTF-16le", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "private", "usage.db")
+			prepareUsageReportHistory(t, path, tc.encoding, tc.alter)
+			if store, err := sqlitestore.Open(path, discardLogger(t)); err == nil {
+				store.Close(t.Context())
+				t.Fatal("opened incompatible history")
+			}
+		})
+	}
+}
+
 func TestUsageEncodedLimitRejectsWholeRealReportAndReleasesSlots(t *testing.T) {
 	h := startUsageMeterServeHarness(t, "http://127.0.0.1:1", discardLogger(t), func(cfg *config.ServeConfig) {
 		// One legal 1 MiB identity fits the native reader's model/group budgets,
 		// but its escaped occurrence in both row and model total exceeds 8 MiB.
 		prepareUsageReportHistory(t, cfg.UsageDBPath, "UTF-8",
-			`INSERT INTO openai_turn(at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens) VALUES(1788220800000,'','',0,?,'buffered',1,2)`, strings.Repeat("\x01", 1<<20))
+			`INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage) VALUES('responses',1788220800000,'','',0,?,'buffered','{"input_tokens":1,"output_tokens":2}')`, strings.Repeat("\x01", 1<<20))
 	}, nil)
 	for range 3 {
 		requestReportStatus(t, h, "GET", largeReportQuery, 422, "report_too_large")

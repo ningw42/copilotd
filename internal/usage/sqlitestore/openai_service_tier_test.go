@@ -34,7 +34,7 @@ func TestStoreRoundTripsNullableOpenAIServiceTierExactly(t *testing.T) {
 	}
 
 	db := openExternal(t, path)
-	rows, err := db.Query(`SELECT model, requested_model, service_tier FROM openai_turn ORDER BY id`)
+	rows, err := db.Query(`SELECT model, requested_model, evidence->>'service_tier' FROM turn WHERE protocol='responses' ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,11 +73,11 @@ func TestStoreIgnoresOpenAIServiceTierOnAnthropicTurns(t *testing.T) {
 	}
 	db := openExternal(t, path)
 	var count int
-	if err := db.QueryRow(`SELECT count(*) FROM anthropic_turn WHERE message_id='message'`).Scan(&count); err != nil || count != 1 {
+	if err := db.QueryRow(`SELECT count(*) FROM turn WHERE protocol='messages' AND completion_id='message' AND evidence IS NULL`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("Anthropic row count = %d, %v; want 1", count, err)
 	}
 	var tierColumns int
-	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_xinfo('anthropic_turn') WHERE name='service_tier'`).Scan(&tierColumns); err != nil || tierColumns != 0 {
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_xinfo('turn') WHERE name='service_tier'`).Scan(&tierColumns); err != nil || tierColumns != 0 {
 		t.Fatalf("Anthropic service_tier column count = %d, %v; want 0", tierColumns, err)
 	}
 }

@@ -48,7 +48,7 @@ func TestStoreRetriesImmediateWALBusyWithinOneStartupBudget(t *testing.T) {
 		return sql.OpenDB(startupContentionConnector{Connector: connector, contention: contention}), nil
 	}
 	started := time.Now()
-	store, err := openStore(path, slog.New(slog.NewTextHandler(io.Discard, nil)), openDB, flushInterval)
+	store, err := openStore(t.Context(), path, slog.New(slog.NewTextHandler(io.Discard, nil)), openDB, flushInterval)
 	if err != nil {
 		t.Fatalf("Open after observed WAL SQLITE_BUSY: %v", err)
 	}
@@ -102,7 +102,7 @@ func TestStoreStartupSharesBudgetAcrossSequentialWALAndBeginContention(t *testin
 		return sql.OpenDB(startupContentionConnector{Connector: connector, contention: contention}), nil
 	}
 	started := time.Now()
-	store, err := openStore(path, slog.New(slog.NewTextHandler(io.Discard, nil)), openDB, flushInterval)
+	store, err := openStore(t.Context(), path, slog.New(slog.NewTextHandler(io.Discard, nil)), openDB, flushInterval)
 	elapsed := time.Since(started)
 	if store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)

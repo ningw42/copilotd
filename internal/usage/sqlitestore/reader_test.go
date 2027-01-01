@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/report"
@@ -20,9 +21,9 @@ func TestHistoryReaderContract(t *testing.T) {
 	t.Run("oversized model and transport", func(t *testing.T) {
 		row := usage.Turn{At: time.UnixMilli(10), Model: strings.Repeat("m", report.MaxModelBytes+1), Transport: usage.TransportSSE, Usage: usage.MessagesUsage{}}
 		path := stored(t, row)
-		// v3 rejects this Transport at write time; simulate damaged history.
+		// v4 rejects this Transport at write time; simulate damaged history.
 		row.Transport = usage.Transport(strings.Repeat("t", report.MaxTransportBytes+1))
-		mutateHistory(t, path, "PRAGMA ignore_check_constraints=ON; UPDATE anthropic_turn SET transport=?", row.Transport)
+		mutateHistory(t, path, "PRAGMA ignore_check_constraints=ON; UPDATE turn SET transport=?", row.Transport)
 		for name, reader := range map[string]report.HistoryReader{"sqlite": sqlitestore.NewReader(path), "memory": reporttest.History(row)} {
 			err := reader.Scan(t.Context(), report.HistoryScan{EndMS: 11}, func(report.StoredTurn) error { t.Fatal("visited invalid row"); return nil })
 			if !errors.Is(err, report.ErrRowTooLarge) || errors.Is(err, report.ErrHistoryUnavailable) {
@@ -32,7 +33,27 @@ func TestHistoryReaderContract(t *testing.T) {
 	})
 	for name, open := range map[string]openHistory{
 		"sqlite": func(t *testing.T, turns ...usage.Turn) report.HistoryReader {
-			return sqlitestore.NewReader(stored(t, turns...))
+			// Damage otherwise valid persisted rows; the writer now rejects
+			// negative counts and invalid UTF-8 before opening a transaction.
+			clean := append([]usage.Turn(nil), turns...)
+			for i, row := range clean {
+				if !utf8.ValidString(row.Model) {
+					clean[i].Model = "valid"
+				}
+				if u, ok := row.Usage.(usage.MessagesUsage); ok && u.ThinkingTokens != nil && *u.ThinkingTokens < 0 {
+					clean[i].Usage = usage.MessagesUsage{}
+				}
+			}
+			path := stored(t, clean...)
+			for i, row := range turns {
+				if row.Model != clean[i].Model {
+					mutateHistory(t, path, "UPDATE turn SET model=? WHERE id=?", row.Model, i+1)
+				}
+				if !reflect.DeepEqual(row.Usage, clean[i].Usage) {
+					mutateHistory(t, path, "UPDATE turn SET native_usage=json_set(native_usage,'$.thinking_tokens',-1) WHERE id=?", i+1)
+				}
+			}
+			return sqlitestore.NewReader(path)
 		},
 		"memory": func(_ *testing.T, turns ...usage.Turn) report.HistoryReader { return reporttest.History(turns...) },
 	} {
@@ -48,7 +69,7 @@ func checkHistoryStream(t *testing.T, open openHistory) {
 	first := usage.Turn{At: time.UnixMilli(10), Transport: usage.TransportWebSocket, Model: "m\x00a", Usage: usage.ResponsesUsage{InputTokens: 2, CachedTokens: ptr(0)}, Evidence: usage.Evidence{ServiceTier: &tier}}
 	middle := usage.Turn{At: time.UnixMilli(11), Transport: usage.TransportSSE, Evidence: usage.Evidence{ServiceTier: &tier}, Model: "m\x00a", Usage: usage.MessagesUsage{OutputTokens: 3}}
 	last := usage.Turn{At: time.UnixMilli(12), Transport: usage.TransportBuffered, Model: "m\x00A", Usage: usage.ResponsesUsage{InputTokens: 4, CachedTokens: ptr(1)}}
-	overlong := "fast\x00tail"
+	overlong := "fast\x00" + strings.Repeat("x", 64)
 	last.Evidence.ServiceTier = &overlong
 	before, after := first, middle
 	before.At, after.At = time.UnixMilli(9), time.UnixMilli(13)
@@ -158,5 +179,60 @@ func checkHistoryErrors(t *testing.T, open openHistory) {
 				t.Fatalf("Query = %+v, %v; want no report and %s", got, err, tc.code)
 			}
 		})
+	}
+}
+
+func TestHistoryReaderRejectsInvalidV4Rows(t *testing.T) {
+	path := stored(t, usage.Turn{At: time.UnixMilli(1), Transport: usage.TransportSSE, Usage: usage.ResponsesUsage{}})
+	reader := sqlitestore.NewReader(path)
+	scan := report.HistoryScan{EndMS: 2}
+	check := func(want error) {
+		t.Helper()
+		err := reader.Scan(t.Context(), scan, func(report.StoredTurn) error { t.Fatal("visited invalid Turn"); return nil })
+		if !errors.Is(err, want) {
+			t.Fatalf("Scan=%v, want %v", err, want)
+		}
+	}
+	for _, raw := range []string{
+		`{}`, `{"input_tokens":0}`, `{"output_tokens":0}`,
+		`{"input_tokens":0,"output_tokens":0,"unknown":0}`,
+		`{"input_tokens":0,"output_tokens":1,"output_\u0074okens":2}`,
+		`{"input_tokens":0,"output_tokens":1,"cached_tokens":null}`,
+		`{"input_tokens":0,"output_tokens":1}{}`, "{\"\xff\":0}",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			mutateHistory(t, path, "PRAGMA ignore_check_constraints=ON; UPDATE turn SET native_usage=?", raw)
+			check(report.ErrHistoryUnavailable)
+		})
+	}
+	for _, number := range []string{"-1", "-0", "1.0", "1e0", `"0"`, "9223372036854775808", "true", "[]"} {
+		t.Run(number, func(t *testing.T) {
+			mutateHistory(t, path, "UPDATE turn SET native_usage=?", `{"input_tokens":`+number+`,"output_tokens":1}`)
+			check(report.ErrHistoryUnavailable)
+		})
+	}
+	for _, change := range []string{"protocol='future'", "format_version=2", "transport='websocket',protocol='messages'", "evidence='{}'", `evidence='{"service_tier":5}'`, `evidence='{"service_tier":"fast","service_tier":""}'`} {
+		t.Run(change, func(t *testing.T) {
+			mutateHistory(t, path, `UPDATE turn SET protocol='responses',format_version=1,transport='sse',native_usage='{"input_tokens":0,"output_tokens":1}',evidence=NULL; UPDATE turn SET `+change)
+			check(report.ErrHistoryUnavailable)
+		})
+	}
+}
+
+func TestHistoryReaderBoundsNativeTransfer(t *testing.T) {
+	path := stored(t, usage.Turn{At: time.UnixMilli(1), Transport: usage.TransportSSE, Usage: usage.MessagesUsage{}})
+	reader := sqlitestore.NewReader(path)
+	measure := func(want error) uint64 {
+		return allocatedBytes(t, func(t *testing.T) {
+			err := reader.Scan(t.Context(), report.HistoryScan{EndMS: 2}, func(report.StoredTurn) error { return nil })
+			if !errors.Is(err, want) {
+				t.Fatalf("Scan=%v, want %v", err, want)
+			}
+		})
+	}
+	short := measure(nil)
+	mutateHistory(t, path, "PRAGMA ignore_check_constraints=ON; UPDATE turn SET native_usage=?", "{}\x00"+strings.Repeat("x", 1<<20))
+	if got := measure(report.ErrRowTooLarge); got > short+256<<10 {
+		t.Fatalf("oversized native_usage crossed into Go: %d vs %d", got, short)
 	}
 }

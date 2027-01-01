@@ -16,21 +16,21 @@ import (
 func TestServeLifecycleRequestedModelFourHTTPPathsAndRequestIsolation(t *testing.T) {
 	for _, fixture := range []struct {
 		name                   string
-		path, table, idColumn  string
+		path, protocol         string
 		reported               string
 		transport, contentType string
 		copies                 int
 		responseFor            func(string) string
 	}{
 		{
-			name: "openai/buffered", path: "/openai/v1/responses", table: "openai_turn", idColumn: "response_id",
+			name: "openai/buffered", path: "/openai/v1/responses", protocol: "responses",
 			reported: "gpt-5.6-sol", transport: "buffered", contentType: "application/json", copies: 1,
 			responseFor: func(id string) string {
 				return fmt.Sprintf(`{"id":%q,"model":"gpt-5.6-sol","status":"completed","usage":{"input_tokens":12,"output_tokens":6}}`, id)
 			},
 		},
 		{
-			name: "openai/sse", path: "/openai/v1/responses", table: "openai_turn", idColumn: "response_id",
+			name: "openai/sse", path: "/openai/v1/responses", protocol: "responses",
 			reported: "gpt-5.6-sol", transport: "sse", contentType: "text/event-stream", copies: 2,
 			responseFor: func(id string) string {
 				response := fmt.Sprintf(`{"id":%q,"model":"gpt-5.6-sol","status":"completed","usage":{"input_tokens":12,"output_tokens":6}}`, id)
@@ -39,14 +39,14 @@ func TestServeLifecycleRequestedModelFourHTTPPathsAndRequestIsolation(t *testing
 			},
 		},
 		{
-			name: "anthropic/buffered", path: "/anthropic/v1/messages", table: "anthropic_turn", idColumn: "message_id",
+			name: "anthropic/buffered", path: "/anthropic/v1/messages", protocol: "messages",
 			reported: "claude-reported", transport: "buffered", contentType: "application/json", copies: 1,
 			responseFor: func(id string) string {
 				return fmt.Sprintf(`{"id":%q,"type":"message","model":"claude-reported","stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":6}}`, id)
 			},
 		},
 		{
-			name: "anthropic/sse", path: "/anthropic/v1/messages", table: "anthropic_turn", idColumn: "message_id",
+			name: "anthropic/sse", path: "/anthropic/v1/messages", protocol: "messages",
 			reported: "claude-reported", transport: "sse", contentType: "text/event-stream", copies: 2,
 			responseFor: func(id string) string {
 				completion := fmt.Sprintf("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":%q,\"model\":\"claude-reported\",\"usage\":{\"input_tokens\":12,\"output_tokens\":6}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", id)
@@ -140,7 +140,7 @@ func TestServeLifecycleRequestedModelFourHTTPPathsAndRequestIsolation(t *testing
 				t.Errorf("want one canonical startup record, got %v", lines)
 			}
 			var count int
-			if err := db.QueryRow("SELECT count(*) FROM " + fixture.table).Scan(&count); err != nil || count != len(cases)*2*fixture.copies {
+			if err := db.QueryRow("SELECT count(*) FROM turn WHERE protocol=?", fixture.protocol).Scan(&count); err != nil || count != len(cases)*2*fixture.copies {
 				t.Fatalf("row count = %d, %v, want %d", count, err, len(cases)*2*fixture.copies)
 			}
 			for i := range len(cases) * 2 {
@@ -148,7 +148,7 @@ func TestServeLifecycleRequestedModelFourHTTPPathsAndRequestIsolation(t *testing
 					var requestID, model, gotTransport string
 					var requested sql.NullString
 					var input, output int64
-					err := db.QueryRow("SELECT request_id, model, requested_model, transport, input_tokens, output_tokens FROM "+fixture.table+" WHERE "+fixture.idColumn+"=? AND turn_index=?", fmt.Sprintf("case-%d", i), ordinal).Scan(&requestID, &model, &requested, &gotTransport, &input, &output)
+					err := db.QueryRow("SELECT request_id, model, requested_model, transport,native_usage->>'input_tokens',native_usage->>'output_tokens' FROM turn WHERE protocol=? AND completion_id=? AND turn_index=?", fixture.protocol, fmt.Sprintf("case-%d", i), ordinal).Scan(&requestID, &model, &requested, &gotTransport, &input, &output)
 					if err != nil || requestID != "reused-request-id" || model != fixture.reported || requested != cases[i%len(cases)].want || gotTransport != fixture.transport || input != 12 || output != 6 {
 						t.Errorf("case %d ordinal %d: requested=%+v want=%+v reported=%q transport=%q usage=%d/%d correlation=%q err=%v", i, ordinal, requested, cases[i%len(cases)].want, model, gotTransport, input, output, requestID, err)
 					}

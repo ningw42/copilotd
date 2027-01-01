@@ -508,7 +508,7 @@ func TestServeLifecycleDrainsMeteredCompletionThenFinalizes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if rows := queryUsageCount(t, db, "openai_turn", "request_id = ? AND response_id = 'resp-released-during-drain'", requestID); rows != 1 {
+	if rows := queryUsageCount(t, db, "responses", "request_id = ? AND completion_id = 'resp-released-during-drain'", requestID); rows != 1 {
 		t.Errorf("completion released during the drain persisted %d rows, want 1", rows)
 	}
 
@@ -930,7 +930,7 @@ func TestFinalizeUsageStoreNeedsAFreshBudgetForAPendingObservation(t *testing.T)
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = db.Close() })
-			if rows := queryUsageCount(t, db, "openai_turn", "response_id = 'resp-pending'"); rows != 1 {
+			if rows := queryUsageCount(t, db, "responses", "completion_id = 'resp-pending'"); rows != 1 {
 				t.Errorf("pending observation persisted %d rows, want 1", rows)
 			}
 		})

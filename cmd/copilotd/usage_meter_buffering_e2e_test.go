@@ -26,7 +26,7 @@ import (
 type bufferedUsageSurfaceCase struct {
 	name       string
 	path       string
-	table      string
+	protocol   string
 	completion string
 }
 
@@ -34,13 +34,13 @@ var bufferedUsageSurfaceCases = []bufferedUsageSurfaceCase{
 	{
 		name:       "OpenAI Responses",
 		path:       "/openai/v1/responses",
-		table:      "openai_turn",
+		protocol:   "responses",
 		completion: `{"id":"resp-composed-buffered","model":"reported-model","status":"completed","usage":{"input_tokens":12,"output_tokens":6}}`,
 	},
 	{
 		name:       "Anthropic Messages",
 		path:       "/anthropic/v1/messages",
-		table:      "anthropic_turn",
+		protocol:   "messages",
 		completion: `{"id":"msg-composed-buffered","type":"message","model":"reported-model","stop_reason":"future-reason","usage":{"input_tokens":12,"output_tokens":6}}`,
 	},
 }
@@ -96,18 +96,16 @@ func assertCleanUsageReport(t *testing.T, report sqlitestore.Report) {
 	}
 }
 
-func queryUsageCount(t *testing.T, db *sql.DB, table, predicate string, args ...any) int {
+func queryUsageCount(t *testing.T, db *sql.DB, protocol, predicate string, args ...any) int {
 	t.Helper()
-	if table != "openai_turn" && table != "anthropic_turn" {
-		t.Fatalf("unsupported usage table %q", table)
-	}
-	query := "SELECT count(*) FROM " + table
+	query := "SELECT count(*) FROM turn WHERE protocol=?"
+	args = append([]any{protocol}, args...)
 	if predicate != "" {
-		query += " WHERE " + predicate
+		query += " AND (" + predicate + ")"
 	}
 	var count int
 	if err := db.QueryRow(query, args...).Scan(&count); err != nil {
-		t.Fatalf("query %s row count: %v", table, err)
+		t.Fatalf("query %s row count: %v", protocol, err)
 	}
 	return count
 }
@@ -147,11 +145,11 @@ func TestServeLifecycleUsageEligibilityDependsOnPayloadNotStatusOrContentType(t 
 
 			db, report := externalUsageDB(t, harness)
 			assertCleanUsageReport(t, report)
-			if got := queryUsageCount(t, db, surface.table, ""); got != 2 {
+			if got := queryUsageCount(t, db, surface.protocol, ""); got != 2 {
 				t.Errorf("persisted rows = %d, want only the two qualifying payloads", got)
 			}
 			for _, requestID := range []string{"payload-eligibility-success", "payload-eligibility-valid-on-error"} {
-				if got := queryUsageCount(t, db, surface.table, "request_id = ?", requestID); got != 1 {
+				if got := queryUsageCount(t, db, surface.protocol, "request_id = ?", requestID); got != 1 {
 					t.Errorf("rows for %q = %d, want one", requestID, got)
 				}
 			}
@@ -198,7 +196,7 @@ func TestServeLifecycleUsageMeterIdentityEncodingPredicateAndOpaqueBypass(t *tes
 
 			db, report := externalUsageDB(t, harness)
 			assertCleanUsageReport(t, report)
-			if got := queryUsageCount(t, db, surface.table, ""); got != 2 {
+			if got := queryUsageCount(t, db, surface.protocol, ""); got != 2 {
 				t.Errorf("persisted rows = %d, want absent and one identity encoding only", got)
 			}
 			for _, test := range encodingCases {
@@ -206,7 +204,7 @@ func TestServeLifecycleUsageMeterIdentityEncodingPredicateAndOpaqueBypass(t *tes
 				if test.wantRecord {
 					want = 1
 				}
-				if got := queryUsageCount(t, db, surface.table, "request_id = ?", "identity-"+test.name); got != want {
+				if got := queryUsageCount(t, db, surface.protocol, "request_id = ?", "identity-"+test.name); got != want {
 					t.Errorf("%s rows = %d, want %d", test.name, got, want)
 				}
 			}
@@ -262,7 +260,7 @@ func TestServeLifecycleUsageMeterAloneActivatesBoundedRead(t *testing.T) {
 				}
 				db, report := externalUsageDB(t, harness)
 				assertCleanUsageReport(t, report)
-				if got := queryUsageCount(t, db, surface.table, ""); got != 0 {
+				if got := queryUsageCount(t, db, surface.protocol, ""); got != 0 {
 					t.Errorf("over-cap rows = %d, want none", got)
 				}
 			})
@@ -291,7 +289,7 @@ func TestServeLifecycleUsageMeterClassifiesBufferedReadFailures(t *testing.T) {
 			}
 			db, report := externalUsageDB(t, harness)
 			assertCleanUsageReport(t, report)
-			if got := queryUsageCount(t, db, surface.table, ""); got != 0 {
+			if got := queryUsageCount(t, db, surface.protocol, ""); got != 0 {
 				t.Errorf("read-failure rows = %d, want none", got)
 			}
 		})
@@ -313,7 +311,7 @@ func TestServeLifecycleUsageMeterClassifiesBufferedReadFailures(t *testing.T) {
 			}
 			db, report := externalUsageDB(t, harness)
 			assertCleanUsageReport(t, report)
-			if got := queryUsageCount(t, db, surface.table, ""); got != 0 {
+			if got := queryUsageCount(t, db, surface.protocol, ""); got != 0 {
 				t.Errorf("timeout rows = %d, want none", got)
 			}
 		})
@@ -363,7 +361,7 @@ func TestServeLifecycleUsageMeterClassifiesBufferedReadFailures(t *testing.T) {
 			}
 			db, report := externalUsageDB(t, harness)
 			assertCleanUsageReport(t, report)
-			if got := queryUsageCount(t, db, surface.table, ""); got != 0 {
+			if got := queryUsageCount(t, db, surface.protocol, ""); got != 0 {
 				t.Errorf("client-cancellation rows = %d, want none", got)
 			}
 			accessLines := phase4LogLinesContaining(logs.String(), "msg=access", "request_id="+requestID)
@@ -505,7 +503,7 @@ func TestServeLifecycleUsageMeterDelaysCommitAndRecomputesChunkedLength(t *testi
 				if got.resp.ContentLength != int64(len(payload)) || got.resp.Header.Get("Content-Length") != strconv.Itoa(len(payload)) || len(got.resp.TransferEncoding) != 0 {
 					t.Errorf("downstream length = parsed:%d header:%q transfer:%v, want recomputed %d", got.resp.ContentLength, got.resp.Header.Get("Content-Length"), got.resp.TransferEncoding, len(payload))
 				}
-				if got := queryUsageCount(t, db, surface.table, "request_id = ?", requestID); got != tc.wantRows {
+				if got := queryUsageCount(t, db, surface.protocol, "request_id = ?", requestID); got != tc.wantRows {
 					t.Errorf("persisted rows = %d, want %d", got, tc.wantRows)
 				}
 			})
@@ -643,19 +641,17 @@ func TestServeLifecycleRetainsBufferedUsageAfterDownstreamDisconnect(t *testing.
 				t.Fatalf("downstream access bytes = %d, want fewer than full %d-byte completion after confirmed cancellation: %s", writtenBytes, len(completion), accessLines[0])
 			}
 
-			if got := queryUsageCount(t, db, surface.table, "request_id = ?", requestID); got != 1 {
+			if got := queryUsageCount(t, db, surface.protocol, "request_id = ?", requestID); got != 1 {
 				t.Errorf("retained rows = %d, want one completion observed before confirmed downstream write failure", got)
 			}
-			idColumn := "response_id"
 			wantID := "resp-composed-buffered"
-			if surface.table == "anthropic_turn" {
-				idColumn = "message_id"
+			if surface.protocol == "messages" {
 				wantID = "msg-composed-buffered"
 			}
 			var id, model string
 			var inputTokens, outputTokens int64
-			query := fmt.Sprintf("SELECT %s, model, input_tokens, output_tokens FROM %s WHERE request_id = ?", idColumn, surface.table)
-			if err := db.QueryRow(query, requestID).Scan(&id, &model, &inputTokens, &outputTokens); err != nil {
+			query := "SELECT completion_id,model,native_usage->>'input_tokens',native_usage->>'output_tokens' FROM turn WHERE protocol=? AND request_id=?"
+			if err := db.QueryRow(query, surface.protocol, requestID).Scan(&id, &model, &inputTokens, &outputTokens); err != nil {
 				t.Fatalf("query retained completion: %v", err)
 			}
 			if id != wantID || model != "reported-model" || inputTokens != 12 || outputTokens != 6 {
@@ -700,7 +696,7 @@ func TestServeLifecycleSelectsUsageTransportFromEndpointAndUpstreamContentType(t
 		{requestID: "selected-buffered", transport: "buffered"},
 	} {
 		var transport string
-		if err := db.QueryRow("SELECT transport FROM openai_turn WHERE request_id = ?", want.requestID).Scan(&transport); err != nil {
+		if err := db.QueryRow("SELECT transport FROM turn WHERE protocol='responses' AND request_id = ?", want.requestID).Scan(&transport); err != nil {
 			t.Fatalf("query %s transport: %v", want.requestID, err)
 		}
 		if transport != want.transport {
@@ -711,17 +707,17 @@ func TestServeLifecycleSelectsUsageTransportFromEndpointAndUpstreamContentType(t
 
 func TestServeLifecycleRejectsUnsupportedSSEEncodingBeforeUsageHooks(t *testing.T) {
 	streams := []struct {
-		name  string
-		path  string
-		table string
-		body  string
+		name     string
+		path     string
+		protocol string
+		body     string
 	}{
 		{
-			name: "OpenAI Responses", path: "/openai/v1/responses", table: "openai_turn",
+			name: "OpenAI Responses", path: "/openai/v1/responses", protocol: "responses",
 			body: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"encoded-openai\",\"model\":\"reported\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
 		},
 		{
-			name: "Anthropic Messages", path: "/anthropic/v1/messages", table: "anthropic_turn",
+			name: "Anthropic Messages", path: "/anthropic/v1/messages", protocol: "messages",
 			body: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"encoded-anthropic\",\"model\":\"reported\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 		},
 	}
@@ -740,7 +736,7 @@ func TestServeLifecycleRejectsUnsupportedSSEEncodingBeforeUsageHooks(t *testing.
 			}
 			db, report := externalUsageDB(t, harness)
 			assertCleanUsageReport(t, report)
-			if got := queryUsageCount(t, db, stream.table, ""); got != 0 {
+			if got := queryUsageCount(t, db, stream.protocol, ""); got != 0 {
 				t.Errorf("encoded SSE rows = %d, want none", got)
 			}
 		})

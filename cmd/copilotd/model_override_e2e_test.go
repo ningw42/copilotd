@@ -25,20 +25,20 @@ import (
 type modelOverrideHTTPCase struct {
 	name, path, mode string
 	body, upstream   string
-	// table names the Usage meter's Turn table; Count Tokens is not metered.
-	table     string
+	// protocol identifies the metered operation; Count Tokens is not metered.
+	protocol  string
 	requested sql.NullString
 }
 
 var modelOverrideHTTPCases = []modelOverrideHTTPCase{
 	{
-		name: "anthropic messages buffered", path: "/anthropic/v1/messages", mode: "buffered", table: "anthropic_turn",
+		name: "anthropic messages buffered", path: "/anthropic/v1/messages", mode: "buffered", protocol: "messages",
 		body:      `{"model":"claude-src","max_tokens":8,"messages":[{"role":"user","content":"is claude-src \"claude-src\"?"}]}`,
 		upstream:  `{"model":"claude-target","max_tokens":8,"messages":[{"role":"user","content":"is claude-src \"claude-src\"?"}]}`,
 		requested: sql.NullString{String: "claude-target", Valid: true},
 	},
 	{
-		name: "anthropic messages sse", path: "/anthropic/v1/messages", mode: "sse", table: "anthropic_turn",
+		name: "anthropic messages sse", path: "/anthropic/v1/messages", mode: "sse", protocol: "messages",
 		body:      `{"stream":true, "model" : "claude-src", "metadata":{"model":"claude-src"}}`,
 		upstream:  `{"stream":true, "model" : "claude-target", "metadata":{"model":"claude-src"}}`,
 		requested: sql.NullString{String: "claude-target", Valid: true},
@@ -49,30 +49,30 @@ var modelOverrideHTTPCases = []modelOverrideHTTPCase{
 		upstream: `{"model":"claude-target","messages":[{"role":"user","content":"count claude-src"}]}`,
 	},
 	{
-		name: "openai responses buffered", path: "/openai/v1/responses", mode: "buffered", table: "openai_turn",
+		name: "openai responses buffered", path: "/openai/v1/responses", mode: "buffered", protocol: "responses",
 		body:      `{"model":"gpt-5.6-sol","service_tier":"priority","input":"gpt-5.6-sol prompt","seed":123456789012345678901234567890}`,
 		upstream:  `{"model":"gpt-5.6-sol-fast","service_tier":"priority","input":"gpt-5.6-sol prompt","seed":123456789012345678901234567890}`,
 		requested: sql.NullString{String: "gpt-5.6-sol-fast", Valid: true},
 	},
 	{
-		name: "openai responses sse", path: "/openai/v1/responses", mode: "sse", table: "openai_turn",
+		name: "openai responses sse", path: "/openai/v1/responses", mode: "sse", protocol: "responses",
 		body:      `{"model":"gpt-5.6-sol","stream":true}`,
 		upstream:  `{"model":"gpt-5.6-sol-fast","stream":true}`,
 		requested: sql.NullString{String: "gpt-5.6-sol-fast", Valid: true},
 	},
 	{
-		name: "openai unmapped model", path: "/openai/v1/responses", mode: "buffered", table: "openai_turn",
+		name: "openai unmapped model", path: "/openai/v1/responses", mode: "buffered", protocol: "responses",
 		body:      `{"model":"gpt-5.6-luna"}`,
 		upstream:  `{"model":"gpt-5.6-luna"}`,
 		requested: sql.NullString{String: "gpt-5.6-luna", Valid: true},
 	},
 	{
-		name: "openai model absent", path: "/openai/v1/responses", mode: "buffered", table: "openai_turn",
+		name: "openai model absent", path: "/openai/v1/responses", mode: "buffered", protocol: "responses",
 		body:     `{"input":"gpt-5.6-sol"}`,
 		upstream: `{"input":"gpt-5.6-sol"}`,
 	},
 	{
-		name: "anthropic duplicate model", path: "/anthropic/v1/messages", mode: "buffered", table: "anthropic_turn",
+		name: "anthropic duplicate model", path: "/anthropic/v1/messages", mode: "buffered", protocol: "messages",
 		body:     `{"model":"claude-src","model":"claude-src"}`,
 		upstream: `{"model":"claude-src","model":"claude-src"}`,
 	},
@@ -274,28 +274,27 @@ func TestServeLifecycleModelOverrideReachesEveryInferenceTransport(t *testing.T)
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
 	for i, tc := range modelOverrideHTTPCases {
-		if tc.table == "" {
+		if tc.protocol == "" {
 			continue
 		}
-		idColumn, reported, tier, wantTier := "message_id", "claude-reported", "NULL", sql.NullString{}
-		if tc.table == "openai_turn" {
-			idColumn, reported, tier, wantTier = "response_id", "gpt-5.6-sol-reported", "service_tier", sql.NullString{String: "default", Valid: true}
+		reported, wantTier := "claude-reported", sql.NullString{}
+		if tc.protocol == "responses" {
+			reported, wantTier = "gpt-5.6-sol-reported", sql.NullString{String: "default", Valid: true}
 		}
 		var model, transport string
 		var requested, serviceTier sql.NullString
-		err := db.QueryRow("SELECT model, requested_model, transport, "+tier+" FROM "+tc.table+" WHERE "+idColumn+"=?", fmt.Sprintf("case-%d", i)).Scan(&model, &requested, &transport, &serviceTier)
+		err := db.QueryRow("SELECT model, requested_model, transport, evidence->>'service_tier' FROM turn WHERE protocol=? AND completion_id=?", tc.protocol, fmt.Sprintf("case-%d", i)).Scan(&model, &requested, &transport, &serviceTier)
 		if err != nil || model != reported || requested != tc.requested || transport != tc.mode || serviceTier != wantTier {
 			t.Errorf("%s Turn: model=%q requested=%+v transport=%q tier=%+v err=%v, want Requested %+v with completion-derived evidence", tc.name, model, requested, transport, serviceTier, err, tc.requested)
 		}
 	}
-	if got := queryUsageCount(t, db, "openai_turn", "request_id = 'model-override-websocket'"); got != len(modelOverrideWebSocketMessages) {
+	if got := queryUsageCount(t, db, "responses", "request_id = 'model-override-websocket'"); got != len(modelOverrideWebSocketMessages) {
 		t.Errorf("WebSocket Turns = %d, want one per completion", got)
 	}
 	for n := range modelOverrideWebSocketMessages {
 		var model, transport string
 		var requested, serviceTier sql.NullString
-		err := db.QueryRow(`SELECT model, requested_model, transport, service_tier FROM openai_turn
-			WHERE request_id='model-override-websocket' AND turn_index=? AND response_id=?`, n, fmt.Sprintf("ws-%d", n)).Scan(&model, &requested, &transport, &serviceTier)
+		err := db.QueryRow(`SELECT model, requested_model, transport, evidence->>'service_tier' FROM turn WHERE protocol='responses' AND request_id='model-override-websocket' AND turn_index=? AND completion_id=?`, n, fmt.Sprintf("ws-%d", n)).Scan(&model, &requested, &transport, &serviceTier)
 		if err != nil || model != "gpt-5.6-sol-reported" || requested.Valid || transport != "websocket" || serviceTier != (sql.NullString{String: "priority", Valid: true}) {
 			t.Errorf("WebSocket Turn ws-%d: model=%q requested=%+v transport=%q tier=%+v err=%v, want unavailable Requested model", n, model, requested, transport, serviceTier, err)
 		}

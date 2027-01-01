@@ -34,31 +34,17 @@ const (
 	setupRetryBackoff   = 10 * time.Millisecond
 )
 
-// AnthropicTable and OpenAITable are the writer-owned tables that store each
-// Surface's Turns.
-const (
-	AnthropicTable = "anthropic_turn"
-	OpenAITable    = "openai_turn"
-)
-
 var (
 	//go:embed migrations/*.sql
 	migrationFiles embed.FS
 	migrationNames = mustDiscoverMigrations(migrationFiles)
 )
 
-// Metadata columns stay literal storage facts. Each INSERT appends its
-// Surface's declared count columns, and appendCounts supplies their arguments
-// from the same declaration, so the two cannot fall out of order.
-var (
-	anthropicInsert = insertStatement(AnthropicTable, []string{"at_ms", "request_id", "message_id", "turn_index", "model", "requested_model", "transport"}, usage.MessagesProjection())
-	openAIInsert    = insertStatement(OpenAITable, []string{"at_ms", "request_id", "response_id", "turn_index", "model", "requested_model", "transport", "service_tier"}, usage.ResponsesProjection())
-)
-
 // Report is the bounded loss and cleanup result observed through Close's final
 // aggregate publication. It is not a persistence acknowledgement for any Turn.
 type Report struct {
 	QueueFullDrops         uint64
+	EncodeLosses           uint64
 	RuntimeWriteLosses     uint64
 	LateAfterCutoffDrops   uint64
 	FinalFlushLosses       uint64
@@ -76,6 +62,8 @@ type Store struct {
 	conn   *sql.Conn
 	db     *sql.DB
 
+	encoder     turnEncoder
+	encoded     [batchCapacity]encodedTurn
 	queue       chan usage.Turn
 	finalize    chan finalizeRequest
 	cleanupDone chan struct{}
@@ -85,6 +73,7 @@ type Store struct {
 
 	recordStarted        atomic.Uint64
 	queueFullDrops       atomic.Uint64
+	encodeLosses         atomic.Uint64
 	runtimeWriteLosses   atomic.Uint64
 	lateAfterCutoffDrops atomic.Uint64
 	committed            atomic.Uint64
@@ -100,6 +89,7 @@ type Store struct {
 	loggingSealed bool
 
 	lastReportedQueueFull      uint64
+	lastReportedEncode         uint64
 	lastReportedRuntime        uint64
 	lastReportedFailureVersion uint64
 
@@ -115,13 +105,22 @@ var _ usage.Sink = (*Store)(nil)
 // and starts the writer. logger is required and must belong to
 // internal/usage/sqlitestore.
 func Open(path string, logger *slog.Logger) (*Store, error) {
-	return openStore(path, logger, sql.Open, flushInterval)
+	return OpenContext(context.Background(), path, logger)
+}
+
+// OpenContext honors startup cancellation even during a large history upgrade.
+// After OpenContext returns, StopAdmission and Close own the writer lifecycle.
+func OpenContext(ctx context.Context, path string, logger *slog.Logger) (*Store, error) {
+	return openStore(ctx, path, logger, sql.Open, flushInterval)
 }
 
 // openStore keeps database construction and the flush interval per-call so tests
 // can control real driver contention and distinguish fill from timer flushing
 // without process-global hooks or public tuning knobs.
-func openStore(path string, logger *slog.Logger, openDB func(string, string) (*sql.DB, error), interval time.Duration) (*Store, error) {
+func openStore(ctx context.Context, path string, logger *slog.Logger, openDB func(string, string) (*sql.DB, error), interval time.Duration) (*Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	literalPath, err := filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve usage database path %q: %w", path, err)
@@ -129,7 +128,7 @@ func openStore(path string, logger *slog.Logger, openDB func(string, string) (*s
 	if err := preparePrivateDatabase(literalPath); err != nil {
 		return nil, err
 	}
-	db, conn, err := admit(literalPath, openDB)
+	db, conn, err := admit(ctx, literalPath, openDB)
 	if err != nil {
 		return nil, err
 	}
@@ -239,13 +238,13 @@ func (s *Store) runWriter(interval time.Duration) {
 
 func (s *Store) flushRuntime(batch []usage.Turn) {
 	ctx, cancel := context.WithTimeout(context.Background(), runtimeWriteTimeout)
-	err := s.writeBatch(ctx, batch)
+	count, err := s.persist(ctx, batch)
 	cancel()
 	if err != nil {
-		s.settleRuntimeFailure(uint64(len(batch)), err)
+		s.settleRuntimeFailure(count, err)
 		return
 	}
-	s.settleCommitted(uint64(len(batch)))
+	s.settleCommitted(count)
 }
 
 func (s *Store) finish(ctx context.Context, batch []usage.Turn) {
@@ -264,12 +263,13 @@ func (s *Store) finish(ctx context.Context, batch []usage.Turn) {
 		if len(batch) == 0 {
 			return
 		}
-		if err := s.writeBatch(ctx, batch); err != nil {
+		count, err := s.persist(ctx, batch)
+		if err != nil {
 			s.settleFinalFailure(err)
 			_ = drainCount(s.queue)
 			return
 		}
-		s.settleCommitted(uint64(len(batch)))
+		s.settleCommitted(count)
 		batch = batch[:0]
 	}
 }
@@ -281,10 +281,36 @@ func (s *Store) cleanup() {
 	close(s.cleanupDone)
 }
 
-func (s *Store) writeBatch(ctx context.Context, batch []usage.Turn) error {
-	if len(batch) == 0 {
-		return nil
+// persist returns the number of Turns subject to the SQL outcome. Invalid
+// peers are settled separately, before attempting to acquire the write lock.
+func (s *Store) persist(ctx context.Context, batch []usage.Turn) (uint64, error) {
+	rows := s.encoded[:0]
+	for _, turn := range batch {
+		row, err := s.encoder.encode(unencodedTurn{
+			turnFields: turnFields{atMS: turn.At.UnixMilli(), transport: turn.Transport, requestID: turn.RequestID,
+				completionID: turn.CompletionID, turnIndex: int64(turn.TurnIndex), model: turn.Model, requested: turn.RequestedModel},
+			native: turn.Usage, evidence: turn.Evidence,
+		})
+		if err != nil {
+			continue
+		}
+		rows = append(rows, row)
 	}
+	if lost := len(batch) - len(rows); lost > 0 {
+		s.outcomeMu.Lock()
+		if !s.outcomesSealed {
+			s.encodeLosses.Add(uint64(lost))
+		}
+		s.outcomeMu.Unlock()
+	}
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	defer clear(rows)
+	return uint64(len(rows)), s.writeBatch(ctx, rows)
+}
+
+func (s *Store) writeBatch(ctx context.Context, rows []encodedTurn) error {
 	committed := false
 	defer func() {
 		if !committed {
@@ -301,11 +327,11 @@ func (s *Store) writeBatch(ctx context.Context, batch []usage.Turn) error {
 		return fmt.Errorf("begin usage batch: %w", err)
 	}
 
-	for _, turn := range batch {
+	for _, row := range rows {
 		if err := setRemainingBusyTimeout(ctx, s.conn); err != nil {
 			return err
 		}
-		if err := insertTurn(ctx, s.conn, turn); err != nil {
+		if err := row.insert(ctx, s.conn); err != nil {
 			return err
 		}
 	}
@@ -319,51 +345,6 @@ func (s *Store) writeBatch(ctx context.Context, batch []usage.Turn) error {
 	return nil
 }
 
-func insertTurn(ctx context.Context, conn *sql.Conn, turn usage.Turn) error {
-	args := []any{turn.At.UnixMilli(), turn.RequestID, turn.CompletionID, turn.TurnIndex, turn.Model, turn.RequestedModel, string(turn.Transport)}
-	switch native := turn.Usage.(type) {
-	case usage.MessagesUsage:
-		if _, err := conn.ExecContext(ctx, anthropicInsert, appendCounts(args, usage.MessagesProjection(), native)...); err != nil {
-			return fmt.Errorf("insert Anthropic Turn: %w", err)
-		}
-	case usage.ResponsesUsage:
-		args = append(args, turn.Evidence.ServiceTier)
-		if _, err := conn.ExecContext(ctx, openAIInsert, appendCounts(args, usage.ResponsesProjection(), native)...); err != nil {
-			return fmt.Errorf("insert OpenAI Turn: %w", err)
-		}
-	default:
-		return errors.New("usage Turn has no supported Protocol-native usage")
-	}
-	return nil
-}
-
-func countColumns[U usage.Usage](projection usage.Projection[U]) []string {
-	columns := make([]string, 0, projection.Len())
-	for _, count := range projection.All() {
-		columns = append(columns, count.Name())
-	}
-	return columns
-}
-
-func insertStatement[U usage.Usage](table string, metadata []string, projection usage.Projection[U]) string {
-	columns := slices.Concat(metadata, countColumns(projection))
-	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(columns)), ", ")
-	return "INSERT INTO " + table + " (" + strings.Join(columns, ", ") + ") VALUES (" + placeholders + ")"
-}
-
-// appendCounts appends one argument per declared count; an unreported optional
-// count is SQL NULL.
-func appendCounts[U usage.Usage](args []any, projection usage.Projection[U], native U) []any {
-	for _, count := range projection.All() {
-		if value, ok := count.Value(native); ok {
-			args = append(args, value)
-		} else {
-			args = append(args, nil)
-		}
-	}
-	return args
-}
-
 type liveFailureState struct {
 	active     bool
 	persistent bool
@@ -374,7 +355,7 @@ type liveFailureState struct {
 func (s *Store) settleCommitted(count uint64) {
 	s.outcomeMu.Lock()
 	defer s.outcomeMu.Unlock()
-	if s.outcomesSealed {
+	if s.outcomesSealed || count == 0 {
 		return
 	}
 	s.committed.Add(count)
@@ -449,6 +430,7 @@ func (s *Store) runtimeSnapshot() (Report, liveFailureState) {
 	state := s.failureState()
 	return Report{
 		QueueFullDrops:       s.queueFullDrops.Load(),
+		EncodeLosses:         s.encodeLosses.Load(),
 		RuntimeWriteLosses:   s.runtimeWriteLosses.Load(),
 		LateAfterCutoffDrops: s.lateAfterCutoffDrops.Load(),
 	}, state
@@ -461,6 +443,7 @@ func (s *Store) settleFinalReport(cleanup bool) Report {
 	s.outcomeMu.Lock()
 	s.outcomesSealed = true
 	committed := s.committed.Load()
+	encodeLost := s.encodeLosses.Load()
 	runtimeLost := s.runtimeWriteLosses.Load()
 	s.outcomeMu.Unlock()
 
@@ -471,10 +454,11 @@ func (s *Store) settleFinalReport(cleanup bool) Report {
 	queueFull := s.queueFullDrops.Load()
 	late := s.lateAfterCutoffDrops.Load()
 	started := s.recordStarted.Load()
-	finalLost := started - queueFull - late - committed - runtimeLost
+	finalLost := started - queueFull - late - committed - encodeLost - runtimeLost
 
 	return Report{
 		QueueFullDrops:         queueFull,
+		EncodeLosses:           encodeLost,
 		RuntimeWriteLosses:     runtimeLost,
 		LateAfterCutoffDrops:   late,
 		FinalFlushLosses:       finalLost,
@@ -490,12 +474,14 @@ func (s *Store) publishRuntimeLosses() {
 		return
 	}
 	queueChanged := report.QueueFullDrops != s.lastReportedQueueFull
+	encodeChanged := report.EncodeLosses != s.lastReportedEncode
 	runtimeChanged := report.RuntimeWriteLosses != s.lastReportedRuntime
 	failureChanged := failure.version != s.lastReportedFailureVersion
-	if !queueChanged && !runtimeChanged && !failureChanged {
+	if !encodeChanged && !queueChanged && !runtimeChanged && !failureChanged {
 		return
 	}
 	s.lastReportedQueueFull = report.QueueFullDrops
+	s.lastReportedEncode = report.EncodeLosses
 	s.lastReportedRuntime = report.RuntimeWriteLosses
 	s.lastReportedFailureVersion = failure.version
 
@@ -511,12 +497,15 @@ func (s *Store) publishRuntimeLosses() {
 	case failureChanged:
 		message = "usage storage recovered"
 		failureClass = "recovered"
-		if !runtimeChanged && !queueChanged {
+		if !encodeChanged && !runtimeChanged && !queueChanged {
 			level = slog.LevelInfo
 		}
+	case encodeChanged:
+		failureClass = "encoding"
 	}
 	attrs := []any{
 		slog.Uint64(logging.QueueFullDropsKey, report.QueueFullDrops),
+		slog.Uint64(logging.EncodeLossesKey, report.EncodeLosses),
 		slog.Uint64(logging.RuntimeWriteLossesKey, report.RuntimeWriteLosses),
 		slog.String(logging.FailureClassKey, failureClass),
 	}
@@ -542,7 +531,7 @@ func (s *Store) publishFinal() Report {
 
 	failure := s.failureState()
 	level := slog.LevelInfo
-	if report.QueueFullDrops != 0 || report.RuntimeWriteLosses != 0 || report.LateAfterCutoffDrops != 0 || report.FinalFlushLosses != 0 {
+	if report.QueueFullDrops != 0 || report.EncodeLosses != 0 || report.RuntimeWriteLosses != 0 || report.LateAfterCutoffDrops != 0 || report.FinalFlushLosses != 0 {
 		level = slog.LevelWarn
 	}
 	if failure.persistent || !report.DriverCleanupCompleted {
@@ -550,6 +539,7 @@ func (s *Store) publishFinal() Report {
 	}
 	attrs := []any{
 		slog.Uint64(logging.QueueFullDropsKey, report.QueueFullDrops),
+		slog.Uint64(logging.EncodeLossesKey, report.EncodeLosses),
 		slog.Uint64(logging.RuntimeWriteLossesKey, report.RuntimeWriteLosses),
 		slog.Uint64(logging.LateAfterCutoffDropsKey, report.LateAfterCutoffDrops),
 		slog.Uint64(logging.FinalFlushLossesKey, report.FinalFlushLosses),
@@ -569,14 +559,20 @@ func (s *Store) publishFinal() Report {
 	return report
 }
 
-func admit(path string, openDB func(string, string) (*sql.DB, error)) (*sql.DB, *sql.Conn, error) {
+func admit(ctx context.Context, path string, openDB func(string, string) (*sql.DB, error)) (*sql.DB, *sql.Conn, error) {
 	deadline := time.Now().Add(startupBudget)
+	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+		deadline = end
+	}
 	var lastBusy error
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		if time.Until(deadline) <= 0 {
 			return nil, nil, startupBudgetError(lastBusy)
 		}
-		db, conn, acquired, err := attemptAdmission(path, deadline, openDB)
+		db, conn, acquired, err := attemptAdmission(ctx, path, deadline, openDB)
 		if err == nil {
 			return db, conn, nil
 		}
@@ -608,7 +604,7 @@ func startupBudgetError(cause error) error {
 	return fmt.Errorf("usage database startup contention budget exhausted after %s: %w", startupBudget, errors.Join(context.DeadlineExceeded, cause))
 }
 
-func attemptAdmission(path string, deadline time.Time, openDB func(string, string) (*sql.DB, error)) (*sql.DB, *sql.Conn, bool, error) {
+func attemptAdmission(startup context.Context, path string, deadline time.Time, openDB func(string, string) (*sql.DB, error)) (*sql.DB, *sql.Conn, bool, error) {
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
 		return nil, nil, false, context.DeadlineExceeded
@@ -619,7 +615,7 @@ func attemptAdmission(path string, deadline time.Time, openDB func(string, strin
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	ctx, cancel := context.WithDeadline(startup, deadline)
 	defer cancel()
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -628,6 +624,12 @@ func attemptAdmission(path string, deadline time.Time, openDB func(string, strin
 
 	if err := setDeadlineBusyTimeout(ctx, conn, deadline); err != nil {
 		return db, conn, false, fmt.Errorf("configure usage database setup timeout: %w", err)
+	}
+	if err := checkBeforeWAL(ctx, conn); err != nil {
+		return db, conn, false, err
+	}
+	if err := setDeadlineBusyTimeout(ctx, conn, deadline); err != nil {
+		return db, conn, false, err
 	}
 	var journalMode string
 	if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journalMode); err != nil {
@@ -650,13 +652,40 @@ func attemptAdmission(path string, deadline time.Time, openDB func(string, strin
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return db, conn, false, fmt.Errorf("acquire usage database migration transaction: %w", err)
 	}
-	if err := migrateAcquired(conn); err != nil {
+	// Only acquisition is charged to startupBudget. The write lock is ours.
+	if err := migrateAcquired(startup, conn, requireUTF8); err != nil {
 		return db, conn, true, err
 	}
 	if _, err := conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA busy_timeout=%d", runtimeBusyTimeout.Milliseconds())); err != nil {
 		return db, conn, true, fmt.Errorf("set usage database runtime busy timeout: %w", err)
 	}
 	return db, conn, true, nil
+}
+
+// Enabling WAL changes the file header and cannot run inside a transaction.
+// Refuse incompatible, nonempty rollback-journal databases before that change.
+// This check is not the migration decision: re-read under the actual write lock.
+func checkBeforeWAL(ctx context.Context, conn *sql.Conn) error {
+	var mode string
+	if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
+		return err
+	}
+	if mode == "wal" {
+		return nil
+	}
+	var pages int64
+	if err := conn.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pages); err != nil {
+		return err
+	}
+	if pages == 0 {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	_, err := readVersion(ctx, conn)
+	_, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK")
+	return errors.Join(err, rollbackErr)
 }
 
 // CreateCurrentSchema brings the database on conn to the current writer schema
@@ -686,15 +715,22 @@ func CreateCurrentSchema(ctx context.Context, conn *sql.Conn) error {
 		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		return fmt.Errorf("begin usage schema creation: %w", err)
 	}
-	return migrateAcquired(conn)
+	return migrateAcquired(ctx, conn, preserveFixtureEncoding)
 }
+
+type encodingPolicy int
+
+const (
+	requireUTF8 encodingPolicy = iota
+	preserveFixtureEncoding
+)
 
 // migrateAcquired migrates inside an already acquired immediate transaction and
 // always ends it: COMMIT after success, ROLLBACK after any failure.
-func migrateAcquired(conn *sql.Conn) error {
-	err := migrate(conn)
+func migrateAcquired(ctx context.Context, conn *sql.Conn, policy encodingPolicy) error {
+	err := migrate(ctx, conn, policy)
 	if err == nil {
-		if _, commitErr := conn.ExecContext(context.Background(), "COMMIT"); commitErr != nil {
+		if _, commitErr := conn.ExecContext(ctx, "COMMIT"); commitErr != nil {
 			err = fmt.Errorf("commit usage schema migration: %w", commitErr)
 		}
 	}
@@ -704,29 +740,76 @@ func migrateAcquired(conn *sql.Conn) error {
 	return err
 }
 
-// migrate applies every pending migration and records the schema version. It
-// neither begins nor ends the transaction it runs in.
-func migrate(conn *sql.Conn) error {
+// Read only under BEGIN IMMEDIATE: another opener may just have finished
+// upgrading the same database while we waited for the write lock.
+func readVersion(ctx context.Context, conn *sql.Conn) (int, error) {
 	var version int
-	if err := conn.QueryRowContext(context.Background(), "PRAGMA user_version").Scan(&version); err != nil {
-		return fmt.Errorf("read usage schema version: %w", err)
+	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return 0, fmt.Errorf("read usage schema version: %w", err)
 	}
-	if version > len(migrationNames) {
-		return fmt.Errorf("usage database schema version %d is newer than supported version %d", version, len(migrationNames))
+	if version < 0 {
+		return 0, fmt.Errorf("invalid usage database schema version %d", version)
 	}
-	for index := version; index < len(migrationNames); index++ {
+	if version > SchemaVersion() {
+		return 0, fmt.Errorf("usage database schema version %d is newer than supported version %d", version, SchemaVersion())
+	}
+	return version, nil
+}
+
+func migrate(ctx context.Context, conn *sql.Conn, policy encodingPolicy) error {
+	version, err := readVersion(ctx, conn)
+	if err != nil {
+		return err
+	}
+	var encoding string
+	if err := conn.QueryRowContext(ctx, "PRAGMA encoding").Scan(&encoding); err != nil {
+		return fmt.Errorf("read usage database encoding: %w", err)
+	}
+	if encoding != "UTF-8" && (policy == requireUTF8 || version > 0 && version < 4) {
+		return fmt.Errorf("usage database encoding %q: expected UTF-8", encoding)
+	}
+	if version == SchemaVersion() {
+		return validateWriterSchema(ctx, conn)
+	}
+	for index := version; index < SchemaVersion(); index++ {
 		script, err := migrationFiles.ReadFile(migrationNames[index])
 		if err != nil {
 			return fmt.Errorf("read embedded usage migration %d: %w", index+1, err)
 		}
-		if _, err := conn.ExecContext(context.Background(), string(script)); err != nil {
+		if _, err := conn.ExecContext(ctx, string(script)); err != nil {
 			return fmt.Errorf("apply usage migration %d: %w", index+1, err)
 		}
+		if index+1 == 4 {
+			if err := backfillV4(ctx, conn); err != nil {
+				return fmt.Errorf("apply usage migration 4: %w", err)
+			}
+		}
 	}
-	if _, err := conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA user_version=%d", len(migrationNames))); err != nil {
-		return fmt.Errorf("set usage schema version %d: %w", len(migrationNames), err)
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", SchemaVersion())); err != nil {
+		return fmt.Errorf("set usage schema version %d: %w", SchemaVersion(), err)
 	}
 	return nil
+}
+
+// Fresh and upgraded stores have exactly the same table SQL. Check the
+// frozen definition, not just column names: incompatible types, constraints
+// or extra required columns could reject every write after we start serving.
+func validateWriterSchema(ctx context.Context, conn *sql.Conn) error {
+	ddl, err := migrationFiles.ReadFile("migrations/004_turn.sql")
+	if err != nil {
+		return err
+	}
+	var valid bool
+	err = conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='turn' AND sql=?)
+		AND EXISTS (SELECT 1 FROM pragma_index_list('turn') WHERE name='turn_at' AND partial=0)
+		AND NOT EXISTS (SELECT 1 FROM pragma_index_list('turn') WHERE "unique")`, strings.TrimSuffix(strings.TrimSpace(string(ddl)), ";")).Scan(&valid)
+	if err != nil {
+		return fmt.Errorf("validate usage schema: %w", err)
+	}
+	if !valid {
+		return errors.New("incompatible usage schema: expected STRICT turn with non-unique turn_at index")
+	}
+	return checkTurnIndex(ctx, conn)
 }
 
 // discoverMigrations lists the embedded forward migrations in apply order.

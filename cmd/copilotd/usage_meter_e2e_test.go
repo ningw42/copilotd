@@ -58,6 +58,17 @@ func startUsageMeterServeHarness(t *testing.T, upstreamURL string, base *slog.Lo
 	return startUsageMeterServeHarnessWithEdges(t, upstreamURL, base, configure, probes, nil, listeners...)
 }
 
+// Independent SQL projections for the persisted evidence shared across Transports.
+const (
+	responsesTurnSelect = `SELECT at_ms, request_id, completion_id, turn_index, model, evidence->>'service_tier', transport,
+		native_usage->>'input_tokens', native_usage->>'cached_tokens', native_usage->>'cache_write_tokens', native_usage->>'output_tokens', native_usage->>'reasoning_tokens', native_usage->>'total_tokens'
+		FROM turn WHERE protocol='responses'`
+	messagesTurnSelect = `SELECT at_ms, request_id, completion_id, turn_index, model, transport,
+		native_usage->>'input_tokens', native_usage->>'output_tokens', native_usage->>'cache_creation_input_tokens', native_usage->>'cache_read_input_tokens',
+		native_usage->>'ephemeral_5m_input_tokens', native_usage->>'ephemeral_1h_input_tokens', native_usage->>'thinking_tokens'
+		FROM turn WHERE protocol='messages'`
+)
+
 // usageMeterSyntheticPricing values the recorded gpt-5.6-sol completions below
 // with fixed, synthetic rates. The model ID joins the inference evidence; the
 // rates are independent of the moving embedded floor and are not a statement
@@ -385,9 +396,7 @@ func TestServeLifecycleMetersBufferedOpenAIResponseWithoutChangingPayload(t *tes
 		requestID, responseID, model, serviceTier, transport string
 		turnIndex                                            int
 	)
-	err = db.QueryRow(`SELECT at_ms, request_id, response_id, turn_index, model, service_tier, transport,
-		input_tokens, cached_tokens, cache_write_tokens, output_tokens, reasoning_tokens, total_tokens
-		FROM openai_turn`).Scan(
+	err = db.QueryRow(responsesTurnSelect).Scan(
 		&atMS, &requestID, &responseID, &turnIndex, &model, &serviceTier, &transport,
 		&inputTokens, &cachedTokens, &cacheWriteTokens, &outputTokens, &reasoningTokens, &totalTokens,
 	)
@@ -449,9 +458,7 @@ func TestServeLifecycleMetersOpenAISSECompletionWithoutChangingFrames(t *testing
 		requestID, responseID, model, serviceTier, transport string
 		turnIndex                                            int
 	)
-	err = db.QueryRow(`SELECT at_ms, request_id, response_id, turn_index, model, service_tier, transport,
-		input_tokens, cached_tokens, cache_write_tokens, output_tokens, reasoning_tokens, total_tokens
-		FROM openai_turn`).Scan(
+	err = db.QueryRow(responsesTurnSelect).Scan(
 		&atMS, &requestID, &responseID, &turnIndex, &model, &serviceTier, &transport,
 		&inputTokens, &cachedTokens, &cacheWriteTokens, &outputTokens, &reasoningTokens, &totalTokens,
 	)
@@ -486,13 +493,13 @@ func TestServeLifecycleMetersResponsesSSEWithChangingItemIDs(t *testing.T) {
 
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
-	if got := queryUsageCount(t, db, "openai_turn", ""); got != 1 {
+	if got := queryUsageCount(t, db, "responses", ""); got != 1 {
 		t.Fatalf("usage rows = %d, want one completion", got)
 	}
 	var requestID, responseID, model, transport string
 	var turnIndex, input, cached, cacheWrite, output, reasoning, total int64
-	err := db.QueryRow(`SELECT request_id, response_id, model, transport, turn_index,
-		input_tokens, cached_tokens, cache_write_tokens, output_tokens, reasoning_tokens, total_tokens FROM openai_turn`).Scan(
+	err := db.QueryRow(`SELECT request_id, completion_id, model, transport, turn_index,
+		native_usage->>'input_tokens', native_usage->>'cached_tokens', native_usage->>'cache_write_tokens', native_usage->>'output_tokens', native_usage->>'reasoning_tokens', native_usage->>'total_tokens' FROM turn WHERE protocol='responses'`).Scan(
 		&requestID, &responseID, &model, &transport, &turnIndex, &input, &cached, &cacheWrite, &output, &reasoning, &total)
 	if err != nil {
 		t.Fatal(err)
@@ -612,12 +619,12 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
 	var attributedWebSocketRows int
-	if err := db.QueryRow(`SELECT count(*) FROM openai_turn WHERE transport='websocket' AND requested_model IS NOT NULL`).Scan(&attributedWebSocketRows); err != nil || attributedWebSocketRows != 0 {
+	if err := db.QueryRow(`SELECT count(*) FROM turn WHERE protocol='responses' AND transport='websocket' AND requested_model IS NOT NULL`).Scan(&attributedWebSocketRows); err != nil || attributedWebSocketRows != 0 {
 		t.Errorf("WebSocket requested-model rows = %d, %v; want zero", attributedWebSocketRows, err)
 	}
 	var httpRequestID, httpResponseID, httpModel, httpServiceTier, httpTransport string
 	var httpTurnIndex int
-	if err := db.QueryRow(`SELECT request_id, response_id, turn_index, model, service_tier, transport FROM openai_turn WHERE transport = 'buffered'`).Scan(
+	if err := db.QueryRow(`SELECT request_id, completion_id, turn_index, model, evidence->>'service_tier', transport FROM turn WHERE protocol='responses' AND transport = 'buffered'`).Scan(
 		&httpRequestID, &httpResponseID, &httpTurnIndex, &httpModel, &httpServiceTier, &httpTransport,
 	); err != nil {
 		t.Fatalf("query shared-sink HTTP usage: %v", err)
@@ -628,9 +635,7 @@ func TestServeLifecycleMetersOpenAIWebSocketCompletionsWithoutChangingMessages(t
 			httpRequestID, httpResponseID, httpTurnIndex, httpModel, httpTransport)
 	}
 
-	rows, err := db.Query(`SELECT at_ms, request_id, response_id, turn_index, model, service_tier, transport,
-		input_tokens, cached_tokens, cache_write_tokens, output_tokens, reasoning_tokens, total_tokens
-		FROM openai_turn WHERE transport = 'websocket' ORDER BY id`)
+	rows, err := db.Query(responsesTurnSelect + ` AND transport = 'websocket' ORDER BY id`)
 	if err != nil {
 		t.Fatalf("query OpenAI WebSocket usage: %v", err)
 	}
@@ -730,13 +735,12 @@ func TestServeLifecycleResponsesTierEvidenceAcrossTransports(t *testing.T) {
 
 			db, report := externalUsageDB(t, h)
 			assertCleanUsageReport(t, report)
-			if n := queryUsageCount(t, db, "openai_turn", ""); n != 3 {
+			if n := queryUsageCount(t, db, "responses", ""); n != 3 {
 				t.Fatalf("got %d Turns, want one per transport", n)
 			}
 			for _, transport := range []string{"buffered", "sse", "websocket"} {
 				var tier sql.NullString
-				err := db.QueryRow(`SELECT service_tier FROM openai_turn
-					WHERE transport=? AND response_id='r' AND model='reported' AND input_tokens=7 AND output_tokens=3`, transport).Scan(&tier)
+				err := db.QueryRow(`SELECT evidence->>'service_tier' FROM turn WHERE protocol='responses' AND transport=? AND completion_id='r' AND model='reported' AND native_usage->>'input_tokens'=7 AND native_usage->>'output_tokens'=3`, transport).Scan(&tier)
 				if err != nil || tier != tc.want {
 					t.Errorf("%s Turn: service_tier=%+v, err=%v, want %+v", transport, tier, err, tc.want)
 				}
@@ -783,7 +787,7 @@ func TestServeLifecycleResponsesUsageIsLocalToEachWebSocketSession(t *testing.T)
 		{"b", "reported-b", sql.NullString{Valid: true}, 3, 4},
 		{"a", "reported-a", sql.NullString{}, 1, 2},
 	}
-	if n := queryUsageCount(t, db, "openai_turn", ""); n != len(sessions)*len(want) {
+	if n := queryUsageCount(t, db, "responses", ""); n != len(sessions)*len(want) {
 		t.Fatalf("got %d Turns, want three per session", n)
 	}
 	for _, id := range sessions {
@@ -791,8 +795,8 @@ func TestServeLifecycleResponsesUsageIsLocalToEachWebSocketSession(t *testing.T)
 			var model string
 			var tier, requested sql.NullString
 			var input, output int
-			err := db.QueryRow(`SELECT model, service_tier, requested_model, input_tokens, output_tokens
-				FROM openai_turn WHERE transport='websocket' AND request_id=? AND turn_index=? AND response_id=?`,
+			err := db.QueryRow(`SELECT model, evidence->>'service_tier', requested_model, native_usage->>'input_tokens', native_usage->>'output_tokens'
+				FROM turn WHERE protocol='responses' AND transport='websocket' AND request_id=? AND turn_index=? AND completion_id=?`,
 				id, index, turn.responseID).Scan(&model, &tier, &requested, &input, &output)
 			if err != nil || model != turn.model || requested.Valid || tier != turn.tier || input != turn.input || output != turn.output {
 				t.Errorf("%s Turn %d: model=%q tier=%+v requested=%+v counts=%d/%d err=%v, want %+v and no Requested model", id, index, model, tier, requested, input, output, err, turn)
@@ -843,7 +847,7 @@ func TestServeLifecycleRetainsOpenAIWebSocketUsageWhenSessionLaterFails(t *testi
 	assertCleanUsageReport(t, report)
 	var requestID, responseID, model, transport string
 	var inputTokens, outputTokens int64
-	if err := db.QueryRow(`SELECT request_id, response_id, model, transport, input_tokens, output_tokens FROM openai_turn`).Scan(
+	if err := db.QueryRow(`SELECT request_id, completion_id, model, transport, native_usage->>'input_tokens', native_usage->>'output_tokens' FROM turn WHERE protocol='responses'`).Scan(
 		&requestID, &responseID, &model, &transport, &inputTokens, &outputTokens,
 	); err != nil {
 		t.Fatalf("query retained WebSocket usage: %v", err)
@@ -964,7 +968,7 @@ func TestServeLifecycleRetainsOpenAIWebSocketUsageObservedBeforeDownstreamWriteF
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
 	var count int
-	if err := db.QueryRow(`SELECT count(*) FROM openai_turn WHERE request_id = 'websocket-downstream-write-failure' AND response_id = 'resp-before-write-failure' AND transport = 'websocket'`).Scan(&count); err != nil {
+	if err := db.QueryRow(`SELECT count(*) FROM turn WHERE protocol='responses' AND request_id = 'websocket-downstream-write-failure' AND completion_id = 'resp-before-write-failure' AND transport = 'websocket'`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 1 {
@@ -1121,7 +1125,7 @@ func TestServeLifecycleOpenAIWebSocketStaysResponsiveWhileRealStoreIsFullAndFail
 	var rows, distinctOrdinals, recoveryRows int
 	var maxOrdinal int
 	if err := db.QueryRow(`SELECT count(*), count(DISTINCT turn_index), max(turn_index),
-		count(*) FILTER (WHERE response_id = 'resp-after-lock') FROM openai_turn WHERE transport = 'websocket'`).Scan(
+		count(*) FILTER (WHERE completion_id = 'resp-after-lock') FROM turn WHERE protocol='responses' AND transport = 'websocket'`).Scan(
 		&rows, &distinctOrdinals, &maxOrdinal, &recoveryRows,
 	); err != nil {
 		t.Fatalf("query locked-store WebSocket usage: %v", err)
@@ -1222,7 +1226,7 @@ func TestServeLifecycleFinalizesPendingUsageWithAFreshBudgetAfterForcedDrain(t *
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = reader.Close() })
-	if rows := queryUsageCount(t, reader, "openai_turn", "response_id = 'resp-pending-at-forced-drain'"); rows != 0 {
+	if rows := queryUsageCount(t, reader, "responses", "completion_id = 'resp-pending-at-forced-drain'"); rows != 0 {
 		t.Fatalf("observation persisted %d rows before finalization, want it pending", rows)
 	}
 
@@ -1247,7 +1251,7 @@ func TestServeLifecycleFinalizesPendingUsageWithAFreshBudgetAfterForcedDrain(t *
 	if finalized < shutdownTimeout/4 {
 		t.Errorf("finalization returned after %s, before the contention was released inside its budget", finalized)
 	}
-	if rows := queryUsageCount(t, reader, "openai_turn", "response_id = 'resp-pending-at-forced-drain'"); rows != 1 {
+	if rows := queryUsageCount(t, reader, "responses", "completion_id = 'resp-pending-at-forced-drain'"); rows != 1 {
 		t.Errorf("pending observation persisted %d rows, want 1", rows)
 	}
 	held.Release()
@@ -1457,9 +1461,9 @@ func TestServeLifecycleStopsUsageAdmissionBeforeWarningForcedDrain(t *testing.T)
 	t.Cleanup(func() { _ = db.Close() })
 	var observedRows, lateRows int
 	if err := db.QueryRow(`SELECT
-		count(*) FILTER (WHERE response_id = 'resp-before-forced-drain-log'),
-		count(*) FILTER (WHERE response_id = 'must-be-late-after-cutoff')
-		FROM openai_turn`).Scan(&observedRows, &lateRows); err != nil {
+		count(*) FILTER (WHERE completion_id = 'resp-before-forced-drain-log'),
+		count(*) FILTER (WHERE completion_id = 'must-be-late-after-cutoff')
+		FROM turn WHERE protocol='responses'`).Scan(&observedRows, &lateRows); err != nil {
 		t.Fatal(err)
 	}
 	if observedRows != 1 {
@@ -1515,7 +1519,7 @@ func TestServeLifecycleDeliversCleanOpenAINoncompletionTerminalsWithoutUsageRows
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
 	var rows int
-	if err := db.QueryRow("SELECT count(*) FROM openai_turn").Scan(&rows); err != nil {
+	if err := db.QueryRow("SELECT count(*) FROM turn WHERE protocol='responses'").Scan(&rows); err != nil {
 		t.Fatalf("query OpenAI usage row count: %v", err)
 	}
 	if rows != 0 {
@@ -1580,7 +1584,7 @@ func TestServeLifecycleDisconnectBeforeOpenAICompletionProducesNoUsageRow(t *tes
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
 	var rows int
-	if err := db.QueryRow("SELECT count(*) FROM openai_turn").Scan(&rows); err != nil {
+	if err := db.QueryRow("SELECT count(*) FROM turn WHERE protocol='responses'").Scan(&rows); err != nil {
 		t.Fatalf("query OpenAI usage row count: %v", err)
 	}
 	if rows != 0 {
@@ -1630,7 +1634,7 @@ func TestServeLifecycleRetainsOpenAIUsageObservedBeforeOuterShimPanic(t *testing
 	assertCleanUsageReport(t, report)
 	var requestID, responseID, model, transport string
 	var inputTokens, outputTokens int64
-	if err := db.QueryRow(`SELECT request_id, response_id, model, transport, input_tokens, output_tokens FROM openai_turn`).Scan(
+	if err := db.QueryRow(`SELECT request_id, completion_id, model, transport, native_usage->>'input_tokens', native_usage->>'output_tokens' FROM turn WHERE protocol='responses'`).Scan(
 		&requestID, &responseID, &model, &transport, &inputTokens, &outputTokens,
 	); err != nil {
 		t.Fatalf("query retained OpenAI usage: %v", err)
@@ -1660,7 +1664,7 @@ func TestServeLifecycleOpenAISSEStaysResponsiveWhileSQLiteLockFillsQueue(t *test
 	t.Cleanup(upstream.Close)
 	var logs bytes.Buffer
 	base := newPhase4Logger(t, &logs)
-	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, nil)
+	harness := startUsageMeterServeHarness(t, upstream.URL, base, func(cfg *config.ServeConfig) { cfg.ShimHookOverrunThreshold = 100 * time.Millisecond }, nil)
 	locker, err := sql.Open("sqlite", harness.cfg.UsageDBPath)
 	if err != nil {
 		t.Fatalf("open external SQLite locker: %v", err)
@@ -1715,7 +1719,7 @@ func TestServeLifecycleOpenAISSEStaysResponsiveWhileSQLiteLockFillsQueue(t *test
 	}
 
 	var rows, distinctOrdinals int
-	if err := db.QueryRow("SELECT count(*), count(DISTINCT turn_index) FROM openai_turn").Scan(&rows, &distinctOrdinals); err != nil {
+	if err := db.QueryRow("SELECT count(*), count(DISTINCT turn_index) FROM turn WHERE protocol='responses'").Scan(&rows, &distinctOrdinals); err != nil {
 		t.Fatalf("query locked-store OpenAI usage: %v", err)
 	}
 	if rows+int(report.QueueFullDrops) != submissions {
@@ -1725,7 +1729,7 @@ func TestServeLifecycleOpenAISSEStaysResponsiveWhileSQLiteLockFillsQueue(t *test
 		t.Errorf("distinct persisted ordinals = %d, want one per %d duplicate observations", distinctOrdinals, rows)
 	}
 	logText := logs.String()
-	accessLines := phase4LogLinesContaining(logText, "msg=access", "request_id=sse-while-store-locked", "outcome=clean")
+	accessLines := phase4LogLinesContaining(logText, "msg=access", "request_id=sse-while-store-locked", "outcome=clean", "hook_overruns=0")
 	if len(accessLines) != 1 {
 		t.Errorf("locked-store terminal access records = %d, want one:\n%s", len(accessLines), logText)
 	}
@@ -1785,7 +1789,7 @@ func TestServeLifecycleAnthropicMalformedErrorAndPrematureStreamsProduceNoUsageR
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
 	var rows int
-	if err := db.QueryRow("SELECT count(*) FROM anthropic_turn").Scan(&rows); err != nil {
+	if err := db.QueryRow("SELECT count(*) FROM turn WHERE protocol='messages'").Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
 	if rows != 0 {
@@ -1859,7 +1863,7 @@ func checkInterruptedAnthropicStream(t *testing.T, duringShutdown bool) {
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
 	var rows int
-	if err := db.QueryRow("SELECT count(*) FROM anthropic_turn").Scan(&rows); err != nil {
+	if err := db.QueryRow("SELECT count(*) FROM turn WHERE protocol='messages'").Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
 	if rows != 0 {
@@ -1909,7 +1913,7 @@ func TestServeLifecycleRetainsAnthropicSSEUsageObservedBeforeOuterShimPanic(t *t
 	assertCleanUsageReport(t, report)
 	var requestID, messageID, model, transport string
 	var inputTokens, outputTokens int64
-	if err := db.QueryRow(`SELECT request_id, message_id, model, transport, input_tokens, output_tokens FROM anthropic_turn`).Scan(
+	if err := db.QueryRow(`SELECT request_id, completion_id, model, transport, native_usage->>'input_tokens', native_usage->>'output_tokens' FROM turn WHERE protocol='messages'`).Scan(
 		&requestID, &messageID, &model, &transport, &inputTokens, &outputTokens,
 	); err != nil {
 		t.Fatalf("query retained Anthropic usage: %v", err)
@@ -2049,7 +2053,7 @@ func TestServeLifecycleAnthropicSSEStaysResponsiveThroughFullFailingStoreAndReco
 	defer db.Close()
 	var rows, nonzeroOrdinals, recoveryRows int
 	if err := db.QueryRow(`SELECT count(*), count(*) FILTER (WHERE turn_index != 0),
-		count(*) FILTER (WHERE message_id = 'msg-after-lock') FROM anthropic_turn WHERE transport = 'sse'`).Scan(
+		count(*) FILTER (WHERE completion_id = 'msg-after-lock') FROM turn WHERE protocol='messages' AND transport = 'sse'`).Scan(
 		&rows, &nonzeroOrdinals, &recoveryRows,
 	); err != nil {
 		t.Fatalf("query locked-store Anthropic SSE usage: %v", err)
@@ -2108,10 +2112,7 @@ func TestServeLifecycleMetersAnthropicSSECompletionWithoutChangingFrames(t *test
 		requestID, messageID, model, transport                       string
 		turnIndex                                                    int
 	)
-	err = db.QueryRow(`SELECT at_ms, request_id, message_id, turn_index, model, transport,
-		input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens,
-		ephemeral_5m_input_tokens, ephemeral_1h_input_tokens, thinking_tokens
-		FROM anthropic_turn`).Scan(
+	err = db.QueryRow(messagesTurnSelect).Scan(
 		&atMS, &requestID, &messageID, &turnIndex, &model, &transport,
 		&inputTokens, &outputTokens, &cacheCreation, &cacheRead, &ephemeral5m, &ephemeral1h, &thinking,
 	)
@@ -2175,14 +2176,14 @@ data: {"type":"message_stop"}
 
 	db, report := externalUsageDB(t, harness)
 	assertCleanUsageReport(t, report)
-	if got := queryUsageCount(t, db, "anthropic_turn", ""); got != 1 {
+	if got := queryUsageCount(t, db, "messages", ""); got != 1 {
 		t.Fatalf("persisted %d Turns, want only the completion before invalidation", got)
 	}
-	if queryUsageCount(t, db, "anthropic_turn", `request_id = 'invalidation' AND message_id = 'accepted' AND turn_index = 0
+	if queryUsageCount(t, db, "messages", `request_id = 'invalidation' AND completion_id = 'accepted' AND turn_index = 0
 		AND transport = 'sse' AND requested_model = 'requested' AND model = 'reported'
-		AND input_tokens = 8 AND output_tokens = 3 AND cache_read_input_tokens = 0
-		AND cache_creation_input_tokens IS NULL AND ephemeral_5m_input_tokens IS NULL
-		AND ephemeral_1h_input_tokens IS NULL AND thinking_tokens IS NULL`) != 1 {
+		AND native_usage->>'input_tokens' = 8 AND native_usage->>'output_tokens' = 3 AND native_usage->>'cache_read_input_tokens' = 0
+		AND native_usage->>'cache_creation_input_tokens' IS NULL AND native_usage->>'ephemeral_5m_input_tokens' IS NULL
+		AND native_usage->>'ephemeral_1h_input_tokens' IS NULL AND native_usage->>'thinking_tokens' IS NULL`) != 1 {
 		t.Error("persisted Turn did not retain the accepted candidate's last numeric reports")
 	}
 }
@@ -2247,10 +2248,7 @@ func TestServeLifecycleMetersBufferedAnthropicMessageWithoutChangingPayload(t *t
 		t.Errorf("total terminal access records = %d, want %d:\n%s", len(accessLines), len(responses), logText)
 	}
 
-	rows, err := db.Query(`SELECT at_ms, request_id, message_id, turn_index, model, transport,
-		input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens,
-		ephemeral_5m_input_tokens, ephemeral_1h_input_tokens, thinking_tokens
-		FROM anthropic_turn ORDER BY id`)
+	rows, err := db.Query(messagesTurnSelect + ` ORDER BY id`)
 	if err != nil {
 		t.Fatalf("query buffered Anthropic usage: %v", err)
 	}

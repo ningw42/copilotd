@@ -41,16 +41,16 @@ func TestFinishWritesFullAndPartialFinalBatches(t *testing.T) {
 func TestFinishStopsAfterFailedFullBatchAndDiscardsRemainingPartial(t *testing.T) {
 	path, store := newFinalBatchStore(t)
 	const turnCount = 257
+	if _, err := store.conn.ExecContext(t.Context(), `CREATE TRIGGER reject BEFORE INSERT ON turn WHEN NEW.completion_id='final-200'
+		BEGIN SELECT RAISE(ABORT,'injected failure'); END`); err != nil {
+		t.Fatal(err)
+	}
 	for index := range turnCount {
-		transport := usage.TransportBuffered
-		if index == 200 {
-			transport = usage.Transport("invalid")
-		}
-		store.Record(finalBatchTurn(index, transport))
+		store.Record(finalBatchTurn(index, usage.TransportBuffered))
 	}
 
-	// The first final batch combines writer-owned and queued Turns. The invalid
-	// Turn poisons the second full transaction; Turn 256 remains queued.
+	// The first final batch combines writer-owned and queued Turns. The trigger
+	// aborts the second full transaction; Turn 256 remains queued.
 	initial := make([]usage.Turn, 0, batchCapacity)
 	for range 17 {
 		initial = append(initial, <-store.queue)
@@ -79,7 +79,7 @@ func newFinalBatchStore(t *testing.T) (string, *Store) {
 	if err := preparePrivateDatabase(path); err != nil {
 		t.Fatal(err)
 	}
-	db, conn, err := admit(path, sql.Open)
+	db, conn, err := admit(t.Context(), path, sql.Open)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func finalBatchResponseIDs(t *testing.T, path string) []string {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	rows, err := db.Query("SELECT response_id FROM openai_turn ORDER BY id")
+	rows, err := db.Query("SELECT completion_id FROM turn ORDER BY id")
 	if err != nil {
 		t.Fatal(err)
 	}

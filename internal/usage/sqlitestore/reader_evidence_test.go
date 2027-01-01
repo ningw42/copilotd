@@ -3,6 +3,7 @@ package sqlitestore_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json/jsontext"
 	"errors"
 	"runtime"
 	"strings"
@@ -72,17 +73,16 @@ func TestHistoryReaderRejectsInvalidTransport(t *testing.T) {
 			t.Fatalf("invalid transport error = %v", err)
 		}
 	}
-	// A view can present malformed values the v3 STRICT table won't accept.
+	// A view can present malformed values the STRICT table won't accept.
 	db := openExternal(t, sqlitestore.LiteralFileURL(path).String())
-	if _, err := db.Exec(`ALTER TABLE openai_turn RENAME TO stored_openai_turn;
-		CREATE VIEW openai_turn AS SELECT at_ms,model,requested_model,service_tier,
-		input_tokens,output_tokens,cached_tokens,cache_write_tokens,reasoning_tokens,total_tokens,
-		CAST(transport AS BLOB) AS transport FROM stored_openai_turn`); err != nil {
+	if _, err := db.Exec(`ALTER TABLE turn RENAME TO stored_turn;
+		CREATE VIEW turn AS SELECT id,at_ms,at_utc,protocol,format_version,CAST(transport AS BLOB) AS transport,
+		request_id,completion_id,turn_index,model,requested_model,native_usage,evidence FROM stored_turn`); err != nil {
 		t.Fatal(err)
 	}
 	check(sqlitestore.NewReader(path))
-	if _, err := db.Exec(`DROP VIEW openai_turn; ALTER TABLE stored_openai_turn RENAME TO openai_turn;
-		PRAGMA ignore_check_constraints=ON; UPDATE openai_turn SET transport=printf('%.*c',65,'t')`); err != nil {
+	if _, err := db.Exec(`DROP VIEW turn; ALTER TABLE stored_turn RENAME TO turn;
+		PRAGMA ignore_check_constraints=ON; UPDATE turn SET transport=printf('%.*c',65,'t')`); err != nil {
 		t.Fatal(err)
 	}
 	check(sqlitestore.NewReader(path))
@@ -112,25 +112,38 @@ func TestQueryBoundsUnrecognizedOpenAIServiceTierBeforeLookup(t *testing.T) {
 		}
 		assertPricedTurn(t, got.OpenAI.Total.Cost, "0.00033")
 	}
-	allocationBytes := func(t *testing.T, tier string) uint64 {
+	allocationBytes := func(t *testing.T, tier string, raw bool) uint64 {
 		t.Helper()
-		if _, err := writer.Exec("UPDATE openai_turn SET service_tier=?", tier); err != nil {
+		quoted, err := jsontext.AppendQuote(nil, tier)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evidence := `{"service_tier":` + string(quoted) + "}"
+		if raw {
+			// A real NUL (not its JSON escape) would fool length(). Simulate damaged TEXT.
+			evidence = tier
+			mutateHistory(t, path, "PRAGMA ignore_check_constraints=ON; UPDATE turn SET evidence=?", evidence)
+		} else if _, err := writer.Exec("UPDATE turn SET evidence=?", evidence); err != nil {
 			t.Fatal(err)
 		}
 		least := allocatedBytes(t, query)
-		var storedTier string
-		if err := writer.QueryRow("SELECT service_tier FROM openai_turn").Scan(&storedTier); err != nil || storedTier != tier {
-			t.Fatalf("report changed exact stored tier: bytes=%d, want=%d, error=%v", len(storedTier), len(tier), err)
+		var storedEvidence string
+		if err := writer.QueryRow("SELECT evidence FROM turn").Scan(&storedEvidence); err != nil || storedEvidence != evidence {
+			t.Fatalf("report changed exact stored evidence: bytes=%d, want=%d, error=%v", len(storedEvidence), len(evidence), err)
 		}
 		return least
 	}
-	baseline := allocationBytes(t, "unknown")
-	for _, tc := range []struct{ name, tier string }{
-		{"overlong text", strings.Repeat("x", 1<<20)},
-		{"embedded NUL before overlong tail", "fast\x00" + strings.Repeat("x", 1<<20)},
+	baseline := allocationBytes(t, "unknown", false)
+	for _, tc := range []struct {
+		name, tier string
+		raw        bool
+	}{
+		{"overlong text", strings.Repeat("x", 1<<20), false},
+		{"escaped NUL before overlong tail", "fast\x00" + strings.Repeat("x", 1<<20), false},
+		{"raw NUL before overlong tail", "fast\x00" + strings.Repeat("x", 1<<20), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			allocated := allocationBytes(t, tc.tier)
+			allocated := allocationBytes(t, tc.tier, tc.raw)
 			t.Logf("actual Query allocated bytes: short=%d, %s=%d", baseline, tc.name, allocated)
 			// This is Go allocation-volume evidence, not a peak-native-memory
 			// bound. The pinned driver's raw TEXT transfer alone allocates at
@@ -155,13 +168,11 @@ func TestQueryIgnoresNonTextOpenAIServiceTierCandidate(t *testing.T) {
 	}
 	defer db.Close()
 	// Synthetic unexpected metadata: the writer's STRICT table cannot store a
-	// BLOB tier. A view over that real v3 history presents one without changing
+	// BLOB tier. A view over that real v4 history presents one without changing
 	// native values or inventing a reader hook. sql.NullString would accept its
 	// bytes as "priority", so losing the production typeof guard misprices it.
-	if _, err := db.Exec(`ALTER TABLE openai_turn RENAME TO stored_openai_turn;
-		CREATE VIEW openai_turn AS SELECT at_ms,model,requested_model,transport,
-		input_tokens,output_tokens,cached_tokens,cache_write_tokens,reasoning_tokens,total_tokens,
-		CAST(service_tier AS BLOB) AS service_tier FROM stored_openai_turn`); err != nil {
+	if _, err := db.Exec(`ALTER TABLE turn RENAME TO stored_turn;
+		CREATE VIEW turn AS SELECT id,at_ms,at_utc,protocol,format_version,transport,request_id,completion_id,turn_index,model,requested_model,native_usage,CAST(evidence AS BLOB) AS evidence FROM stored_turn`); err != nil {
 		t.Fatal(err)
 	}
 	reader := report.New(sqlitestore.NewReader(path), source)

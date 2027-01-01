@@ -27,7 +27,7 @@ func stored(t *testing.T, turns ...usage.Turn) string {
 	for _, turn := range turns {
 		store.Record(turn)
 	}
-	if result := closeStore(t, store); !result.DriverCleanupCompleted || result.FinalFlushLosses != 0 || result.RuntimeWriteLosses != 0 || result.QueueFullDrops != 0 {
+	if result := closeStore(t, store); !result.DriverCleanupCompleted || result.EncodeLosses != 0 || result.FinalFlushLosses != 0 || result.RuntimeWriteLosses != 0 || result.QueueFullDrops != 0 {
 		t.Fatalf("store fixture: %+v", result)
 	}
 	return path
@@ -160,12 +160,15 @@ func TestQueryFailsWholeReportOnUnavailableOrExcessiveData(t *testing.T) {
 		code      report.Code
 	}{
 		{name: "schema", sql: "PRAGMA user_version=99", code: report.Unavailable},
-		{name: "missing unselected table", sql: "DROP TABLE anthropic_turn", code: report.Unavailable},
-		{name: "missing service tier for Anthropic-only query", sql: "ALTER TABLE openai_turn DROP COLUMN service_tier", surface: "anthropic", code: report.Unavailable},
-		{name: "negative", sql: "UPDATE openai_turn SET input_tokens=-1", code: report.Unavailable},
-		{name: "invalid UTF8", sql: "UPDATE openai_turn SET model=CAST(x'ff' AS TEXT)", code: report.Unavailable},
-		{name: "huge model", sql: "UPDATE openai_turn SET model=printf('%.*c',1048577,'x')", code: report.TooLarge},
-		{name: "overflow", sql: "UPDATE openai_turn SET input_tokens=9223372036854775807", code: report.Overflow},
+		{name: "missing timestamp index", sql: "DROP INDEX turn_at", code: report.Unavailable},
+		{name: "partial timestamp index", sql: "DROP INDEX turn_at; CREATE INDEX turn_at ON turn(at_ms) WHERE at_ms>0", code: report.Unavailable},
+		{name: "unusable timestamp index", sql: "DROP INDEX turn_at; CREATE INDEX turn_at ON turn(model)", code: report.Unavailable},
+		{name: "missing turn table", sql: "DROP TABLE turn", code: report.Unavailable},
+		{name: "missing evidence for Anthropic-only query", sql: "ALTER TABLE turn DROP COLUMN evidence", surface: "anthropic", code: report.Unavailable},
+		{name: "negative", sql: "UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',-1)", code: report.Unavailable},
+		{name: "invalid UTF8", sql: "UPDATE turn SET model=CAST(x'ff' AS TEXT)", code: report.Unavailable},
+		{name: "huge model", sql: "UPDATE turn SET model=printf('%.*c',1048577,'x')", code: report.TooLarge},
+		{name: "overflow", sql: "UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',9223372036854775807)", code: report.Overflow},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -210,28 +213,28 @@ func TestQueryFailsWholeReportOnUnavailableOrExcessiveData(t *testing.T) {
 
 func TestQueryFailsAtomicallyForEitherSelectedNativeSection(t *testing.T) {
 	for _, tc := range []struct {
-		name, table, change string
-		code                report.Code
+		name, protocol, change string
+		code                   report.Code
 	}{
-		{"Anthropic negative optional", "anthropic_turn", "thinking_tokens=-1", report.Unavailable},
-		{"Anthropic invalid UTF8", "anthropic_turn", "model=CAST(x'ff' AS TEXT)", report.Unavailable},
-		{"Anthropic oversized model", "anthropic_turn", "model=printf('%.*c',1048577,'x')", report.TooLarge},
-		{"Anthropic input overflow", "anthropic_turn", "input_tokens=9223372036854775807", report.Overflow},
-		{"Anthropic output overflow", "anthropic_turn", "output_tokens=9223372036854775807", report.Overflow},
-		{"Anthropic cache creation overflow", "anthropic_turn", "cache_creation_input_tokens=9223372036854775807", report.Overflow},
-		{"Anthropic cache read overflow", "anthropic_turn", "cache_read_input_tokens=9223372036854775807", report.Overflow},
-		{"Anthropic five-minute overflow", "anthropic_turn", "ephemeral_5m_input_tokens=9223372036854775807", report.Overflow},
-		{"Anthropic one-hour overflow", "anthropic_turn", "ephemeral_1h_input_tokens=9223372036854775807", report.Overflow},
-		{"Anthropic thinking overflow", "anthropic_turn", "thinking_tokens=9223372036854775807", report.Overflow},
-		{"OpenAI negative", "openai_turn", "input_tokens=-1", report.Unavailable},
-		{"OpenAI overflow", "openai_turn", "input_tokens=9223372036854775807", report.Overflow},
-		{"OpenAI oversized model", "openai_turn", "model=printf('%.*c',1048577,'x')", report.TooLarge},
+		{"Anthropic negative optional", "messages", "native_usage=json_set(native_usage,'$.thinking_tokens',-1)", report.Unavailable},
+		{"Anthropic invalid UTF8", "messages", "model=CAST(x'ff' AS TEXT)", report.Unavailable},
+		{"Anthropic oversized model", "messages", "model=printf('%.*c',1048577,'x')", report.TooLarge},
+		{"Anthropic input overflow", "messages", "native_usage=json_set(native_usage,'$.input_tokens',9223372036854775807)", report.Overflow},
+		{"Anthropic output overflow", "messages", "native_usage=json_set(native_usage,'$.output_tokens',9223372036854775807)", report.Overflow},
+		{"Anthropic cache creation overflow", "messages", "native_usage=json_set(native_usage,'$.cache_creation_input_tokens',9223372036854775807)", report.Overflow},
+		{"Anthropic cache read overflow", "messages", "native_usage=json_set(native_usage,'$.cache_read_input_tokens',9223372036854775807)", report.Overflow},
+		{"Anthropic five-minute overflow", "messages", "native_usage=json_set(native_usage,'$.ephemeral_5m_input_tokens',9223372036854775807)", report.Overflow},
+		{"Anthropic one-hour overflow", "messages", "native_usage=json_set(native_usage,'$.ephemeral_1h_input_tokens',9223372036854775807)", report.Overflow},
+		{"Anthropic thinking overflow", "messages", "native_usage=json_set(native_usage,'$.thinking_tokens',9223372036854775807)", report.Overflow},
+		{"OpenAI negative", "responses", "native_usage=json_set(native_usage,'$.input_tokens',-1)", report.Unavailable},
+		{"OpenAI overflow", "responses", "native_usage=json_set(native_usage,'$.input_tokens',9223372036854775807)", report.Overflow},
+		{"OpenAI oversized model", "responses", "model=printf('%.*c',1048577,'x')", report.TooLarge},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := turn("2026-09-01T00:00:00Z", "a", usage.AnthropicUsage{InputTokens: 12, OutputTokens: 9})
 			o := turn("2026-09-01T00:00:00Z", "o", usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9})
 			path := stored(t, a, o, a, o)
-			mutateHistory(t, path, "UPDATE "+tc.table+" SET "+tc.change)
+			mutateHistory(t, path, "UPDATE turn SET "+tc.change+" WHERE protocol=?", tc.protocol)
 			q := selection()
 			q.Surface = "all"
 			got, err := newReporter(t, path).Query(context.Background(), q)
@@ -243,7 +246,7 @@ func TestQueryFailsAtomicallyForEitherSelectedNativeSection(t *testing.T) {
 				t.Fatal("private error escaped")
 			}
 			q.Surface = "anthropic"
-			if tc.table == "anthropic_turn" {
+			if tc.protocol == "messages" {
 				q.Surface = "openai"
 			}
 			if _, err := newReporter(t, path).Query(context.Background(), q); err != nil {
@@ -262,7 +265,7 @@ func TestQueryExactFilterExcludesOversizedUnrelatedIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err = db.Exec(`INSERT INTO openai_turn(at_ms,request_id,response_id,turn_index,model,transport,input_tokens,output_tokens) VALUES(1788220800000,'','',0,printf('%.*c',1048577,'x'),'buffered',1,1)`); err != nil {
+	if _, err = db.Exec(`INSERT INTO turn(protocol,at_ms,request_id,completion_id,turn_index,model,transport,native_usage) VALUES('responses',1788220800000,'','',0,printf('%.*c',1048577,'x'),'buffered','{"input_tokens":1,"output_tokens":1}')`); err != nil {
 		t.Fatal(err)
 	}
 	q := selection()

@@ -58,6 +58,7 @@ const (
 	ThresholdKey              = "threshold"
 	HookOverrunsKey           = "hook_overruns"
 	QueueFullDropsKey         = "queue_full_drops"
+	EncodeLossesKey           = "encode_losses"
 	RuntimeWriteLossesKey     = "runtime_write_losses"
 	LateAfterCutoffDropsKey   = "late_after_cutoff_drops"
 	FinalFlushLossesKey       = "final_flush_losses"

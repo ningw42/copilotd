@@ -535,9 +535,12 @@ func runServeLifecycle(ctx context.Context, base *slog.Logger, input serveInput)
 			if ctx.Err() != nil {
 				return endUnserved(serveClean, nil)
 			}
-			usageStore, openErr = sqlitestore.Open(cfg.UsageDBPath, logging.ForComponent(base, "internal/usage/sqlitestore"))
+			usageStore, openErr = sqlitestore.OpenContext(ctx, cfg.UsageDBPath, logging.ForComponent(base, "internal/usage/sqlitestore"))
 		}
 		if openErr != nil {
+			if ctx.Err() != nil && errors.Is(openErr, ctx.Err()) {
+				return endUnserved(serveClean, nil)
+			}
 			logger.Error("cannot start: opening usage database failed",
 				slog.String(logging.PathKey, cfg.UsageDBPath),
 				slog.Any(logging.ErrorKey, openErr))

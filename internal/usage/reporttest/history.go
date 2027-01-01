@@ -4,6 +4,7 @@ package reporttest
 import (
 	"cmp"
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"slices"
 	"testing"
@@ -29,8 +30,11 @@ func History(turns ...usage.Turn) report.HistoryReader {
 	h := make(history, 0, len(turns))
 	for _, turn := range turns {
 		row := report.StoredTurn{AtMS: turn.At.UnixMilli(), Model: turn.Model, Transport: turn.Transport, Usage: turn.Usage}
-		if tier := turn.Evidence.ServiceTier; turn.Usage.Protocol() == usage.ProtocolResponses && tier != nil && len(*tier) <= report.MaxServiceTierBytes {
-			row.Evidence.ServiceTier = tier
+		if tier := turn.Evidence.ServiceTier; turn.Usage.Protocol() == usage.ProtocolResponses && tier != nil && len(*tier) <= report.MaxEvidenceBytes {
+			quoted, err := jsontext.AppendQuote(nil, *tier)
+			if err == nil && len(quoted)+len(`{"service_tier":}`) <= report.MaxEvidenceBytes {
+				row.Evidence.ServiceTier = tier
+			}
 		}
 		h = append(h, row)
 	}

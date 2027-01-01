@@ -9,7 +9,7 @@ import (
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
-func TestStoreRoundTripsNullableRequestedModelInBothTables(t *testing.T) {
+func TestStoreRoundTripsNullableRequestedModelInBothProtocols(t *testing.T) {
 	path, store := openStore(t, io.Discard)
 	empty, exact := "", "  GPT.Alias\t雪\n  "
 	for _, requested := range []*string{nil, &empty, &exact} {
@@ -27,15 +27,15 @@ func TestStoreRoundTripsNullableRequestedModelInBothTables(t *testing.T) {
 		t.Fatal(report)
 	}
 	db := openExternal(t, path)
-	for _, table := range []string{"anthropic_turn", "openai_turn"} {
-		rows, err := db.Query("SELECT model, requested_model FROM " + table + " ORDER BY id")
+	for _, protocol := range []string{"messages", "responses"} {
+		rows, err := db.Query("SELECT model, requested_model FROM turn WHERE protocol=? ORDER BY id", protocol)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer rows.Close()
 		for _, want := range []sql.NullString{{}, {String: "", Valid: true}, {String: "  GPT.Alias\t雪\n  ", Valid: true}} {
 			if !rows.Next() {
-				t.Fatalf("%s: missing row: %v", table, rows.Err())
+				t.Fatalf("%s: missing row: %v", protocol, rows.Err())
 			}
 			var model string
 			var requested sql.NullString
@@ -43,11 +43,11 @@ func TestStoreRoundTripsNullableRequestedModelInBothTables(t *testing.T) {
 				t.Fatal(err)
 			}
 			if model != "reported" || requested != want {
-				t.Errorf("%s model/requested = %q/%+v, want reported/%+v", table, model, requested, want)
+				t.Errorf("%s model/requested = %q/%+v, want reported/%+v", protocol, model, requested, want)
 			}
 		}
 		if rows.Next() || rows.Err() != nil {
-			t.Fatalf("%s: unexpected extra row or error: %v", table, rows.Err())
+			t.Fatalf("%s: unexpected extra row or error: %v", protocol, rows.Err())
 		}
 	}
 }

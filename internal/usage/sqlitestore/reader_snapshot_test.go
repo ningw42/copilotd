@@ -48,9 +48,9 @@ func TestQueryBothNativeSectionsShareOneCommittedSnapshot(t *testing.T) {
 			// this fixture observes the same writer connection's pragmas below.
 			tx, err := writer.Begin()
 			if err == nil {
-				_, err = tx.Exec("UPDATE anthropic_turn SET input_tokens=?", a)
+				_, err = tx.Exec("UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',?) WHERE protocol='messages'", a)
 				if err == nil {
-					_, err = tx.Exec("UPDATE openai_turn SET input_tokens=?", o)
+					_, err = tx.Exec("UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',?) WHERE protocol='responses'", o)
 				}
 				if err == nil {
 					err = tx.Commit()
@@ -142,7 +142,7 @@ func TestQueryBothNativeSectionsShareOneCommittedSnapshot(t *testing.T) {
 	if _, err := writer.Exec("BEGIN IMMEDIATE; ROLLBACK"); err != nil {
 		t.Fatalf("report retained writer-blocking resources: %v", err)
 	}
-	t.Logf("%d atomic two-table commits; commits overlapped reporting without mixed snapshots", commits.Load())
+	t.Logf("%d atomic two-Protocol commits; commits overlapped reporting without mixed snapshots", commits.Load())
 }
 
 func TestQueryReadsCommittedHistoryWithoutFlushingOrRetainingWriter(t *testing.T) {
@@ -178,7 +178,7 @@ func TestQueryReadsCommittedHistoryWithoutFlushingOrRetainingWriter(t *testing.T
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec("UPDATE openai_turn SET input_tokens=99"); err != nil {
+	if _, err = tx.Exec("UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',99) WHERE protocol='responses'"); err != nil {
 		t.Fatal(err)
 	}
 	during, err := reporter.Query(context.Background(), selection())
