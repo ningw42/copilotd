@@ -60,7 +60,7 @@ func TestHandlerBodylessWorkTimeoutSurvivesDeadlineScheduling(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No body, pipelined data, client cancellation or automatic reconnect/retry.
-	if _, err := fmt.Fprintf(conn, "GET %s?timezone=UTC HTTP/1.1\r\nHost: localhost\r\n\r\n", reporthttp.Path); err != nil {
+	if _, err := fmt.Fprintf(conn, "GET %s?timezone=UTC HTTP/1.1\r\nHost: localhost\r\n\r\n", reporthttp.PathV2); err != nil {
 		t.Fatal(err)
 	}
 	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: "GET"})

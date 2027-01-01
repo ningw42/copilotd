@@ -25,7 +25,7 @@ func TestReportBypassesReadinessAndOnlyMatchesExactLocalPath(t *testing.T) {
 		path   string
 		status int
 	}{
-		{"/usage/v1/report?timezone=UTC", 503}, {"/usage/v1/report/", 404}, {"/usage/v1/report/more", 404},
+		{"/usage/v1/report?timezone=UTC", 410}, {"/usage/v1/report/", 404}, {"/usage/v1/report/more", 404},
 		{"/usage/v2/report?timezone=UTC&protocol=messages", 503}, {"/usage/v2/report/", 404}, {"/usage/v2/report/more", 404},
 	} {
 		recorder := httptest.NewRecorder()
@@ -62,7 +62,7 @@ func TestForcedServerCloseCancelsActiveReportWork(t *testing.T) {
 	requestDone := make(chan struct{})
 	go func() {
 		defer close(requestDone)
-		response, err := http.Get("http://" + listener.Addr().String() + "/usage/v1/report?timezone=UTC")
+		response, err := http.Get("http://" + listener.Addr().String() + "/usage/v2/report?timezone=UTC")
 		if err == nil {
 			_, _ = io.Copy(io.Discard, response.Body)
 			_ = response.Body.Close()

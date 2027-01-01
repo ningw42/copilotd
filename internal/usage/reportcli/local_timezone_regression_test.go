@@ -7,8 +7,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-
-	"github.com/ningw42/copilotd/internal/usage/report"
 )
 
 // These retained boundary cases exercise the implemented policy through Run;
@@ -232,10 +230,6 @@ func TestCommandExplicitTimezoneBypassesAllDiscovery(t *testing.T) {
 				} else if err == nil || out.Len() != 0 || len(*requested) != before {
 					t.Fatalf("invalid explicit zone=%q err=%v requests=%v", zone, err, *requested)
 				}
-			}
-			// A raw HTTP query still has no daemon-local default.
-			if _, err := client.Query(context.Background(), report.Query{}); err == nil || !strings.Contains(err.Error(), "400") {
-				t.Fatalf("raw missing timezone: %v", err)
 			}
 		})
 	}

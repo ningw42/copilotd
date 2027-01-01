@@ -208,6 +208,13 @@ func TestV2ClientRejectsImpossiblePartialSums(t *testing.T) {
 	checkInvalidReports(t, body(m, usage.MessagesUsage{InputTokens: 2}), "all", invalidReport{"partial input exceeds native sums", `"input":{"sum":"12"`, `"input":{"sum":"15"`})
 }
 
+func TestV2ClientRejectsOutOfOrderBucketLabels(t *testing.T) {
+	// Reverse the order of the date labels, preserving contiguous UTC intervals and per-bucket
+	// counts. A forward walk of sorted model rows must never skip a period.
+	body := strings.Replace(v2Body(t, ""), `"start_date":"2026-09-02"`, `"start_date":"2026-08-31"`, 1)
+	rejectV2(t, body, "all")
+}
+
 func TestV2ClientRejectsMalformedReportsAtomically(t *testing.T) {
 	valid := v2Body(t, "")
 	t.Run("trailing document", func(t *testing.T) { rejectV2(t, valid+"{}", "all") })
@@ -264,10 +271,6 @@ func TestV2ClientFiltersAndReportsVersionedErrors(t *testing.T) {
 	if err == nil || raw != nil || !strings.Contains(err.Error(), "invalid_query") {
 		t.Fatalf("invalid filter: %s %v", raw, err)
 	}
-}
-
-func TestV2SharesAdmissionAndHoldsThroughWrite(t *testing.T) {
-	checkBlockedWrites(t, reporthttp.Path, v2Path)
 }
 
 func TestV2HandlerBoundsWorkAndFragmentEncoding(t *testing.T) {

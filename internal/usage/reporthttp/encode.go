@@ -19,8 +19,8 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if result.SchemaVersion == 2 && result.Pricing == nil {
-		return nil, errInvalidPricingProvenance
+	if result.SchemaVersion != 2 {
+		return nil, errors.New("invalid report version")
 	}
 	if err := validatePricingProvenance(result.Pricing); err != nil {
 		return nil, err
@@ -32,10 +32,8 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 	}
 	header, err := json.Marshal(struct {
 		*report.Report
-		Buckets   *int         `json:"buckets,omitempty"`
-		Pricing   *wirePricing `json:"pricing,omitempty"`
-		Anthropic *int         `json:"anthropic,omitempty"`
-		OpenAI    *int         `json:"openai,omitempty"`
+		Buckets *int         `json:"buckets,omitempty"`
+		Pricing *wirePricing `json:"pricing"`
 	}{Report: &result, Pricing: (*wirePricing)(result.Pricing)})
 	if err != nil {
 		return nil, err
@@ -46,53 +44,16 @@ func encodeReport(ctx context.Context, result report.Report) ([]byte, error) {
 		if i > 0 {
 			out.append([]byte(","))
 		}
-		if result.SchemaVersion == 2 {
-			if bucket.Total == nil {
-				return nil, errors.New("missing report bucket total")
-			}
-			out.value(struct {
-				report.Bucket
-				Total wireAggregate `json:"total"`
-			}{bucket, aggregateForWire(*bucket.Total)})
-		} else {
-			out.value(bucket)
+		if bucket.Total == nil {
+			return nil, errors.New("missing report bucket total")
 		}
+		out.value(struct {
+			report.Bucket
+			Total wireAggregate `json:"total"`
+		}{bucket, aggregateForWire(*bucket.Total)})
 	}
 	out.append([]byte("]"))
-	if result.SchemaVersion == 2 {
-		out.unified(result)
-		return out.body, out.err
-	}
-	for _, native := range []struct {
-		name    string
-		section *report.Section
-	}{{"anthropic", result.Anthropic}, {"openai", result.OpenAI}} {
-		if native.section == nil {
-			continue
-		}
-		out.append([]byte(`,"` + native.name + `":{"rows":[`))
-		for i, row := range native.section.Rows {
-			if i > 0 {
-				out.append([]byte(","))
-			}
-			model := modelTotalForWire(row.ModelTotal, result.Pricing != nil)
-			out.model(wireRow{
-				BucketStart:    row.BucketStart,
-				wireModelTotal: model,
-			})
-		}
-		out.append([]byte(`],"models":[`))
-		for i, model := range native.section.Models {
-			if i > 0 {
-				out.append([]byte(","))
-			}
-			out.model(modelTotalForWire(model, result.Pricing != nil))
-		}
-		out.append([]byte(`],"total":`))
-		out.value(totalForWire(native.section.Total, result.Pricing != nil))
-		out.append([]byte("}"))
-	}
-	out.append([]byte("}"))
+	out.unified(result)
 	return out.body, out.err
 }
 
@@ -132,11 +93,14 @@ func (b *boundedJSON) modelAggregate(i int, bucket string, model report.ModelAgg
 	if i > 0 {
 		b.append([]byte(","))
 	}
-	b.model(wireModelAggregate{
+	modelWire := wireModelAggregate{
 		BucketStart:   bucket,
-		wireIdentity:  wireIdentity{Model: model.Model, PricingMatch: new(wirePricingMatch(model.PricingMatch))},
+		wireIdentity:  wireIdentity{Model: model.Model, PricingMatch: wirePricingMatch(model.PricingMatch)},
 		wireAggregate: aggregateForWire(model.Aggregate),
-	})
+	}
+	if b.err = modelWire.checkIdentity(); b.err == nil {
+		b.value(modelWire)
+	}
 }
 
 type wirePricing struct {
@@ -170,25 +134,9 @@ type wirePricingMatch struct {
 	Method   report.PricingMatchMethod `json:"method,omitempty"`
 }
 
-type wireTotal struct {
-	Turns int64                    `json:"turns,string"`
-	Usage map[string]report.Metric `json:"usage"`
-	Cost  *wireCost                `json:"cost,omitempty"`
-}
-
 type wireIdentity struct {
-	Model        string            `json:"model"`
-	PricingMatch *wirePricingMatch `json:"pricing_match,omitempty"`
-}
-
-type wireModelTotal struct {
-	wireIdentity
-	wireTotal
-}
-
-type wireRow struct {
-	BucketStart string `json:"bucket_start"`
-	wireModelTotal
+	Model        string           `json:"model"`
+	PricingMatch wirePricingMatch `json:"pricing_match"`
 }
 
 var errInvalidPricingProvenance = errors.New("invalid pricing report provenance")
@@ -196,10 +144,7 @@ var errInvalidPricingProvenance = errors.New("invalid pricing report provenance"
 // Keep provenance strings bounded before marshaling the header. Cost and match
 // semantics are established by Reporter.Query, not revalidated by the encoder.
 func validatePricingProvenance(provenance *report.PricingProvenance) error {
-	if provenance == nil {
-		return nil
-	}
-	if provenance.Dataset != "models.dev/api.json" || provenance.Currency != "USD" || provenance.Basis != "original_provider" || provenance.CacheWritePolicy != "single_rate" || !validContentVersion(provenance.Version) || provenance.Source != "fallback" && provenance.Source != "fetched" {
+	if provenance == nil || provenance.Dataset != "models.dev/api.json" || provenance.Currency != "USD" || provenance.Basis != "original_provider" || provenance.CacheWritePolicy != "single_rate" || !validContentVersion(provenance.Version) || provenance.Source != "fallback" && provenance.Source != "fetched" {
 		return errInvalidPricingProvenance
 	}
 	if provenance.LastSuccess != nil {
@@ -221,22 +166,6 @@ func costForWire(cost report.Cost) *wireCost {
 		Amount: amount, PricedTurns: cost.PricedTurns,
 		Unpriced: wireUnpricedCoverage(cost.Unpriced),
 	}
-}
-
-func totalForWire(value report.Total, pricingPresent bool) wireTotal {
-	wire := wireTotal{Turns: value.Turns, Usage: value.Usage}
-	if pricingPresent {
-		wire.Cost = costForWire(value.Cost)
-	}
-	return wire
-}
-
-func modelTotalForWire(value report.ModelTotal, pricingPresent bool) wireModelTotal {
-	wire := wireModelTotal{wireIdentity: wireIdentity{Model: value.Model}, wireTotal: totalForWire(value.Total, pricingPresent)}
-	if pricingPresent {
-		wire.PricingMatch = new(wirePricingMatch(value.PricingMatch))
-	}
-	return wire
 }
 
 type boundedJSON struct {
@@ -272,20 +201,11 @@ func (b *boundedJSON) value(value any) {
 	}
 	b.append(fragment)
 }
-func (b *boundedJSON) model(value interface{ checkIdentity() error }) {
-	if b.err != nil {
-		return
-	}
-	if b.err = value.checkIdentity(); b.err == nil {
-		b.value(value)
-	}
-}
-
 func (id wireIdentity) checkIdentity() error {
 	if len(id.Model) > report.MaxModelBytes {
 		return &report.Error{Code: report.TooLarge, Message: "Model exceeds the report size limit."}
 	}
-	if match := id.PricingMatch; match != nil && (len(match.Provider) > 1024 || len(match.Model) > 1024) {
+	if match := id.PricingMatch; len(match.Provider) > 1024 || len(match.Model) > 1024 {
 		return &report.Error{Code: report.TooLarge, Message: "Pricing identity exceeds the report size limit."}
 	}
 	return nil

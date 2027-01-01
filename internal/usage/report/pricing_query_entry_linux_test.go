@@ -84,7 +84,7 @@ func TestQueryCapturesPricingBeforeCalendarFilesystemWork(t *testing.T) {
 	if captured.err != nil {
 		t.Fatal(captured.err)
 	}
-	if callsBeforeCalendarCompleted != 1 || captured.report.Pricing.Version != "sha256:before-calendar" || captured.report.OpenAI.Total.Cost.Amount == nil || captured.report.OpenAI.Total.Cost.Amount.String() != "0.000012" {
+	if callsBeforeCalendarCompleted != 1 || captured.report.Pricing.Version != "sha256:before-calendar" || captured.report.Total.Cost.Amount == nil || captured.report.Total.Cost.Amount.String() != "0.000012" {
 		t.Fatalf("entry capture calls=%d report=%+v", callsBeforeCalendarCompleted, captured.report)
 	}
 
@@ -92,10 +92,10 @@ func TestQueryCapturesPricingBeforeCalendarFilesystemWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if source.callCount() != 2 || next.Pricing.Version != "sha256:during-calendar" || next.OpenAI.Total.Cost.Amount == nil || next.OpenAI.Total.Cost.Amount.String() != "0.00012" {
+	if source.callCount() != 2 || next.Pricing.Version != "sha256:during-calendar" || next.Total.Cost.Amount == nil || next.Total.Cost.Amount.String() != "0.00012" {
 		t.Fatalf("next Query calls=%d report=%+v", source.callCount(), next)
 	}
-	if captured.report.Pricing.Version != "sha256:before-calendar" || captured.report.OpenAI.Total.Cost.Amount.String() != "0.000012" {
+	if captured.report.Pricing.Version != "sha256:before-calendar" || captured.report.Total.Cost.Amount.String() != "0.000012" {
 		t.Fatal("later source revision mutated the entry-captured report")
 	}
 }

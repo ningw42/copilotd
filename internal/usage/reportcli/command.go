@@ -1,16 +1,11 @@
-// Package reportcli orchestrates a one-shot HTTP report and safe terminal
-// presentation. It never opens SQLite or replaces server aggregates; text
-// derives checked, presentation-only period subtotals and renders each
-// Surface's validated whole-range total.
+// Package reportcli runs a one-shot Usage report. The daemon owns all
+// aggregates, including the period subtotals and the whole-range total.
 package reportcli
 
 import (
 	"context"
 	"fmt"
-	"image/color"
 	"io"
-	"math"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -18,12 +13,15 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/table"
-	"github.com/charmbracelet/colorprofile"
-	"github.com/charmbracelet/x/term"
+	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 	"github.com/ningw42/copilotd/internal/usage/report"
-	"github.com/ningw42/copilotd/internal/usage/reporthttp"
 )
+
+// Client returns the validated report and its original JSON bytes.
+type Client interface {
+	FetchReport(context.Context, report.Query) (report.Report, []byte, error)
+}
 
 type Options struct {
 	Endpoint string
@@ -36,7 +34,7 @@ type Options struct {
 	localSystem *localTimezoneSystem
 }
 
-func Run(ctx context.Context, client *reporthttp.Client, options Options, stdout io.Writer) error {
+func Run(ctx context.Context, client Client, options Options, stdout io.Writer) error {
 	zone := options.Timezone
 	if zone == nil {
 		system := options.localSystem
@@ -61,18 +59,15 @@ func Run(ctx context.Context, client *reporthttp.Client, options Options, stdout
 	q.Timezone = *zone
 	ctx, cancel := context.WithTimeout(ctx, options.Timeout)
 	defer cancel()
-	result, err := client.Query(ctx, q)
+	result, raw, err := client.FetchReport(ctx, q)
 	if err != nil {
 		return err
 	}
 	var text string
 	if options.JSON {
-		text = string(result.JSON) + "\n"
+		text = string(raw) + "\n"
 	} else {
-		text, err = render(stdout, options.Endpoint, result.Report, options.Details)
-		if err != nil {
-			return err
-		}
+		text = render(options.Endpoint, result, options.Details)
 	}
 	n, err := io.WriteString(stdout, text)
 	if err == nil && n != len(text) {
@@ -81,246 +76,193 @@ func Run(ctx context.Context, client *reporthttp.Client, options Options, stdout
 	return err
 }
 
-var (
-	anthropicSurfaceColor = lipgloss.Color("#D97757")
-	openAISurfaceColor    = lipgloss.Color("#3C6AC8")
-)
-
-// surfaceColumns labels and places each report metric of one Surface: primary
-// columns are always shown, secondary ones only with details.
-type surfaceColumns struct{ primary, secondary []metricColumn }
-
-var (
-	anthropicColumns = surfaceColumns{
-		primary:   []metricColumn{{"input_tokens", "Uncached input"}, {"output_tokens", "Output"}, {"cache_creation_input_tokens", "Cache create"}, {"cache_read_input_tokens", "Cache read"}},
-		secondary: []metricColumn{{"thinking_tokens", "Thinking"}, {"ephemeral_5m_input_tokens", "Cache create 5m"}, {"ephemeral_1h_input_tokens", "Cache create 1h"}},
-	}
-	openAIColumns = surfaceColumns{
-		primary:   []metricColumn{{"input_tokens", "Input"}, {"output_tokens", "Output"}, {"cache_write_tokens", "Cache write"}, {"cached_tokens", "Cache read"}},
-		secondary: []metricColumn{{"reasoning_tokens", "Reasoning"}, {"total_tokens", "Reported total"}},
-	}
-)
-
-func render(stdout io.Writer, endpoint string, r report.Report, details bool) (string, error) {
+func render(endpoint string, r report.Report, details bool) string {
 	var out strings.Builder
-
-	// Only Surface titles are styled. Detect capabilities on the destination,
-	// but convert in the buffer so Run still checks the final write length.
-	profile := colorprofile.Detect(stdout, os.Environ())
-	titleWriter := &colorprofile.Writer{Forward: &out, Profile: profile}
-	surfaceTextColor := prepareTitleTerminal(stdout, profile)
-
 	fmt.Fprintf(&out, "Endpoint: %s\nTimezone: %s\nRange: %s to %s (exclusive)\nPeriod: %s\nQuery time: %s\n", escapeASCII(endpoint), r.Timezone, r.Since, r.Until, r.Period, r.GeneratedAt.Format(time.RFC3339Nano))
-	if r.Pricing == nil {
-		fmt.Fprintln(&out, "Estimated cost unavailable (daemon does not provide prices)")
-	} else {
-		fmt.Fprintf(&out, "Pricing snapshot: %s", r.Pricing.Version)
-		if r.Pricing.LastSuccess != nil {
-			fmt.Fprintf(&out, " (%s)", r.Pricing.LastSuccess.UTC().Format(time.RFC3339Nano))
-		}
-		fmt.Fprintln(&out)
+	fmt.Fprintf(&out, "Pricing snapshot: %s", r.Pricing.Version)
+	if r.Pricing.LastSuccess != nil {
+		fmt.Fprintf(&out, " (%s)", r.Pricing.LastSuccess.UTC().Format(time.RFC3339Nano))
 	}
 	fmt.Fprintln(&out)
-	for _, native := range []struct {
-		title      string
-		background color.Color
-		section    *report.Section
-		surfaceColumns
+	if r.Total.Turns == 0 {
+		fmt.Fprintln(&out, "No stored Turns in the selected range.")
+	}
+	fmt.Fprintln(&out)
+	renderAggregates(&out, r, []string{"Est. Cost ($)", "Turns", "Input", "Output", "Cache write", "Cache read"}, func(row *tableRow, a report.Aggregate) {
+		row.cost(a.Cost, a.Turns)
+		row.cells = append(row.cells, count(a.Turns))
+		row.metric("input", a.Usage.Input, a.Turns)
+		row.metric("output", a.Usage.Output, a.Turns)
+		row.metric("cache write", a.Usage.CacheWrite, a.Turns)
+		row.metric("cache read", a.Usage.CacheRead, a.Turns)
+	})
+	if details && r.Total.Turns != 0 {
+		renderDetails(&out, r)
+	}
+	return out.String()
+}
+
+type nativeColumn struct{ name, label string }
+
+func renderDetails(out *strings.Builder, r report.Report) {
+	fmt.Fprintln(out, "\nProtocol and Transport mix")
+	renderAggregates(out, r, []string{"Uncached input", "Protocol/Transport: Turns"}, func(row *tableRow, a report.Aggregate) {
+		row.metric("uncached input", a.Usage.UncachedInput, a.Turns)
+		var mix []string
+		for _, pair := range a.Transports {
+			mix = append(mix, fmt.Sprintf("%s/%s: %s", pair.Protocol, pair.Transport, count(pair.Turns)))
+		}
+		row.cells = append(row.cells, strings.Join(mix, "\n"))
+	})
+	for _, view := range []struct {
+		protocol usage.Protocol
+		title    string
+		columns  []nativeColumn
 	}{
-		{"Anthropic", anthropicSurfaceColor, r.Anthropic, anthropicColumns},
-		{"OpenAI", openAISurfaceColor, r.OpenAI, openAIColumns},
+		{usage.ProtocolMessages, "Messages", []nativeColumn{
+			{"input_tokens", "Uncached input"}, {"output_tokens", "Output"}, {"cache_creation_input_tokens", "Cache create"}, {"cache_read_input_tokens", "Cache read"},
+			{"thinking_tokens", "Thinking"}, {"ephemeral_5m_input_tokens", "Cache create 5m"}, {"ephemeral_1h_input_tokens", "Cache create 1h"},
+		}},
+		{usage.ProtocolResponses, "Responses", []nativeColumn{
+			{"input_tokens", "Input"}, {"output_tokens", "Output"}, {"cache_write_tokens", "Cache write"}, {"cached_tokens", "Cache read"},
+			{"reasoning_tokens", "Reasoning"}, {"total_tokens", "Reported total"},
+		}},
 	} {
-		if native.section == nil {
+		if r.Total.ByProtocol[view.protocol] == nil {
 			continue
 		}
-		fmt.Fprintln(titleWriter, surfaceTitleStyle(surfaceTextColor, native.background).Render(native.title))
-		if native.section.Total.Turns == 0 {
-			fmt.Fprintln(&out, "No stored Turns in the selected range.")
+		fmt.Fprintf(out, "\n%s native counts\n", view.title)
+		headers := []string{"Turns"}
+		for _, column := range view.columns {
+			headers = append(headers, column.label)
 		}
-		if err := renderTables(&out, r.Period, native.section, native.primary, true, r.Pricing != nil); err != nil {
-			return "", err
-		}
-		if details {
-			fmt.Fprintln(&out, "Secondary native counts")
-			if err := renderTables(&out, r.Period, native.section, native.secondary, false, r.Pricing != nil); err != nil {
-				return "", err
+		renderAggregates(out, r, headers, func(row *tableRow, a report.Aggregate) {
+			n := a.ByProtocol[view.protocol]
+			if n == nil {
+				return
 			}
-		}
-		fmt.Fprintln(&out)
+			row.cells = append(row.cells, count(n.Turns))
+			for _, column := range view.columns {
+				row.metric(strings.ToLower(column.label), n.Usage[column.name], n.Turns)
+			}
+		})
 	}
-	if details && r.Pricing != nil {
-		renderPricingResolutions(&out, r)
-	}
-	if r.Pricing == nil {
-		fmt.Fprintln(&out, "Persisted successful Turns observed by the Usage meter; best-effort and potentially incomplete. Optional-count coverage refers only to stored Turns.")
-	}
-	return out.String(), nil
+	fmt.Fprintln(out)
+	renderPricingResolutions(out, r.Models)
 }
 
-// prepareTitleTerminal enables ANSI where needed and returns the terminal
-// background for use as the Surface title foreground.
-func prepareTitleTerminal(stdout io.Writer, profile colorprofile.Profile) color.Color {
-	// Forced color can select a color profile even for redirected output.
-	file, ok := stdout.(*os.File)
-	if !ok || profile == colorprofile.NoTTY || !term.IsTerminal(file.Fd()) {
-		return lipgloss.NoColor{}
-	}
-	// NO_COLOR still permits ANSI text decoration such as bold.
-	lipgloss.EnableLegacyWindowsANSI(file)
-	if profile == colorprofile.ASCII {
-		return lipgloss.NoColor{}
-	}
-	background, err := lipgloss.BackgroundColor(os.Stdin, file)
-	if err != nil || background == nil {
-		return lipgloss.NoColor{}
-	}
-	return background
-}
-
-func surfaceTitleStyle(foreground, background color.Color) lipgloss.Style {
-	return lipgloss.NewStyle().
-		Bold(true).
-		Foreground(foreground).
-		Background(background).
-		Padding(0, 1)
-}
-
-type metricColumn struct{ name, label string }
-
-// The two native projections share presentation mechanics. Period totals are
-// derived only for terminal display; errors reach Run before its stdout write.
-func renderTables(out *strings.Builder, period string, section *report.Section, columns []metricColumn, includeCost, pricingAvailable bool) error {
-	rows, notes, err := groupedRows(section.Rows, columns, includeCost, pricingAvailable)
-	if err != nil || len(rows) == 0 {
-		return err
-	}
-	if includeCost {
-		rendered, coverage := renderTotal("All", section.Total, columns, true, pricingAvailable)
-		rows = append(rows, append([]string{"Total"}, rendered...))
-		for _, note := range coverage {
-			notes = append(notes, "Total / All — "+note)
+func renderPricingResolutions(out *strings.Builder, models []report.ModelAggregate) {
+	fmt.Fprintln(out, "Pricing model resolutions (Reported → Pricing)")
+	for _, model := range models {
+		match := model.PricingMatch
+		fmt.Fprintf(out, "  %s → ", escapeModel(model.Model))
+		switch match.Status {
+		case report.PricingMatchMatched:
+			fmt.Fprintf(out, "%s/%s (%s)\n", escapeModel(match.Provider), escapeModel(match.Model), match.Method)
+		case report.PricingMatchUnknown:
+			fmt.Fprintln(out, "unknown")
+		case report.PricingMatchAmbiguous:
+			fmt.Fprintln(out, "ambiguous")
 		}
 	}
-	renderTable(out, tableHeaders(period, columns, includeCost), rows)
-	renderCoverage(out, notes)
-	return nil
+	fmt.Fprintln(out, "A matched Pricing model does not guarantee priceability; rates and native usage must also be complete.")
+	fmt.Fprintln(out)
 }
 
-func groupedRows(rows []report.Row, columns []metricColumn, includeCost, pricingAvailable bool) ([][]string, []string, error) {
-	renderedGroups := make([][]string, 0, 2*len(rows))
+type tableRow struct {
+	label        string
+	cells, notes []string
+}
+
+// Walk the daemon's period and model rows together, without adding their
+// values. A detail view can omit a row by emitting no cells.
+func renderAggregates(out *strings.Builder, r report.Report, headers []string, fill func(*tableRow, report.Aggregate)) {
+	var rows [][]string
 	var notes []string
-	for start := 0; start < len(rows); {
-		bucket := rows[start].BucketStart
-		end := start + 1
-		for end < len(rows) && rows[end].BucketStart == bucket {
-			end++
-		}
-
-		total, err := periodTotal(rows[start:end], columns, includeCost && pricingAvailable)
-		if err != nil {
-			return nil, nil, err
-		}
-		renderedTotal, totalCoverage := renderTotal("All", total, columns, includeCost, pricingAvailable)
-		renderedGroups = append(renderedGroups, append([]string{bucket}, renderedTotal...))
-		for _, note := range totalCoverage {
-			notes = append(notes, bucket+" / All — "+note)
-		}
-
-		width := 3 + len(columns)
-		if includeCost {
-			width++
-		}
-		cells := make([][]string, width)
-		for index := start; index < end; index++ {
-			model := escapeModel(rows[index].Model)
-			cells[0] = append(cells[0], "")
-			rendered, coverage := renderTotal(model, rows[index].Total, columns, includeCost, pricingAvailable)
-			for column, value := range rendered {
-				cells[column+1] = append(cells[column+1], value)
+	add := func(bucket, model string, a report.Aggregate, subtotal bool) {
+		row := tableRow{label: bucket + " / " + model}
+		fill(&row, a)
+		if len(row.cells) != 0 {
+			period := ""
+			if subtotal {
+				period = bucket
 			}
-			for _, note := range coverage {
-				notes = append(notes, bucket+" / "+model+" — "+note)
-			}
-		}
-		groupRow := make([]string, len(cells))
-		for column := range cells {
-			groupRow[column] = strings.Join(cells[column], "\n")
-		}
-		renderedGroups = append(renderedGroups, groupRow)
-		start = end
-	}
-	return renderedGroups, notes, nil
-}
-
-// periodTotal derives a terminal-only subtotal from validated model rows.
-// Independently valid rows may be mutually inconsistent; checked int64 addition
-// rejects their overflow rather than wrapping, saturating, or changing JSON.
-func periodTotal(rows []report.Row, columns []metricColumn, includeCost bool) (report.Total, error) {
-	total := report.Total{Usage: make(map[string]report.Metric, len(columns))}
-	for _, row := range rows {
-		if err := addPeriodCount(&total.Turns, row.Turns, "Turns"); err != nil {
-			return report.Total{}, err
-		}
-		if includeCost {
-			for _, counter := range []struct {
-				total *int64
-				value int64
-				name  string
-			}{
-				{&total.Cost.PricedTurns, row.Cost.PricedTurns, "priced Turns"},
-				{&total.Cost.Unpriced.UnknownModel, row.Cost.Unpriced.UnknownModel, "unknown-model exclusions"},
-				{&total.Cost.Unpriced.AmbiguousModel, row.Cost.Unpriced.AmbiguousModel, "ambiguous-model exclusions"},
-				{&total.Cost.Unpriced.MissingRate, row.Cost.Unpriced.MissingRate, "missing-rate exclusions"},
-				{&total.Cost.Unpriced.MissingUsage, row.Cost.Unpriced.MissingUsage, "missing-usage exclusions"},
-				{&total.Cost.Unpriced.InconsistentUsage, row.Cost.Unpriced.InconsistentUsage, "inconsistent-usage exclusions"},
-			} {
-				if err := addPeriodCount(counter.total, counter.value, counter.name); err != nil {
-					return report.Total{}, err
-				}
-			}
-			if row.Cost.Amount != nil {
-				if total.Cost.Amount == nil {
-					amount := *row.Cost.Amount
-					total.Cost.Amount = &amount
-				} else {
-					amount, err := total.Cost.Amount.Add(*row.Cost.Amount)
-					if err != nil {
-						return report.Total{}, fmt.Errorf("terminal text period cost subtotal overflow: %w; narrow the date range or model/Surface selection", err)
-					}
-					total.Cost.Amount = &amount
-				}
-			}
-		}
-		for _, column := range columns {
-			source := row.Usage[column.name]
-			metric := total.Usage[column.name]
-			if err := addPeriodCount(&metric.ReportedTurns, source.ReportedTurns, column.label+" coverage"); err != nil {
-				return report.Total{}, err
-			}
-			if source.Sum != nil {
-				if metric.Sum == nil {
-					metric.Sum = new(int64)
-				}
-				if err := addPeriodCount(metric.Sum, *source.Sum, column.label+" sum"); err != nil {
-					return report.Total{}, err
-				}
-			}
-			total.Usage[column.name] = metric
+			rows = append(rows, append([]string{period, wrapModel(model)}, row.cells...))
+			notes = append(notes, row.notes...)
 		}
 	}
-	return total, nil
-}
-
-func addPeriodCount(total *int64, value int64, field string) error {
-	if value > math.MaxInt64-*total {
-		return periodSubtotalOverflow(field)
+	remainingRows := r.Rows
+	for _, bucket := range r.Buckets {
+		add(bucket.StartDate, "All", *bucket.Total, true)
+		for len(remainingRows) > 0 && remainingRows[0].BucketStart == bucket.StartDate {
+			m := remainingRows[0]
+			remainingRows = remainingRows[1:]
+			add(m.BucketStart, escapeModel(m.Model), m.Aggregate, false)
+		}
 	}
-	*total += value
-	return nil
+	add("Total", "All", r.Total, true)
+	renderTable(out, append([]string{"Period", "Model(s)"}, headers...), rows)
+	for _, note := range notes {
+		fmt.Fprintf(out, "  %s\n", note)
+	}
 }
 
-func periodSubtotalOverflow(field string) error {
-	return fmt.Errorf("terminal text period subtotal exceeds int64 while accumulating %s; narrow the date range or model/Surface selection", field)
+func (row *tableRow) metric(label string, c report.Count, turns int64) {
+	value := "—"
+	if c.Sum != nil {
+		value = count(*c.Sum)
+		if c.CoveredTurns < turns {
+			value += "*"
+			row.notes = append(row.notes, fmt.Sprintf("%s — %s: %s/%s stored Turns", row.label, label, count(c.CoveredTurns), count(turns)))
+		}
+	}
+	row.cells = append(row.cells, value)
+}
+
+func (row *tableRow) cost(cost report.Cost, turns int64) {
+	value := "—"
+	if cost.Amount != nil {
+		value = "$" + formatUSD(*cost.Amount)
+		if cost.PricedTurns < turns {
+			value += "*"
+		}
+	}
+	row.cells = append(row.cells, value)
+	if turns > 0 && cost.PricedTurns < turns {
+		parts := []string{fmt.Sprintf("estimated cost: %s/%s stored Turns", count(cost.PricedTurns), count(turns))}
+		for _, reason := range []struct {
+			name  string
+			count int64
+		}{
+			{"unknown_model", cost.Unpriced.UnknownModel},
+			{"ambiguous_model", cost.Unpriced.AmbiguousModel},
+			{"missing_rate", cost.Unpriced.MissingRate},
+			{"missing_usage", cost.Unpriced.MissingUsage},
+			{"inconsistent_usage", cost.Unpriced.InconsistentUsage},
+		} {
+			if reason.count != 0 {
+				parts = append(parts, reason.name+"="+count(reason.count))
+			}
+		}
+		row.notes = append(row.notes, row.label+" — "+strings.Join(parts, "; "))
+	}
+}
+
+// One large identity must not widen every row and border in the table.
+// escapeModel produces ASCII, so byte offsets are also display columns.
+func wrapModel(escaped string) string {
+	const width = 96
+	if len(escaped) <= width {
+		return escaped
+	}
+	var cell strings.Builder
+	for len(escaped) > width {
+		cell.WriteString(escaped[:width])
+		cell.WriteByte('\n')
+		escaped = escaped[width:]
+	}
+	cell.WriteString(escaped)
+	return cell.String()
 }
 
 func escapeASCII(value string) string {
@@ -351,19 +293,6 @@ func escapeModel(model string) string {
 	return escaped.String()
 }
 
-func tableHeaders(period string, columns []metricColumn, includeCost bool) []string {
-	heading := strings.ToUpper(period[:1]) + period[1:]
-	headers := []string{heading, "Model(s)"}
-	if includeCost {
-		headers = append(headers, "Est. Cost ($)")
-	}
-	headers = append(headers, "Turns")
-	for _, column := range columns {
-		headers = append(headers, column.label)
-	}
-	return headers
-}
-
 func renderTable(out *strings.Builder, headers []string, rows [][]string) {
 	t := table.New().
 		Border(lipgloss.RoundedBorder()).
@@ -379,106 +308,6 @@ func renderTable(out *strings.Builder, headers []string, rows [][]string) {
 			return style
 		})
 	fmt.Fprintln(out, t.Render())
-}
-
-func renderTotal(model string, total report.Total, columns []metricColumn, includeCost, pricingAvailable bool) ([]string, []string) {
-	row := []string{model}
-	var coverage []string
-	if includeCost {
-		value := "—"
-		if pricingAvailable && total.Cost.Amount != nil {
-			value = "$" + formatUSD(*total.Cost.Amount)
-			if total.Cost.PricedTurns < total.Turns {
-				value += "*"
-			}
-		}
-		row = append(row, value)
-		if pricingAvailable && total.Turns > 0 && total.Cost.PricedTurns < total.Turns {
-			parts := []string{fmt.Sprintf("estimated cost: %s/%s priced stored Turns", count(total.Cost.PricedTurns), count(total.Turns))}
-			for _, reason := range []struct {
-				name  string
-				count int64
-			}{
-				{"unknown_model", total.Cost.Unpriced.UnknownModel},
-				{"ambiguous_model", total.Cost.Unpriced.AmbiguousModel},
-				{"missing_rate", total.Cost.Unpriced.MissingRate},
-				{"missing_usage", total.Cost.Unpriced.MissingUsage},
-				{"inconsistent_usage", total.Cost.Unpriced.InconsistentUsage},
-			} {
-				if reason.count != 0 {
-					parts = append(parts, reason.name+"="+count(reason.count))
-				}
-			}
-			coverage = append(coverage, strings.Join(parts, "; "))
-		}
-	}
-	row = append(row, count(total.Turns))
-	for _, column := range columns {
-		metric := total.Usage[column.name]
-		value := "—"
-		if metric.Sum != nil {
-			value = count(*metric.Sum)
-			if metric.ReportedTurns < total.Turns {
-				value += "*"
-			}
-		}
-		row = append(row, value)
-		if metric.ReportedTurns > 0 && metric.ReportedTurns < total.Turns {
-			coverage = append(coverage, fmt.Sprintf("%s: %s/%s stored Turns", strings.ToLower(column.label), count(metric.ReportedTurns), count(total.Turns)))
-		}
-	}
-	return row, coverage
-}
-
-func renderCoverage(out *strings.Builder, notes []string) {
-	for _, note := range notes {
-		fmt.Fprintf(out, "  %s\n", note)
-	}
-}
-
-func renderPricingResolutions(out *strings.Builder, r report.Report) {
-	type resolution struct {
-		reported string
-		match    report.PricingMatch
-	}
-	seen := make(map[resolution]struct{})
-	var resolutions []resolution
-	appendResolution := func(model report.ModelTotal) {
-		item := resolution{reported: model.Model, match: model.PricingMatch}
-		if _, duplicate := seen[item]; duplicate {
-			return
-		}
-		seen[item] = struct{}{}
-		resolutions = append(resolutions, item)
-	}
-	for _, section := range []*report.Section{r.Anthropic, r.OpenAI} {
-		if section == nil {
-			continue
-		}
-		for _, row := range section.Rows {
-			appendResolution(row.ModelTotal)
-		}
-		for _, model := range section.Models {
-			appendResolution(model)
-		}
-	}
-	if len(resolutions) == 0 {
-		return
-	}
-	fmt.Fprintln(out, "Pricing model resolutions (Reported → Pricing)")
-	for _, item := range resolutions {
-		fmt.Fprintf(out, "  %s → ", escapeModel(item.reported))
-		switch item.match.Status {
-		case report.PricingMatchMatched:
-			fmt.Fprintf(out, "%s/%s (%s)\n", escapeModel(item.match.Provider), escapeModel(item.match.Model), item.match.Method)
-		case report.PricingMatchUnknown:
-			fmt.Fprintln(out, "unknown")
-		case report.PricingMatchAmbiguous:
-			fmt.Fprintln(out, "ambiguous")
-		}
-	}
-	fmt.Fprintln(out, "A matched Pricing model does not guarantee priceability; rates and native usage must also be complete.")
-	fmt.Fprintln(out)
 }
 
 func formatUSD(amount pricing.Amount) string {

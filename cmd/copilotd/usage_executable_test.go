@@ -64,46 +64,42 @@ func TestUsageExecutableAcceptance(t *testing.T) {
 	base := []string{"usage", "--endpoint", endpoint, "--timezone", "UTC", "--since", "2026-09-01", "--until", "2026-09-02"}
 	t.Run("compact", func(t *testing.T) {
 		out := usageExec(t, binary, nil, 0, append(base, "--model", "Model")...)
-		for _, want := range []string{" Anthropic \n", " OpenAI \n", "│ Day", "│ Model(s)", "Uncached input", "8,012"} {
+		for _, want := range []string{"│ Period", "│ Model(s)", "Est. Cost ($)", "16,024", "4,000", "12,000"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("missing %q: %s", want, out)
 			}
 		}
 		assertTextExcludes(t, out, "Reasoning", `"Model"`, `├─ "`, `└─ "`, "Model totals", "Section total", "│ Range", "Persisted successful Turns observed by the Usage meter", "Optional-count coverage refers only to stored Turns")
 	})
-	t.Run("periods_surfaces_and_exact_filters", func(t *testing.T) {
+	t.Run("periods_protocols_and_exact_filters", func(t *testing.T) {
 		for _, period := range []struct{ name, start string }{{"day", "2026-09-01"}, {"week", "2026-08-31"}, {"month", "2026-09-01"}, {"year", "2026-01-01"}} {
-			for _, surface := range []string{"all", "anthropic", "openai"} {
+			for _, protocol := range []string{"all", "messages", "responses"} {
 				for _, model := range []string{"Model", " model ", "模型", "model"} {
-					t.Run(period.name+"_"+surface+"_"+model, func(t *testing.T) {
-						out := usageExec(t, binary, nil, 0, append(base, "--period", period.name, "--surface", surface, "--model", model, "--json")...)
+					t.Run(period.name+"_"+protocol+"_"+model, func(t *testing.T) {
+						out := usageExec(t, binary, nil, 0, append(base, "--period", period.name, "--protocol", protocol, "--model", model, "--json")...)
 						r := usageExecutableReport(t, out)
-						if r.Period != period.name || r.Surface != surface || r.Model == nil || *r.Model != model || len(r.Buckets) != 1 || r.Buckets[0].StartDate != period.start {
+						if r.Period != period.name || string(r.Protocol) != protocol || r.Model == nil || *r.Model != model || len(r.Buckets) != 1 || r.Buckets[0].StartDate != period.start {
 							t.Fatalf("effective selections: %+v", r)
 						}
-						for _, native := range []struct {
-							name    string
-							section *report.Section
-							input   int64
-						}{{"anthropic", r.Anthropic, 12}, {"openai", r.OpenAI, 8012}} {
-							if surface != "all" && surface != native.name {
-								if native.section != nil {
-									t.Fatal("unselected section")
+						if model == "model" {
+							if r.Total.Turns != 0 || len(r.Rows) != 0 {
+								t.Fatal("filter lost case sensitivity")
+							}
+							return
+						}
+						if len(r.Rows) != 1 || r.Rows[0].Model != model {
+							t.Fatal(r.Rows)
+						}
+						for p, input := range map[usage.Protocol]int64{"messages": 12, "responses": 8012} {
+							n := r.Total.ByProtocol[p]
+							if protocol != "all" && protocol != string(p) {
+								if n != nil {
+									t.Fatalf("unselected %s", p)
 								}
-								continue
+							} else if n == nil || n.Turns != 1 || *n.Usage["input_tokens"].Sum != input {
+								t.Fatalf("%s: %+v", p, n)
 							}
-							if native.section == nil {
-								t.Fatal("missing selected section")
-							}
-							if model == "model" {
-								if native.section.Total.Turns != 0 || len(native.section.Rows) != 0 {
-									t.Fatal("filter lost case sensitivity")
-								}
-								continue
-							}
-							if native.section.Total.Turns != 1 || len(native.section.Rows) != 1 || native.section.Rows[0].Model != model || *native.section.Total.Usage["input_tokens"].Sum != native.input {
-								t.Fatalf("native section: %+v", native.section)
-							}
+
 						}
 					})
 				}
@@ -111,7 +107,7 @@ func TestUsageExecutableAcceptance(t *testing.T) {
 		}
 	})
 	t.Run("stored_turn_coverage", func(t *testing.T) {
-		out := usageExec(t, binary, nil, 0, append(base, "--model", "partial", "--surface", "openai")...)
+		out := usageExec(t, binary, nil, 0, append(base, "--model", "partial", "--protocol", "responses")...)
 		for _, want := range []string{"0*", "1/2 stored Turns", "—"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("missing %q: %s", want, out)
@@ -155,19 +151,19 @@ func TestUsageExecutableAcceptance(t *testing.T) {
 		for {
 			out := usageExec(t, binary, nil, 0, "usage", "--endpoint", h.baseURL, "--timezone", "UTC", "--since", before.Format(time.DateOnly), "--until", time.Now().UTC().AddDate(0, 0, 1).Format(time.DateOnly), "--json")
 			r := usageExecutableReport(t, out)
-			if r.Anthropic.Total.Turns == 1 && r.OpenAI.Total.Turns == 1 {
-				openAI := r.OpenAI.Total
-				if *r.Anthropic.Total.Usage["input_tokens"].Sum != 12 || r.OpenAI.Rows[0].Model != "gpt-5.6-sol" ||
+			if r.Total.Turns == 2 && len(r.Total.ByProtocol) == 2 {
+				openAI := r.Total.ByProtocol["responses"]
+				if *r.Total.ByProtocol["messages"].Usage["input_tokens"].Sum != 12 || r.Rows[0].Model != "gpt-5.6-sol" ||
 					*openAI.Usage["input_tokens"].Sum != 12 || *openAI.Usage["output_tokens"].Sum != 6 ||
 					*openAI.Usage["cached_tokens"].Sum != 0 || *openAI.Usage["cache_write_tokens"].Sum != 0 ||
 					*openAI.Usage["reasoning_tokens"].Sum != 0 || *openAI.Usage["total_tokens"].Sum != 18 {
-					t.Fatalf("recorded native counts/identity changed: %+v", r.OpenAI)
+					t.Fatalf("recorded native counts/identity changed: %+v", r.Total)
 				}
 				var priced usageCostExecutableWire
 				if err := json.Unmarshal([]byte(out), &priced); err != nil {
 					t.Fatal(err)
 				}
-				cost := priced.OpenAI.Total.Cost
+				cost := priced.Total.Cost
 				if cost.Amount == nil || *cost.Amount != "0.000168" || cost.PricedTurns != "1" {
 					t.Fatalf("recorded 12-token context did not use synthetic gpt-5.6-sol base rates: %+v", cost)
 				}
@@ -207,7 +203,7 @@ func TestUsageExecutableAcceptance(t *testing.T) {
 					until = bounds[1]
 				}
 			}
-			if r.Since != since || r.Until != until || r.Period != "day" || r.Surface != "all" || r.Model != nil {
+			if r.Since != since || r.Until != until || r.Period != "day" || r.Protocol != "all" || r.Model != nil {
 				t.Fatalf("defaults: %+v", r)
 			}
 		}
@@ -227,7 +223,7 @@ func TestUsageExecutableAcceptance(t *testing.T) {
 		} {
 			args := append([]string{"usage", "--endpoint", endpoint, "--config", file, "--since", "2026-09-01", "--until", "2026-09-02", "--json"}, tc.flags...)
 			r := usageExecutableReport(t, usageExec(t, binary, tc.env, 0, args...))
-			if r.Timezone != tc.zone || r.Model == nil || *r.Model != "Model" || r.OpenAI.Total.Turns != 1 {
+			if r.Timezone != tc.zone || r.Model == nil || *r.Model != "Model" || r.Total.Turns != 2 {
 				t.Fatalf("config: %+v", r)
 			}
 		}
@@ -369,12 +365,12 @@ func TestUsageExecutableAcceptance(t *testing.T) {
 		var calls atomic.Int32
 		edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
-			if r.URL.Path != "/prefix/usage/v1/report" || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			if r.URL.Path != "/prefix/usage/v2/report" || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
 				t.Error("prefix or credential contract")
 				w.WriteHeader(400)
 				return
 			}
-			r.URL.Path = "/usage/v1/report"
+			r.URL.Path = "/usage/v2/report"
 			proxy.ServeHTTP(w, r)
 		}))
 		defer edge.Close()
@@ -444,7 +440,7 @@ func TestUsageExecutableAcceptance(t *testing.T) {
 	})
 	t.Run("disabled_empty_unreachable_protocol_and_output", func(t *testing.T) {
 		empty := usageExec(t, binary, nil, 0, append(base, "--model", "absent")...)
-		if strings.Count(empty, "No stored Turns in the selected range.") != 2 {
+		if strings.Count(empty, "No stored Turns in the selected range.") != 1 {
 			t.Fatal(empty)
 		}
 		missing := filepath.Join(t.TempDir(), "never-created", "usage.db")
@@ -586,7 +582,7 @@ func TestUsageCostExecutableAcceptance(t *testing.T) {
 		usage.Turn{At: at, Model: "shared", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: million, OutputTokens: million, CachedTokens: &zero, CacheWriteTokens: &zero}},
 		usage.Turn{At: at, Model: "unknown", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: million, OutputTokens: million, CachedTokens: &zero, CacheWriteTokens: &zero}},
 		usage.Turn{At: at, Model: "claude-tiered", Transport: usage.TransportBuffered, Usage: usage.AnthropicUsage{InputTokens: million, OutputTokens: million, CacheCreationInputTokens: &million, CacheReadInputTokens: &million, Ephemeral5mInputTokens: usageInt64(400_000), Ephemeral1hInputTokens: usageInt64(600_000)}},
-		// Surface does not select the benchmark provider: this Anthropic-native Turn
+		// Protocol does not select the benchmark provider: this Messages Turn
 		// intentionally resolves the OpenAI original-provider identity.
 		usage.Turn{At: at, Model: "gpt-tiered", Transport: usage.TransportBuffered, Usage: usage.AnthropicUsage{InputTokens: million, OutputTokens: million, CacheCreationInputTokens: &million, CacheReadInputTokens: &million}},
 	)
@@ -602,28 +598,29 @@ func TestUsageCostExecutableAcceptance(t *testing.T) {
 	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseRefresh) }) })
 	awaitCachedValue(t, h.baseURL, "usage_prices", "fetched", usagePricingVersion(usageCostArtifactFirst))
 
-	query := report.Query{Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-02", Surface: "all"}
+	query := report.Query{Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-02", Protocol: "all"}
 	waitForUsageTurns(t, h.baseURL, query, 2, 5)
-	argsFor := func(surface string) []string {
-		return []string{"usage", "--endpoint", h.baseURL, "--timezone", "UTC", "--since", "2026-09-01", "--until", "2026-09-02", "--surface", surface, "--json"}
+	argsFor := func(protocol string) []string {
+		return []string{"usage", "--endpoint", h.baseURL, "--timezone", "UTC", "--since", "2026-09-01", "--until", "2026-09-02", "--protocol", protocol, "--json"}
 	}
 	args := argsFor("all")
 	first := decodeUsageCostExecutable(t, usageExec(t, binary, nil, 0, args...))
 	if first.Pricing.Version != usagePricingVersion(usageCostArtifactFirst) {
 		t.Fatalf("first pricing revision = %q, want the accepted first artifact", first.Pricing.Version)
 	}
-	assertUsageCostRevision(t, first, "34", "3", "17", "rematch", "exact", "37.0001", "34")
-	openAIOnly := decodeUsageCostExecutable(t, usageExec(t, binary, nil, 0, argsFor("openai")...))
-	if len(openAIOnly.OpenAI.Rows) != 5 || len(openAIOnly.Anthropic.Rows) != 0 || openAIOnly.OpenAI.Total.Cost.Amount == nil || *openAIOnly.OpenAI.Total.Cost.Amount != "37.0001" {
-		t.Fatalf("OpenAI-only actual executable history = %+v", openAIOnly)
+	initial := usageCostRevision{tiered: "51", rematch: "3", claude: "17", rematchModel: "rematch", rematchMethod: "exact", total: "71.0001"}
+	assertUsageCostRevision(t, first, initial)
+	responsesOnly := decodeUsageCostExecutable(t, usageExec(t, binary, nil, 0, argsFor("responses")...))
+	if len(responsesOnly.Rows) != 5 || responsesOnly.Total.Cost.Amount == nil || *responsesOnly.Total.Cost.Amount != "37.0001" {
+		t.Fatalf("Responses-only actual executable history = %+v", responsesOnly)
 	}
-	anthropicOnly := decodeUsageCostExecutable(t, usageExec(t, binary, nil, 0, argsFor("anthropic")...))
-	if len(anthropicOnly.Anthropic.Rows) != 2 || len(anthropicOnly.OpenAI.Rows) != 0 || anthropicOnly.Anthropic.Total.Cost.Amount == nil || *anthropicOnly.Anthropic.Total.Cost.Amount != "34" {
-		t.Fatalf("Anthropic-only actual executable history = %+v", anthropicOnly)
+	messagesOnly := decodeUsageCostExecutable(t, usageExec(t, binary, nil, 0, argsFor("messages")...))
+	if len(messagesOnly.Rows) != 2 || messagesOnly.Total.Cost.Amount == nil || *messagesOnly.Total.Cost.Amount != "34" {
+		t.Fatalf("Messages-only actual executable history = %+v", messagesOnly)
 	}
 
 	text := usageExec(t, binary, nil, 0, "usage", "--endpoint", h.baseURL, "--timezone", "UTC", "--since", "2026-09-01", "--until", "2026-09-02", "--details")
-	for _, want := range []string{"Est. Cost ($)", "$37.000*", "$34.000", "Pricing snapshot: sha256:", "Pricing model resolutions (Reported → Pricing)", "gpt-tiered → openai/gpt-tiered (exact)", "gpt-tiered-fast → openai/gpt-tiered (suffix)", "shared → ambiguous", "unknown → unknown"} {
+	for _, want := range []string{"Est. Cost ($)", "$71.000*", "$51.000", "Pricing snapshot: sha256:", "Pricing model resolutions (Reported → Pricing)", "gpt-tiered → openai/gpt-tiered (exact)", "gpt-tiered-fast → openai/gpt-tiered (suffix)", "shared → ambiguous", "unknown → unknown"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("actual executable text missing %q: %s", want, text)
 		}
@@ -654,15 +651,15 @@ func TestUsageCostExecutableAcceptance(t *testing.T) {
 	// A report never joins the held fetch and stays entirely on the previously
 	// captured revision; it adds no pricing-edge request.
 	during := decodeUsageCostExecutable(t, usageExec(t, binary, nil, 0, args...))
-	assertUsageCostRevision(t, during, "34", "3", "17", "rematch", "exact", "37.0001", "34")
+	assertUsageCostRevision(t, during, initial)
 	if got := priceCalls.Load(); got != heldCalls {
 		t.Fatalf("reports during the held refresh made %d pricing-edge requests, want 0", got-heldCalls)
 	}
 	releaseOnce.Do(func() { close(releaseRefresh) })
 	awaitCachedValue(t, h.baseURL, "usage_prices", "fetched", usagePricingVersion(usageCostArtifactSecond))
 	second := decodeUsageCostExecutable(t, usageExec(t, binary, nil, 0, args...))
-	assertUsageCostRevision(t, second, "102", "10", "34", "rematch-20260901", "dated", "112.0001", "68")
-	if first.Pricing.Version == second.Pricing.Version || first.OpenAI.Total.Turns != second.OpenAI.Total.Turns || first.Anthropic.Total.Turns != second.Anthropic.Total.Turns {
+	assertUsageCostRevision(t, second, usageCostRevision{tiered: "136", rematch: "10", claude: "34", rematchModel: "rematch-20260901", rematchMethod: "dated", total: "180.0001"})
+	if first.Pricing.Version == second.Pricing.Version || first.Total.Turns != second.Total.Turns {
 		t.Fatalf("repricing did not change only the captured tariff/match revision: first=%+v second=%+v", first, second)
 	}
 	t.Log("local synthetic models.dev edge -> periodic refresh held at the edge -> production reporter/HTTP -> actual CLI; per-Turn context tiers, aggregate cache-write, original-provider, unknown/ambiguous, report-time no-network and price/identity repricing verified without new database writes")
@@ -674,11 +671,7 @@ type usageCostExecutableWire struct {
 		Source      string     `json:"source"`
 		LastSuccess *time.Time `json:"last_success"`
 	} `json:"pricing"`
-	Anthropic usageCostExecutableSection `json:"anthropic"`
-	OpenAI    usageCostExecutableSection `json:"openai"`
-}
 
-type usageCostExecutableSection struct {
 	Rows  []usageCostExecutableRow `json:"rows"`
 	Total struct {
 		Turns string   `json:"turns"`
@@ -723,36 +716,41 @@ func decodeUsageCostExecutable(t *testing.T, output string) usageCostExecutableW
 	return wire
 }
 
-func assertUsageCostRevision(t *testing.T, wire usageCostExecutableWire, tiered, rematch, anthropicTiered, rematchModel, rematchMethod, openAITotal, anthropicTotal string) {
+type usageCostRevision struct {
+	tiered, rematch, claude, total string
+	rematchModel, rematchMethod    string
+}
+
+func assertUsageCostRevision(t *testing.T, wire usageCostExecutableWire, revision usageCostRevision) {
 	t.Helper()
-	openAI := usageCostRowsByModel(wire.OpenAI.Rows)
-	anthropic := usageCostRowsByModel(wire.Anthropic.Rows)
-	for model, want := range map[string]string{"gpt-tiered": tiered, "gpt-tiered-fast": "0.0001", "rematch": rematch} {
-		row, ok := openAI[model]
-		if !ok || row.Cost.Amount == nil || *row.Cost.Amount != want || row.Cost.PricedTurns != "1" || row.PricingMatch.Status != "matched" || row.PricingMatch.Provider != "openai" {
+	rows := usageCostRowsByModel(wire.Rows)
+	for model, want := range map[string]string{"gpt-tiered": revision.tiered, "gpt-tiered-fast": "0.0001", "rematch": revision.rematch} {
+		row, ok := rows[model]
+		priced := "1"
+		if model == "gpt-tiered" {
+			priced = "2"
+		}
+		if !ok || row.Cost.Amount == nil || *row.Cost.Amount != want || row.Cost.PricedTurns != priced || row.PricingMatch.Status != "matched" || row.PricingMatch.Provider != "openai" {
 			t.Fatalf("OpenAI %s revision row = %+v", model, row)
 		}
 	}
-	if row := openAI["gpt-tiered-fast"]; row.PricingMatch.Model != "gpt-tiered" || row.PricingMatch.Method != "suffix" {
+	if row := rows["gpt-tiered-fast"]; row.PricingMatch.Model != "gpt-tiered" || row.PricingMatch.Method != "suffix" {
 		t.Fatalf("short-context resolution = %+v, want gpt-tiered/suffix", row.PricingMatch)
 	}
-	if row := openAI["rematch"]; row.PricingMatch.Model != rematchModel || row.PricingMatch.Method != rematchMethod {
-		t.Fatalf("rematch resolution = %+v, want %s/%s", row.PricingMatch, rematchModel, rematchMethod)
+	if row := rows["rematch"]; row.PricingMatch.Model != revision.rematchModel || row.PricingMatch.Method != revision.rematchMethod {
+		t.Fatalf("rematch resolution = %+v, want %s/%s", row.PricingMatch, revision.rematchModel, revision.rematchMethod)
 	}
-	if row := openAI["shared"]; row.Cost.Amount != nil || row.Cost.Unpriced.AmbiguousModel != "1" || row.PricingMatch.Status != "ambiguous" {
+	if row := rows["shared"]; row.Cost.Amount != nil || row.Cost.Unpriced.AmbiguousModel != "1" || row.PricingMatch.Status != "ambiguous" {
 		t.Fatalf("ambiguous row = %+v", row)
 	}
-	if row := openAI["unknown"]; row.Cost.Amount != nil || row.Cost.Unpriced.UnknownModel != "1" || row.PricingMatch.Status != "unknown" {
+	if row := rows["unknown"]; row.Cost.Amount != nil || row.Cost.Unpriced.UnknownModel != "1" || row.PricingMatch.Status != "unknown" {
 		t.Fatalf("unknown row = %+v", row)
 	}
-	for model, provider := range map[string]string{"claude-tiered": "anthropic", "gpt-tiered": "openai"} {
-		row, ok := anthropic[model]
-		if !ok || row.Cost.Amount == nil || *row.Cost.Amount != anthropicTiered || row.PricingMatch.Provider != provider || row.PricingMatch.Status != "matched" {
-			t.Fatalf("Anthropic %s original-provider row = %+v", model, row)
-		}
+	if row := rows["claude-tiered"]; row.Cost.Amount == nil || *row.Cost.Amount != revision.claude || row.PricingMatch.Provider != "anthropic" || row.PricingMatch.Status != "matched" {
+		t.Fatalf("Claude original-provider row: %+v", row)
 	}
-	if wire.OpenAI.Total.Cost.Amount == nil || *wire.OpenAI.Total.Cost.Amount != openAITotal || wire.OpenAI.Total.Cost.PricedTurns != "3" || wire.OpenAI.Total.Turns != "5" || wire.Anthropic.Total.Cost.Amount == nil || *wire.Anthropic.Total.Cost.Amount != anthropicTotal || wire.Anthropic.Total.Cost.PricedTurns != "2" || wire.Anthropic.Total.Turns != "2" {
-		t.Fatalf("combined section totals = OpenAI %+v Anthropic %+v", wire.OpenAI.Total, wire.Anthropic.Total)
+	if len(wire.Rows) != 6 || wire.Total.Cost.Amount == nil || *wire.Total.Cost.Amount != revision.total || wire.Total.Cost.PricedTurns != "5" || wire.Total.Turns != "7" {
+		t.Fatalf("combined totals: %+v", wire.Total)
 	}
 }
 
@@ -766,20 +764,17 @@ func usageCostRowsByModel(rows []usageCostExecutableRow) map[string]usageCostExe
 
 func usageInt64(value int64) *int64 { return &value }
 
-func waitForUsageTurns(t *testing.T, endpoint string, query report.Query, anthropic, openAI int64) {
+func waitForUsageTurns(t *testing.T, endpoint string, query report.Query, messages, responses int64) {
 	t.Helper()
 	waitForUsageReport(t, endpoint, query, func(got report.Report) bool {
-		return got.Anthropic != nil && got.OpenAI != nil && got.Anthropic.Total.Turns == anthropic && got.OpenAI.Total.Turns == openAI
+		return got.Total.ByProtocol["messages"] != nil && got.Total.ByProtocol["responses"] != nil && got.Total.ByProtocol["messages"].Turns == messages && got.Total.ByProtocol["responses"].Turns == responses
 	})
 }
 
 // hasMeterControl reports whether the Responses Turn sent after the
 // unmetered requests is visible.
 func hasMeterControl(r report.Report) bool {
-	if r.OpenAI == nil {
-		return false
-	}
-	for _, model := range r.OpenAI.Models {
+	for _, model := range r.Models {
 		if model.Model == "meter-control" {
 			return true
 		}
@@ -795,12 +790,12 @@ func waitForUsageReport(t *testing.T, endpoint string, query report.Query, ready
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		result, queryErr := client.Query(context.Background(), query)
-		if queryErr == nil && ready(result.Report) {
-			return result.Report
+		result, _, queryErr := client.FetchReport(context.Background(), query)
+		if queryErr == nil && ready(result) {
+			return result
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("synthetic history did not become visible: result=%+v err=%v", result.Report, queryErr)
+			t.Fatalf("synthetic history did not become visible: result=%+v err=%v", result, queryErr)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -896,18 +891,24 @@ func TestUsageExecutableReadsGenericRecovery(t *testing.T) {
 	}
 }
 
-func usageExecutableReport(t *testing.T, output string) report.Report {
+type usageWireReport struct {
+	report.Report
+	Rows  []report.ModelAggregate
+	Total report.Aggregate
+}
+
+func usageExecutableReport(t *testing.T, output string) usageWireReport {
 	t.Helper()
-	var r report.Report
+	var r usageWireReport
 	if err := json.Unmarshal([]byte(output), &r); err != nil {
 		t.Fatal(err)
 	}
-	if r.SchemaVersion != 1 || r.Collection != "best_effort" || r.Scope != "configured_database" || r.GeneratedAt.IsZero() || !strings.HasSuffix(output, "\n") {
+	if r.SchemaVersion != 2 || r.Collection != "best_effort" || r.Scope != "configured_database" || r.GeneratedAt.IsZero() || !strings.HasSuffix(output, "\n") {
 		t.Fatalf("report metadata: %+v", r)
 	}
 	// Independent wire check: integers must actually be strings, not merely
 	// values recoverable by a permissive numeric decoder.
-	if !strings.Contains(output, `"reported_turns":"`) || !strings.Contains(output, `"turns":"`) {
+	if !strings.Contains(output, `"covered_turns":"`) || !strings.Contains(output, `"turns":"`) {
 		t.Fatal("counts are not exact decimal strings")
 	}
 	return r

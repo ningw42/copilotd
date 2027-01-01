@@ -80,8 +80,8 @@ func MountWebSocket(ep endpoint.WSForward, handler http.Handler, drainer WebSock
 // variant. The report is not an Endpoint: it bypasses auth and readiness but
 // keeps ordinary, non-probe access classification.
 func MountReport(handler http.Handler) Mount {
-	// Both versions must share the handler's admission budget.
-	paths := []string{reporthttp.Path, reporthttp.PathV2}
+	// Keep the retired path reachable so older clients get upgrade guidance.
+	paths := []string{reporthttp.PathV1, reporthttp.PathV2}
 	requireHandler(handler, paths)
 	mount := Mount{handler: handler}
 	for _, path := range paths {

@@ -26,7 +26,7 @@ func TestQueryUsesLiteralConfiguredPathPunctuation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.OpenAI.Total.Turns != 1 || *result.OpenAI.Total.Usage["input_tokens"].Sum != 19 {
+	if result.Total.Turns != 1 || *result.Total.Usage.Input.Sum != 19 {
 		t.Fatalf("literal path selected wrong database: %+v", result)
 	}
 }

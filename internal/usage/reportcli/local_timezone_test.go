@@ -6,9 +6,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,44 +13,28 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/report"
-	"github.com/ningw42/copilotd/internal/usage/reporthttp"
 	"github.com/ningw42/copilotd/internal/usage/reporttest"
-	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
-// A real store and adapter keep discovery assertions at Run's HTTP/output seam.
-func localTimezoneCommand(t *testing.T) (*reporthttp.Client, Options, *[]string) {
+type timezoneClient struct {
+	reporter  *report.Reporter
+	requested []string
+}
+
+func (c *timezoneClient) FetchReport(ctx context.Context, q report.Query) (report.Report, []byte, error) {
+	c.requested = append(c.requested, q.Timezone)
+	r, err := c.reporter.Query(ctx, q)
+	return r, nil, err
+}
+
+func localTimezoneCommand(t *testing.T) (Client, Options, *[]string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "private", "usage.db")
-	store, err := sqlitestore.Open(path, logging.ForComponent(slog.New(slog.NewTextHandler(io.Discard, nil)), "internal/usage/sqlitestore"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	at, _ := time.Parse(time.RFC3339, "2026-08-31T23:30:00Z")
-	store.Record(usage.Turn{At: at, Model: "boundary", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 17, OutputTokens: 3}})
-	if result := store.Close(context.Background()); !result.DriverCleanupCompleted || result.FinalFlushLosses != 0 {
-		t.Fatalf("fixture: %+v", result)
-	}
-	var requested []string
-	handler := reporthttp.Handler(report.New(sqlitestore.NewReader(path), reporttest.EmptyPrices(t)).Query)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requested = append(requested, r.URL.Query().Get("timezone"))
-		for _, key := range []string{"Authorization", "X-Api-Key", "Cookie"} {
-			if r.Header.Get(key) != "" {
-				t.Errorf("unexpected %s", key)
-			}
-		}
-		handler.ServeHTTP(w, r)
-	}))
-	t.Cleanup(server.Close)
-	client, err := reporthttp.NewClient(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return client, Options{Endpoint: server.URL, Query: report.Query{Surface: "openai", Since: "2026-09-01", Until: "2026-09-02"}, Timeout: 5 * time.Second}, &requested
+	history := reporttest.History(usage.Turn{At: at, Model: "boundary", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 17, OutputTokens: 3}})
+	client := &timezoneClient{reporter: report.New(history, reporttest.EmptyPrices(t))}
+	return client, Options{Query: report.Query{Protocol: "responses", Since: "2026-09-01", Until: "2026-09-02"}, Timeout: 5 * time.Second}, &client.requested
 }
 
 type timezoneFiles struct {

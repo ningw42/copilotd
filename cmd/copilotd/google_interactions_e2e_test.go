@@ -412,8 +412,8 @@ func TestGoogleInteractionsUnmetered(t *testing.T) {
 		}
 	}
 	// Wait for the later control Turn, not a transient empty report.
-	got := waitForUsageReport(t, base, report.Query{Surface: "all", Timezone: "UTC"}, hasMeterControl)
-	if got.OpenAI.Total.Turns != 1 || got.Anthropic == nil || got.Anthropic.Total.Turns != 0 {
+	got := waitForUsageReport(t, base, report.Query{Protocol: "all", Timezone: "UTC"}, hasMeterControl)
+	if got.Total.Turns != 1 || got.Total.ByProtocol["messages"] != nil {
 		t.Errorf("expected only the control Turn, got %+v", got)
 	}
 }

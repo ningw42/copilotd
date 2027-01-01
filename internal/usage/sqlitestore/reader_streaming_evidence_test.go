@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/report"
 	"github.com/ningw42/copilotd/internal/usage/reporthttp"
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
@@ -61,7 +62,7 @@ func BenchmarkHistoryReaderScan100k(b *testing.B) {
 func TestQueryIndexedStreamingNativeEvidence(t *testing.T) {
 	path := streamingHistory(t)
 	q := selection()
-	q.Surface = "all"
+	q.Protocol = "all"
 	started := time.Now()
 	scan100k(t, sqlitestore.NewReader(path))
 	elapsedScan := time.Since(started)
@@ -72,21 +73,27 @@ func TestQueryIndexedStreamingNativeEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []struct {
-		section *report.Section
-		input   int64
-	}{{got.Anthropic, 600000}, {got.OpenAI, 400600000}} {
-		if want.section == nil || len(want.section.Rows) != 1 || len(want.section.Models) != 1 {
-			t.Fatalf("native section: %+v", want.section)
+	if len(got.Rows) != 1 || len(got.Models) != 1 {
+		t.Fatalf("expected one group: %+v", got)
+	}
+	for _, a := range []report.Aggregate{got.Rows[0].Aggregate, got.Models[0].Aggregate, got.Total, *got.Buckets[0].Total} {
+		if a.Turns != 100000 || *a.Usage.Input.Sum != 801200000 {
+			t.Fatal(a)
 		}
-		for _, total := range []report.Total{want.section.Rows[0].Total, want.section.Models[0].Total, want.section.Total} {
-			if total.Turns != 50000 || *total.Usage["input_tokens"].Sum != want.input || *total.Usage["output_tokens"].Sum != 450000 || total.Usage["input_tokens"].ReportedTurns != 50000 {
-				t.Fatalf("native streamed totals: %+v", total)
-			}
-		}
+		assertNativeCounts(t, a, 50000, 450000, map[usage.Protocol]int64{"messages": 600000, "responses": 400600000})
 	}
 	// Observation, not a portable wall-clock performance guarantee. The fixed
 	// HTTP work budget is exercised separately; slower native/race runs still
 	// provide a useful measurement of the timestamp-indexed reader.
-	t.Logf("100000 committed Turns, 2 native groups, no summaries/caches: Query=%s; Anthropic input=600000, OpenAI input=400600000, each output=450000", elapsed)
+	t.Logf("100000 committed Turns, 1 model group, no summaries/caches: Query=%s; Messages input=600000, Responses input=400600000, each output=450000", elapsed)
+}
+
+func assertNativeCounts(t *testing.T, a report.Aggregate, turns, output int64, inputs map[usage.Protocol]int64) {
+	t.Helper()
+	for protocol, input := range inputs {
+		n := a.ByProtocol[protocol]
+		if n == nil || n.Turns != turns || *n.Usage["input_tokens"].Sum != input || n.Usage["input_tokens"].CoveredTurns != turns || *n.Usage["output_tokens"].Sum != output {
+			t.Fatalf("%s native totals: %+v", protocol, n)
+		}
+	}
 }

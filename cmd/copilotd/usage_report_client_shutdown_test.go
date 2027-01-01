@@ -57,7 +57,7 @@ func TestUsageReportClientTeardownClosesAnUnusedDialBeforeGracefulStop(t *testin
 			return nil, ctx.Err()
 		}
 	}
-	url := h.baseURL + reporthttp.Path + largeReportQuery
+	url := h.baseURL + reporthttp.PathV2 + largeReportQuery
 	first, err := client.Get(url)
 	if err != nil {
 		t.Fatal(err)

@@ -14,7 +14,7 @@ type UsageConfig struct {
 	Since    string
 	Until    string
 	Timezone *string
-	Surface  string
+	Protocol string
 	Model    *string
 	Details  bool
 	JSON     bool
@@ -34,9 +34,9 @@ func RegisterUsage(fs *ff.FlagSet) *UsageFlags {
 		stringField("since", "", func(c *UsageConfig) *string { return &c.Since }, nil, "inclusive YYYY-MM-DD (omitted: current month's first day in requested zone)"),
 		stringField("until", "", func(c *UsageConfig) *string { return &c.Until }, nil, "exclusive YYYY-MM-DD (omitted: next month's first day in requested zone)"),
 		optionalStringField("timezone", func(c *UsageConfig) **string { return &c.Timezone }, "named Area/City or UTC (omitted: terminal-local Unix or representative Windows CLDR mapping; exact territory then 001; dynamic-timezone API failure, empty/custom/unmapped key, disabled DST, missing default, or unloadable mapping requires explicit)"),
-		stringField("surface", "all", func(c *UsageConfig) *string { return &c.Surface }, oneOf([]string{"all", "anthropic", "openai"}), "native Surface selection: all, anthropic, openai"),
+		stringField("protocol", "all", func(c *UsageConfig) *string { return &c.Protocol }, oneOf([]string{"all", "messages", "responses"}), "Protocol selection: all, messages, responses"),
 		optionalStringField("model", func(c *UsageConfig) **string { return &c.Model }, "exact non-empty UTF-8 Reported model (case/whitespace preserved; no aliases)"),
-		boolField("details", false, func(c *UsageConfig) *bool { return &c.Details }, "secondary native tables and Pricing-model resolutions"),
+		boolField("details", false, func(c *UsageConfig) *bool { return &c.Details }, "Protocol and Transport mix, native counts and Pricing model resolutions"),
 		boolField("json", false, func(c *UsageConfig) *bool { return &c.JSON }, "original validated JSON plus newline (complete report; unaffected by --details)"),
 		durationField("timeout", 15*time.Second, inSeconds, func(c *UsageConfig) *time.Duration { return &c.Timeout }, positive, "overall HTTP request/read timeout"),
 		path,

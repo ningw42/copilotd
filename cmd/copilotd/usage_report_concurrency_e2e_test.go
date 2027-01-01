@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/report"
 	"github.com/ningw42/copilotd/internal/usage/reporthttp"
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
@@ -137,16 +138,14 @@ func TestUsageReportsOverlapNativeInferenceAndAnotherCommittedWriter(t *testing.
 	writeOverlap, inferenceOverlap := false, false
 	for range 32 {
 		beforeWrites, beforeInference := commits.Load(), completions.Load()
-		result, err := client.Query(context.Background(), q)
+		result, _, err := client.FetchReport(context.Background(), q)
 		if err != nil {
 			t.Fatal(err)
 		}
 		writeOverlap = writeOverlap || commits.Load() > beforeWrites
 		inferenceOverlap = inferenceOverlap || completions.Load() > beforeInference
-		a, o := result.Report.Anthropic, result.Report.OpenAI
-		assertReportCoherent(t, a)
-		assertReportCoherent(t, o)
-		av, ov := modelInput(t, a, "other-writer"), modelInput(t, o, "other-writer")
+		assertReportCoherent(t, result)
+		av, ov := modelInput(t, result, "other-writer", "messages"), modelInput(t, result, "other-writer", "responses")
 		if !(av == 12 && ov == 8012 || av == 24 && ov == 16024) {
 			t.Fatalf("impossible two-Protocol commit: Anthropic=%d OpenAI=%d", av, ov)
 		}
@@ -177,34 +176,33 @@ func TestUsageReportsOverlapNativeInferenceAndAnotherCommittedWriter(t *testing.
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		result, err := client.Query(context.Background(), q)
+		result, _, err := client.FetchReport(context.Background(), q)
 		if err != nil {
 			t.Fatal(err)
 		}
-		a, o := result.Report.Anthropic, result.Report.OpenAI
-		if a.Total.Turns == 65 && o.Total.Turns == 66 {
-			assertReportCoherent(t, a)
-			assertReportCoherent(t, o)
+		a, o := result.Total.ByProtocol["messages"], result.Total.ByProtocol["responses"]
+		if a.Turns == 65 && o.Turns == 66 {
+			assertReportCoherent(t, result)
 			for _, want := range []struct {
-				section              *report.Section
+				native               *report.NativeTotal
 				input, output, cache int64
 			}{{a, 780, 585, 384000}, {o, 528792, 594, 390000}} {
-				if *want.section.Total.Usage["input_tokens"].Sum != want.input || *want.section.Total.Usage["output_tokens"].Sum != want.output {
-					t.Fatalf("native total: %+v", want.section.Total)
+				if *want.native.Usage["input_tokens"].Sum != want.input || *want.native.Usage["output_tokens"].Sum != want.output {
+					t.Fatalf("native total: %+v", want.native)
 				}
 				metric := "cached_tokens"
-				if want.section == a {
+				if want.native == a {
 					metric = "cache_read_input_tokens"
 				}
-				if *want.section.Total.Usage[metric].Sum != want.cache || want.section.Total.Usage[metric].ReportedTurns != want.section.Total.Turns-1 {
-					t.Fatalf("native optional coverage: %+v", want.section.Total)
+				if *want.native.Usage[metric].Sum != want.cache || want.native.Usage[metric].CoveredTurns != want.native.Turns-1 {
+					t.Fatalf("native optional coverage: %+v", want.native)
 				}
 			}
 			break
 		}
 		select {
 		case <-deadline:
-			t.Fatalf("normal writer persistence not observed: Anthropic=%d OpenAI=%d", a.Total.Turns, o.Total.Turns)
+			t.Fatalf("normal writer persistence not observed: Anthropic=%d OpenAI=%d", a.Turns, o.Turns)
 		case <-ticker.C:
 		}
 	}
@@ -225,36 +223,35 @@ func TestUsageReportsOverlapNativeInferenceAndAnotherCommittedWriter(t *testing.
 	t.Logf("128 native SSE completions, one WebSocket Turn, %d other-writer commits; real writes and inference completed during HTTP reports", commits.Load())
 }
 
-func modelInput(t *testing.T, section *report.Section, model string) int64 {
+func modelInput(t *testing.T, r report.Report, model string, protocol usage.Protocol) int64 {
 	t.Helper()
-	for _, total := range section.Models {
+	for _, total := range r.Models {
 		if total.Model == model {
-			return *total.Usage["input_tokens"].Sum
+			return *total.ByProtocol[protocol].Usage["input_tokens"].Sum
 		}
 	}
 	t.Fatalf("missing model %q", model)
 	return 0
 }
 
-func assertReportCoherent(t *testing.T, section *report.Section) {
+func assertReportCoherent(t *testing.T, r report.Report) {
 	t.Helper()
-	if section == nil {
-		t.Fatal("missing selected section")
-	}
 	// Independent conservation checks supplement literal native fixture totals.
 	// These are not the production aggregation algorithm or a client recalculation.
 	var turns, input, output int64
-	for _, model := range section.Models {
+	for _, model := range r.Models {
 		turns += model.Turns
-		input += *model.Usage["input_tokens"].Sum
-		output += *model.Usage["output_tokens"].Sum
-		var rows []report.Row
-		for _, row := range section.Rows {
+		if model.Usage.Input.Sum != nil {
+			input += *model.Usage.Input.Sum
+		}
+		output += *model.Usage.Output.Sum
+		var rows []report.ModelRow
+		for _, row := range r.Rows {
 			if row.Model == model.Model {
 				rows = append(rows, row)
 			}
 		}
-		if len(rows) == 1 && !reflect.DeepEqual(rows[0].Total, model.Total) {
+		if len(rows) == 1 && !reflect.DeepEqual(rows[0].Aggregate, model.Aggregate) {
 			t.Fatal("single-bucket row and model totals disagree")
 		}
 		var rowTurns int64
@@ -265,7 +262,7 @@ func assertReportCoherent(t *testing.T, section *report.Section) {
 			t.Fatal("row/model Turn counts disagree")
 		}
 	}
-	if section.Total.Turns != turns || *section.Total.Usage["input_tokens"].Sum != input || *section.Total.Usage["output_tokens"].Sum != output || section.Total.Usage["input_tokens"].ReportedTurns != turns || section.Total.Usage["output_tokens"].ReportedTurns != turns {
-		t.Fatalf("incoherent native section: %+v", section.Total)
+	if r.Total.Turns != turns || *r.Total.Usage.Input.Sum != input || *r.Total.Usage.Output.Sum != output || r.Total.Usage.Output.CoveredTurns != turns {
+		t.Fatalf("incoherent native section: %+v", r.Total)
 	}
 }

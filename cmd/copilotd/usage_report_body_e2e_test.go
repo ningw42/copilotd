@@ -58,7 +58,7 @@ func TestUsageReportDeadlinesDoNotLeakIntoReusedInferenceConnections(t *testing.
 		if err := conn.SetDeadline(time.Now().Add(12 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := fmt.Fprintf(conn, "GET %s%s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nx", reporthttp.Path, largeReportQuery); err != nil {
+		if _, err := fmt.Fprintf(conn, "GET %s%s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nx", reporthttp.PathV2, largeReportQuery); err != nil {
 			t.Fatal(err)
 		}
 		reader := bufio.NewReader(conn)

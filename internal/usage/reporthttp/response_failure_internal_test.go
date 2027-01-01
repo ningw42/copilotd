@@ -42,7 +42,7 @@ func TestClientNon2xxSyntheticCloseFailureRetainsSafeMetadata(t *testing.T) {
 		{"long control request ID", longControlID},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := &syntheticCloseErrorBody{Reader: strings.NewReader(`{"schema_version":1,"error":{"code":"DO_NOT_DECODE","message":"BODY_SECRET"}}`)}
+			body := &syntheticCloseErrorBody{Reader: strings.NewReader(`{"schema_version":2,"error":{"code":"DO_NOT_DECODE","message":"BODY_SECRET"}}`)}
 			client, err := NewClient("http://unused.invalid")
 			if err != nil {
 				t.Fatal(err)
@@ -57,12 +57,12 @@ func TestClientNon2xxSyntheticCloseFailureRetainsSafeMetadata(t *testing.T) {
 					Body:       body,
 				}, nil
 			})
-			result, err := client.Query(context.Background(), report.Query{Timezone: "UTC"})
+			_, raw, err := client.FetchReport(context.Background(), report.Query{Timezone: "UTC"})
 			if err == nil {
 				t.Fatal("failed response accepted")
 			}
-			if len(result.JSON) != 0 || calls != 1 || body.closes != 1 {
-				t.Fatalf("JSON bytes=%d calls=%d closes=%d", len(result.JSON), calls, body.closes)
+			if len(raw) != 0 || calls != 1 || body.closes != 1 {
+				t.Fatalf("JSON bytes=%d calls=%d closes=%d", len(raw), calls, body.closes)
 			}
 			message := err.Error()
 			if !strings.Contains(message, "report HTTP status 503") || !strings.Contains(message, "report response read failed or was canceled") {
@@ -133,6 +133,34 @@ func TestV2ClientPreservesCancellationDuringValidation(t *testing.T) {
 	for _, offset := range []int{1, 5, 12} {
 		if _, err := fetch(checks - offset); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled %d checks before completion: %v", offset, err)
+		}
+	}
+}
+
+func TestRetiredReportGivesLegacyClientsUpgradeGuidance(t *testing.T) {
+	for _, query := range []QueryFunc{nil, func(context.Context, report.Query) (report.Report, error) {
+		t.Fatal("queried retired report")
+		return report.Report{}, nil
+	}} {
+		for _, method := range []string{"GET", "HEAD"} {
+			rr := httptest.NewRecorder()
+			Handler(query).ServeHTTP(rr, httptest.NewRequest(method, "/usage/v1/report?timezone=%xx", nil))
+			if rr.Code != http.StatusGone || rr.Header().Get("Content-Type") != "application/json" || rr.Header().Get("Cache-Control") != "no-store" || rr.Header().Get("X-Content-Type-Options") != "nosniff" {
+				t.Fatalf("%s: %d %v", method, rr.Code, rr.Header())
+			}
+			if method == "HEAD" {
+				if rr.Body.Len() != 0 {
+					t.Fatal("HEAD included a body")
+				}
+				continue
+			}
+			// Run the old error decoder with its schema version, not the v2 client's.
+			message := responseError(t.Context(), rr.Result(), rr.Body.Bytes(), 1).Error()
+			for _, part := range []string{"410", "report_version_retired", "upgrade", "/usage/v2/report"} {
+				if !strings.Contains(message, part) {
+					t.Errorf("missing %q: %s", part, message)
+				}
+			}
 		}
 	}
 }

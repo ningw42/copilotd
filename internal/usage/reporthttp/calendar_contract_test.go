@@ -19,7 +19,7 @@ import (
 func reportBody(t *testing.T, mutate func(map[string]any)) string {
 	t.Helper()
 	var root map[string]any
-	if err := json.Unmarshal([]byte(emptyJSON), &root); err != nil {
+	if err := json.Unmarshal([]byte(emptyBody(t)), &root); err != nil {
 		t.Fatal(err)
 	}
 	mutate(root)
@@ -95,7 +95,7 @@ func TestClientRejectsMalformedInstantSpellingsBeforePresentation(t *testing.T) 
 					}
 					object[field] = stamp
 				})
-				runPresentations(t, body, report.Query{Surface: "openai", Period: "day"}, false)
+				runPresentations(t, body, report.Query{Protocol: "responses", Period: "day"}, false)
 			})
 		}
 	}
@@ -107,7 +107,7 @@ func TestClientAcceptsZeroOffsetAndFractionInstantSpellings(t *testing.T) {
 			body := reportBody(t, func(root map[string]any) {
 				root["generated_at"] = "2026-09-07T12:00:00" + suffix
 			})
-			runPresentations(t, body, report.Query{Surface: "openai", Period: "day"}, true)
+			runPresentations(t, body, report.Query{Protocol: "responses", Period: "day"}, true)
 		})
 	}
 }
@@ -132,10 +132,10 @@ func TestClientRejectsOutOfRangeEffectiveSelectedDates(t *testing.T) {
 		name, since, until string
 		query              report.Query
 	}{
-		{"omitted since", "1969-12-31", "1970-01-02", report.Query{Surface: "openai", Until: "1970-01-02"}},
-		{"omitted until", "9998-12-31", "9999-01-02", report.Query{Surface: "openai", Since: "9998-12-31"}},
-		{"both omitted below", "1969-12-30", "1969-12-31", report.Query{Surface: "openai"}},
-		{"both omitted above", "9999-01-02", "9999-01-03", report.Query{Surface: "openai"}},
+		{"omitted since", "1969-12-31", "1970-01-02", report.Query{Protocol: "responses", Until: "1970-01-02"}},
+		{"omitted until", "9998-12-31", "9999-01-02", report.Query{Protocol: "responses", Since: "9998-12-31"}},
+		{"both omitted below", "1969-12-30", "1969-12-31", report.Query{Protocol: "responses"}},
+		{"both omitted above", "9999-01-02", "9999-01-03", report.Query{Protocol: "responses"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := reportBody(t, func(root map[string]any) {
@@ -165,6 +165,7 @@ func TestClientRejectsOutOfRangeEffectiveSelectedDates(t *testing.T) {
 						"range_end":     next.Format(time.RFC3339),
 						"range_partial": false,
 						"in_progress":   false,
+						"total":         root["total"],
 					})
 				}
 			})
@@ -184,17 +185,8 @@ func TestClientSelectedDateLimitsDoNotConstrainLabelsOrInstants(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			body := reportBody(t, func(root map[string]any) {
 				setReportRange(root, tc.since, tc.until, tc.label, tc.next, tc.start, tc.end, tc.period, tc.zone)
-				usage := root["openai"].(map[string]any)["total"].(map[string]any)["usage"].(map[string]any)
-				for _, name := range []string{"input_tokens", "output_tokens"} {
-					usage[name].(map[string]any)["reported_turns"] = "1"
-				}
-				root["openai"] = map[string]any{
-					"rows":   []any{map[string]any{"bucket_start": tc.label, "model": "example", "turns": "1", "usage": usage}},
-					"models": []any{map[string]any{"model": "example", "turns": "1", "usage": usage}},
-					"total":  map[string]any{"turns": "1", "usage": usage},
-				}
 			})
-			runPresentations(t, body, report.Query{Surface: "openai", Period: tc.period, Timezone: tc.zone, Since: tc.since, Until: tc.until}, true)
+			runPresentations(t, body, report.Query{Protocol: "responses", Period: tc.period, Timezone: tc.zone, Since: tc.since, Until: tc.until}, true)
 		})
 	}
 }

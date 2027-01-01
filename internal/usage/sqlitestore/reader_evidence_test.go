@@ -107,7 +107,7 @@ func TestQueryBoundsUnrecognizedOpenAIServiceTierBeforeLookup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertPricedTurn(t, got.OpenAI.Total.Cost, "0.00033")
+		assertPricedTurn(t, got.Total.Cost, "0.00033")
 	}
 	allocationBytes := func(t *testing.T, tier string, raw bool) uint64 {
 		t.Helper()
@@ -166,5 +166,5 @@ func TestQueryIgnoresNonTextOpenAIServiceTierCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertPricedTurn(t, got.OpenAI.Total.Cost, "0.00007")
+	assertPricedTurn(t, got.Total.Cost, "0.00007")
 }

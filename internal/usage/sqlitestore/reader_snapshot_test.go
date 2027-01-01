@@ -72,7 +72,7 @@ func TestQueryBothNativeSectionsShareOneCommittedSnapshot(t *testing.T) {
 	<-ready
 	reporter := newReporter(t, path)
 	q := selection()
-	q.Surface = "all"
+	q.Protocol = "all"
 	overlapped := false
 	for range 20 {
 		before := commits.Load()
@@ -81,25 +81,17 @@ func TestQueryBothNativeSectionsShareOneCommittedSnapshot(t *testing.T) {
 			t.Fatal(err)
 		}
 		overlapped = overlapped || commits.Load() > before
-		a, o := got.Anthropic, got.OpenAI
-		if a == nil || o == nil || len(a.Rows) != 1 || len(o.Rows) != 1 || len(a.Models) != 1 || len(o.Models) != 1 {
-			t.Fatalf("snapshot sections: %+v", got)
+		if len(got.Rows) != 1 || len(got.Models) != 1 {
+			t.Fatalf("snapshot groups: %+v", got)
 		}
-		inputA, inputO := *a.Total.Usage["input_tokens"].Sum, *o.Total.Usage["input_tokens"].Sum
+		inputA, inputO := *got.Total.ByProtocol["messages"].Usage["input_tokens"].Sum, *got.Total.ByProtocol["responses"].Usage["input_tokens"].Sum
 		// Only these two states can be committed. A read begun for each
-		// Surface independently can mix them into an impossible pair.
+		// Protocol independently can mix them into an impossible pair.
 		if !(inputA == 3072 && inputO == 2051072 || inputA == 6144 && inputO == 4102144) {
 			t.Fatalf("mixed committed snapshots: Anthropic=%d OpenAI=%d", inputA, inputO)
 		}
-		for _, native := range []struct {
-			section *report.Section
-			input   int64
-		}{{a, inputA}, {o, inputO}} {
-			for _, total := range []report.Total{native.section.Total, native.section.Rows[0].Total, native.section.Models[0].Total} {
-				if total.Turns != 256 || *total.Usage["input_tokens"].Sum != native.input || total.Usage["input_tokens"].ReportedTurns != 256 || *total.Usage["output_tokens"].Sum != 2304 {
-					t.Fatalf("inconsistent snapshot aggregates: %+v", total)
-				}
-			}
+		for _, a := range []report.Aggregate{got.Total, got.Models[0].Aggregate, got.Rows[0].Aggregate, *got.Buckets[0].Total} {
+			assertNativeCounts(t, a, 256, 2304, map[usage.Protocol]int64{"messages": inputA, "responses": inputO})
 		}
 	}
 	cancel()
@@ -156,7 +148,7 @@ func TestQueryReadsCommittedHistoryWithoutFlushingOrRetainingWriter(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.OpenAI.Total.Turns != 0 || after.OpenAI.Total.Turns != 1 || *after.OpenAI.Total.Usage["input_tokens"].Sum != 7 {
+	if before.Total.Turns != 0 || after.Total.Turns != 1 || *after.Total.Usage.Input.Sum != 7 {
 		t.Fatalf("independent reports: before=%+v after=%+v", before, after)
 	}
 	db, err := sql.Open("sqlite", sqlitestore.LiteralFileURL(path).String())
@@ -176,13 +168,13 @@ func TestQueryReadsCommittedHistoryWithoutFlushingOrRetainingWriter(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if *during.OpenAI.Total.Usage["input_tokens"].Sum != 7 {
+	if *during.Total.Usage.Input.Sum != 7 {
 		t.Fatal("uncommitted observation escaped")
 	}
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if *after.OpenAI.Total.Usage["input_tokens"].Sum != 7 {
+	if *after.Total.Usage.Input.Sum != 7 {
 		t.Fatal("later write mutated independent report")
 	}
 }

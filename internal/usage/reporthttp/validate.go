@@ -21,17 +21,14 @@ var errProtocol = errors.New("invalid Usage report protocol")
 // Validate only the wire contract, never aggregate totals or reconstruct the
 // daemon's calendar. Each known member is looked up case-sensitively; additive
 // fields cannot override it through encoding/json's case-insensitive structs.
-func decodeReport(ctx context.Context, body []byte, q report.Query, version int) (report.Report, error) {
+func decodeReport(ctx context.Context, body []byte, q report.Query) (report.Report, error) {
 	if err := unambiguousJSON(ctx, body); err != nil {
 		return report.Report{}, err
 	}
 	d := wireDecoder{ctx: ctx}
 	root := d.object(body)
 	r := report.Report{SchemaVersion: d.integer(root, "schema_version"), GeneratedAt: d.instant(root, "generated_at"), Timezone: d.text(root, "timezone"), Period: d.text(root, "period"), Since: d.date(root, "since"), Until: d.date(root, "until"), WindowStart: d.instant(root, "window_start"), WindowEnd: d.instant(root, "window_end"), Scope: d.text(root, "scope"), Collection: d.text(root, "collection"), Buckets: []report.Bucket{}}
-	_, pricingPresent := root["pricing"]
-	if pricingPresent {
-		r.Pricing = d.pricing(d.object(root["pricing"]))
-	}
+	r.Pricing = d.pricing(d.object(d.member(root, "pricing")))
 	model := d.member(root, "model")
 	if !bytes.Equal(model, []byte("null")) {
 		value := d.text(root, "model")
@@ -40,27 +37,17 @@ func decodeReport(ctx context.Context, body []byte, q report.Query, version int)
 			d.invalid()
 		}
 	}
-	if r.SchemaVersion != version || r.Scope != "configured_database" || r.Collection != "best_effort" || r.Timezone == "" || r.Since < "1970-01-01" || r.Until > "9999-01-01" || r.Since >= r.Until || !r.WindowStart.Before(r.WindowEnd) {
+	if r.SchemaVersion != 2 || r.Scope != "configured_database" || r.Collection != "best_effort" || r.Timezone == "" || r.Since < "1970-01-01" || r.Until > "9999-01-01" || r.Since >= r.Until || !r.WindowStart.Before(r.WindowEnd) {
 		d.invalid()
 	}
-	if version == 2 {
-		r.Protocol = report.ProtocolFilter(d.text(root, "protocol"))
-		if !pricingPresent || r.Protocol != q.Protocol || !r.Protocol.Valid() {
-			d.invalid()
-		}
-		if q.Period == "" {
-			q.Period = "day"
-		}
-	} else {
-		r.Surface = d.text(root, "surface")
-		if r.Surface != "all" && r.Surface != "anthropic" && r.Surface != "openai" {
-			d.invalid()
-		}
-		if q.Surface == "" {
-			q.Surface = "all"
-		}
+	r.Protocol = report.ProtocolFilter(d.text(root, "protocol"))
+	if r.Protocol != q.Protocol || !r.Protocol.Valid() {
+		d.invalid()
 	}
-	for _, pair := range [][2]string{{q.Timezone, r.Timezone}, {q.Period, r.Period}, {q.Since, r.Since}, {q.Until, r.Until}, {q.Surface, r.Surface}} {
+	if q.Period == "" {
+		q.Period = "day"
+	}
+	for _, pair := range [][2]string{{q.Timezone, r.Timezone}, {q.Period, r.Period}, {q.Since, r.Since}, {q.Until, r.Until}} {
 		if pair[0] != "" && pair[0] != pair[1] {
 			d.invalid()
 		}
@@ -83,21 +70,18 @@ func decodeReport(ctx context.Context, body []byte, q report.Query, version int)
 		}
 		b := d.object(raw)
 		bucket := report.Bucket{StartDate: d.date(b, "start_date"), UntilDate: d.date(b, "until_date"), RangeStart: d.instant(b, "range_start"), RangeEnd: d.instant(b, "range_end"), RangePartial: d.boolean(b, "range_partial"), InProgress: d.boolean(b, "in_progress")}
-		if _, duplicate := periods[bucket.StartDate]; duplicate || bucket.StartDate >= bucket.UntilDate || !bucket.RangeStart.Before(bucket.RangeEnd) || bucket.RangeStart.Before(r.WindowStart) || bucket.RangeEnd.After(r.WindowEnd) {
+		if bucket.StartDate >= bucket.UntilDate || !bucket.RangeStart.Before(bucket.RangeEnd) || bucket.RangeStart.Before(r.WindowStart) || bucket.RangeEnd.After(r.WindowEnd) {
 			d.invalid()
 		}
 		if len(r.Buckets) > 0 {
 			previous := r.Buckets[len(r.Buckets)-1]
-			if !previous.RangeEnd.Equal(bucket.RangeStart) {
+			if previous.StartDate >= bucket.StartDate || !previous.RangeEnd.Equal(bucket.RangeStart) {
 				d.invalid()
 			}
 		}
-		periods[bucket.StartDate] = 0
-		if version == 2 {
-			total := d.subtotal(d.object(d.member(b, "total")), r.Protocol)
-			bucket.Total = &total
-			periods[bucket.StartDate] = total.Turns
-		}
+		total := d.subtotal(d.object(d.member(b, "total")), r.Protocol)
+		bucket.Total = &total
+		periods[bucket.StartDate] = total.Turns
 		r.Buckets = append(r.Buckets, bucket)
 	}
 	if len(r.Buckets) == 0 {
@@ -105,58 +89,7 @@ func decodeReport(ctx context.Context, body []byte, q report.Query, version int)
 	} else if !r.Buckets[0].RangeStart.Equal(r.WindowStart) || !r.Buckets[len(r.Buckets)-1].RangeEnd.Equal(r.WindowEnd) {
 		d.invalid()
 	}
-	if version == 2 {
-		d.unified(root, &r, periods)
-		if d.err != nil {
-			return report.Report{}, d.err
-		}
-		return r, ctx.Err()
-	}
-	for _, native := range []struct {
-		name    string
-		metrics []report.NativeMetric
-		dest    **report.Section
-	}{{"anthropic", report.AnthropicNativeMetrics(), &r.Anthropic}, {"openai", report.OpenAINativeMetrics(), &r.OpenAI}} {
-		if r.Surface != "all" && r.Surface != native.name {
-			if _, present := root[native.name]; present {
-				d.invalid()
-			}
-			continue
-		}
-		section := d.object(d.member(root, native.name))
-		s := report.Section{Rows: []report.Row{}, Models: []report.ModelTotal{}, Total: d.total(d.object(d.member(section, "total")), true, native.metrics, pricingPresent)}
-		for _, raw := range d.array(section, "rows") {
-			o := d.object(raw)
-			row := report.Row{BucketStart: d.date(o, "bucket_start"), ModelTotal: report.ModelTotal{Model: d.text(o, "model"), Total: d.total(o, false, native.metrics, pricingPresent)}}
-			row.PricingMatch = d.pricingMatch(o, pricingPresent)
-			if _, ok := periods[row.BucketStart]; !ok || r.Model != nil && row.Model != *r.Model {
-				d.invalid()
-			}
-			if len(s.Rows) > 0 {
-				previous := s.Rows[len(s.Rows)-1]
-				if previous.BucketStart > row.BucketStart || previous.BucketStart == row.BucketStart && previous.Model >= row.Model {
-					d.invalid()
-				}
-			}
-			s.Rows = append(s.Rows, row)
-		}
-		for _, raw := range d.array(section, "models") {
-			o := d.object(raw)
-			model := report.ModelTotal{Model: d.text(o, "model"), Total: d.total(o, false, native.metrics, pricingPresent)}
-			model.PricingMatch = d.pricingMatch(o, pricingPresent)
-			if r.Model != nil && model.Model != *r.Model {
-				d.invalid()
-			}
-			if len(s.Models) > 0 && s.Models[len(s.Models)-1].Model >= model.Model {
-				d.invalid()
-			}
-			s.Models = append(s.Models, model)
-		}
-		if s.Total.Turns == 0 && (len(s.Rows) != 0 || len(s.Models) != 0) || s.Total.Turns > 0 && (len(s.Rows) == 0 || len(s.Models) == 0) {
-			d.invalid()
-		}
-		*native.dest = &s
-	}
+	d.unified(root, &r, periods)
 	if d.err != nil {
 		return report.Report{}, d.err
 	}
@@ -263,44 +196,6 @@ func (d *wireDecoder) array(o object, key string) []json.RawMessage {
 	}
 	return values
 }
-func (d *wireDecoder) total(o object, section bool, metrics []report.NativeMetric, pricingPresent bool) report.Total {
-	total := report.Total{Turns: d.count(o, "turns"), Usage: map[string]report.Metric{}}
-	if section {
-		if _, present := o["pricing_match"]; present {
-			d.invalid()
-		}
-	} else if total.Turns == 0 {
-		d.invalid()
-	}
-	usage := d.object(d.member(o, "usage"))
-	for _, declared := range metrics {
-		m := d.object(d.member(usage, declared.Name))
-		metric := report.Metric{ReportedTurns: d.count(m, "reported_turns")}
-		sum := d.member(m, "sum")
-		if !bytes.Equal(sum, []byte("null")) {
-			n := d.count(m, "sum")
-			metric.Sum = &n
-		}
-		if metric.ReportedTurns > total.Turns {
-			d.invalid()
-		}
-		if declared.Required {
-			if metric.Sum == nil || metric.ReportedTurns != total.Turns || total.Turns == 0 && *metric.Sum != 0 {
-				d.invalid()
-			}
-		} else if (metric.Sum == nil) != (metric.ReportedTurns == 0) {
-			d.invalid()
-		}
-		total.Usage[declared.Name] = metric
-	}
-	if pricingPresent {
-		total.Cost = d.cost(d.object(d.member(o, "cost")), total.Turns)
-	} else if _, present := o["cost"]; present {
-		d.invalid()
-	}
-	return total
-}
-
 func (d *wireDecoder) pricing(o object) *report.PricingProvenance {
 	value := &report.PricingProvenance{
 		Dataset: d.text(o, "dataset"), Currency: d.text(o, "currency"), Basis: d.text(o, "basis"),
@@ -361,13 +256,7 @@ func (d *wireDecoder) cost(o object, turns int64) report.Cost {
 	return cost
 }
 
-func (d *wireDecoder) pricingMatch(o object, pricingPresent bool) report.PricingMatch {
-	if !pricingPresent {
-		if _, present := o["pricing_match"]; present {
-			d.invalid()
-		}
-		return report.PricingMatch{}
-	}
+func (d *wireDecoder) pricingMatch(o object) report.PricingMatch {
 	matchObject := d.object(d.member(o, "pricing_match"))
 	match := report.PricingMatch{Status: report.PricingMatchStatus(d.text(matchObject, "status"))}
 	switch match.Status {

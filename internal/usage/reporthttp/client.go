@@ -23,12 +23,6 @@ type Client struct {
 	http     *http.Client
 }
 
-// Result retains the original bounded bytes alongside the validated report.
-type Result struct {
-	Report report.Report
-	JSON   []byte
-}
-
 func NewClient(endpoint string) (*Client, error) {
 	base, err := url.Parse(endpoint)
 	if err != nil || base.Opaque != "" || (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" || base.User != nil || base.ForceQuery || base.RawQuery != "" || strings.Contains(endpoint, "#") {
@@ -56,37 +50,17 @@ func NewClient(endpoint string) (*Client, error) {
 // FetchReport reads only v2. Nothing is returned until the entire document
 // has passed validation, including every subtotal and native breakdown.
 func (c *Client) FetchReport(ctx context.Context, q report.Query) (report.Report, []byte, error) {
-	if q.Surface != "" {
-		return report.Report{}, nil, fmt.Errorf("v2 uses protocol, not surface")
-	}
 	q.Protocol = cmp.Or(q.Protocol, report.AllProtocols)
-	result, err := c.fetch(ctx, q, 2)
-	return result.Report, result.JSON, err
-}
-
-// Query is the temporary live v1 client for the pre-cutover CLI.
-func (c *Client) Query(ctx context.Context, q report.Query) (Result, error) {
-	if q.Protocol != "" {
-		return Result{}, fmt.Errorf("v1 uses surface, not protocol")
-	}
-	return c.fetch(ctx, q, 1)
-}
-
-func (c *Client) fetch(ctx context.Context, q report.Query, version int) (Result, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 	}
 	endpoint := *c.endpoint
-	path := Path
-	if version == 2 {
-		path = PathV2
-	}
-	endpoint.RawPath += path
-	endpoint.Path += path
+	endpoint.RawPath += PathV2
+	endpoint.Path += PathV2
 	values := url.Values{}
-	for name, value := range map[string]string{"period": q.Period, "since": q.Since, "until": q.Until, "timezone": q.Timezone, "surface": q.Surface, "protocol": string(q.Protocol)} {
+	for name, value := range map[string]string{"period": q.Period, "since": q.Since, "until": q.Until, "timezone": q.Timezone, "protocol": string(q.Protocol)} {
 		if value != "" {
 			values.Set(name, value)
 		}
@@ -97,43 +71,43 @@ func (c *Client) fetch(ctx context.Context, q report.Query, version int) (Result
 	endpoint.RawQuery = values.Encode()
 	request, err := http.NewRequestWithContext(ctx, "GET", endpoint.String(), nil)
 	if err != nil {
-		return Result{}, err
+		return report.Report{}, nil, err
 	}
 	request.Header.Set("Accept", "application/json")
 	response, err := c.http.Do(request)
 	if err != nil {
-		return Result{}, fmt.Errorf("report request failed: %s", diagnostic(err.Error()))
+		return report.Report{}, nil, fmt.Errorf("report request failed: %s", diagnostic(err.Error()))
 	}
-	if version == 2 && response.StatusCode == http.StatusNotFound {
+	if response.StatusCode == http.StatusNotFound {
 		_ = response.Body.Close()
-		return Result{}, formatResponseFailure(response, "upgrade the copilotd daemon to serve "+PathV2+" or check the endpoint base URL")
+		return report.Report{}, nil, formatResponseFailure(response, "upgrade the copilotd daemon to serve "+PathV2+" or check the endpoint base URL")
 	}
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, MaxBodyBytes+1))
 	closeErr := response.Body.Close()
 	if readErr != nil || closeErr != nil {
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			return Result{}, formatResponseFailure(response, "report response read failed or was canceled")
+			return report.Report{}, nil, formatResponseFailure(response, "report response read failed or was canceled")
 		}
-		return Result{}, fmt.Errorf("report response read failed or was canceled")
+		return report.Report{}, nil, fmt.Errorf("report response read failed or was canceled")
 	}
 	if len(body) > MaxBodyBytes {
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			return Result{}, formatResponseFailure(response, "report response exceeds 8 MiB")
+			return report.Report{}, nil, formatResponseFailure(response, "report response exceeds 8 MiB")
 		}
-		return Result{}, fmt.Errorf("report response exceeds 8 MiB")
+		return report.Report{}, nil, fmt.Errorf("report response exceeds 8 MiB")
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return Result{}, responseError(ctx, response, body, version)
+		return report.Report{}, nil, responseError(ctx, response, body, 2)
 	}
 	media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" {
-		return Result{}, errProtocol
+		return report.Report{}, nil, errProtocol
 	}
-	result, err := decodeReport(ctx, body, q, version)
+	result, err := decodeReport(ctx, body, q)
 	if err != nil {
-		return Result{}, err
+		return report.Report{}, nil, err
 	}
-	return Result{Report: result, JSON: body}, nil
+	return result, body, nil
 }
 
 func diagnostic(value string) string {

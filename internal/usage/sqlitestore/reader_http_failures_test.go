@@ -52,7 +52,7 @@ func TestRealSQLiteFailuresUseGenericHTTPResponsesAndReleaseAdmission(t *testing
 			defer srv.Close()
 			started := time.Now()
 			for range 4 {
-				assertSQLiteHTTP(t, srv.URL, "?timezone=UTC&since=2026-09-01&until=2026-09-02", 503, `{"schema_version":1,"error":{"code":"usage_unavailable","message":"Usage data is unavailable on this daemon."}}`)
+				assertSQLiteHTTP(t, srv.URL, "?timezone=UTC&since=2026-09-01&until=2026-09-02", 503, `{"schema_version":2,"error":{"code":"usage_unavailable","message":"Usage data is unavailable on this daemon."}}`)
 			}
 			if name == "contention" {
 				elapsed := time.Since(started)
@@ -101,7 +101,7 @@ func TestInterruptedRealSQLiteScanUsesHTTPDeadlinePrecedenceAndReleasesAdmission
 	defer srv.Close()
 	started := time.Now()
 	for range 4 {
-		assertSQLiteHTTP(t, srv.URL, "?timezone=UTC&since=2026-09-01&until=2026-09-02", 504, `{"schema_version":1,"error":{"code":"report_timeout","message":"Report work timed out."}}`)
+		assertSQLiteHTTP(t, srv.URL, "?timezone=UTC&since=2026-09-01&until=2026-09-02", 504, `{"schema_version":2,"error":{"code":"report_timeout","message":"Report work timed out."}}`)
 	}
 	assertSQLiteHTTP(t, srv.URL, "?timezone=UTC&since=2026-09-03&until=2026-09-04", 200, "")
 	if _, err := db.Exec("BEGIN EXCLUSIVE; ROLLBACK"); err != nil {
@@ -112,7 +112,7 @@ func TestInterruptedRealSQLiteScanUsesHTTPDeadlinePrecedenceAndReleasesAdmission
 
 func assertSQLiteHTTP(t *testing.T, base, query string, status int, expected string) {
 	t.Helper()
-	response, err := (&http.Client{Timeout: 2 * time.Second}).Get(base + reporthttp.Path + query)
+	response, err := (&http.Client{Timeout: 2 * time.Second}).Get(base + reporthttp.PathV2 + query)
 	if err != nil {
 		t.Fatal(err)
 	}
