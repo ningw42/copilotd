@@ -162,14 +162,6 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 		}
 		logger.WarnContext(ctx, "suppressed post-terminal shim error", slog.String(logging.StageKey, "transform"))
 	}
-	writeKeepalive := func() bool {
-		if !write([]byte(":\n\n")) {
-			return false
-		}
-		result.Keepalives++
-		resetTimer(keepalive, policy.KeepaliveInterval)
-		return true
-	}
 	for {
 		var read readResult
 		var stallAt time.Time
@@ -225,9 +217,11 @@ func Pump(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, ds
 					result.Outcome = OutcomeClean
 					return result
 				}
-				if !writeKeepalive() {
+				if !write([]byte(":\n\n")) {
 					return result
 				}
+				result.Keepalives++
+				resetTimer(keepalive, policy.KeepaliveInterval)
 				continue
 			}
 		case next, ok := <-reads:

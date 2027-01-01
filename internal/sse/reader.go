@@ -17,12 +17,6 @@ type Frame struct {
 	raw  []byte
 }
 
-// NewFrame pairs an advisory type with the original event bytes. The caller
-// retains ownership of raw and must not change it while the frame is in use.
-func NewFrame(eventType string, raw []byte) Frame {
-	return Frame{Type: eventType, raw: raw}
-}
-
 // Reader splits an upstream byte stream into SSE frames.
 type Reader struct {
 	source        *bufio.Reader
@@ -50,7 +44,7 @@ func (r *Reader) Read() (Frame, error) {
 		}
 		if bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
 			if r.dataOnly {
-				return NewFrame("message", raw), nil
+				return Frame{Type: "message", raw: raw}, nil
 			}
 			typeName := eventType(raw)
 			if typeName == "" {
@@ -62,28 +56,19 @@ func (r *Reader) Read() (Frame, error) {
 					typeName = "message"
 				}
 			}
-			return NewFrame(typeName, raw), nil
+			return Frame{Type: typeName, raw: raw}, nil
 		}
 	}
 }
 
 func eventType(raw []byte) string {
 	var eventType string
-	for len(raw) > 0 {
-		end := bytes.IndexByte(raw, '\n')
-		if end < 0 {
-			end = len(raw)
-		}
-		line := bytes.TrimSuffix(raw[:end], []byte("\r"))
+	for line := range bytes.Lines(raw) {
 		// A bare field has an empty value, so a final "event" resets the name.
-		field, value, _ := bytes.Cut(line, []byte(":"))
+		field, value, _ := bytes.Cut(trimLineEnding(line), []byte(":"))
 		if string(field) == "event" {
 			eventType = string(bytes.TrimPrefix(value, []byte(" ")))
 		}
-		if end == len(raw) {
-			break
-		}
-		raw = raw[end+1:]
 	}
 	return eventType
 }

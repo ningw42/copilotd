@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,14 +31,30 @@ func TestChainConstructionMarksHookOverrunCountApplicable(t *testing.T) {
 	assertHookOverrunsAttr(t, publication, 0)
 }
 
-func sseProbe(name string, invoke func()) Registration {
+func responsesCompletionProbe(name string, invoke func()) Registration {
 	return Registration{Name: name, Enabled: true, ResponsesHTTP: func(context.Context) responses.HTTPHooks {
 		return responses.HTTPHooks{ObserveCompletion: func(responses.Completion) { invoke() }}
 	}}
 }
 
-func completionFrame() sse.Frame {
-	return sse.NewFrame("response.completed", []byte("event: response.completed\ndata: "+responsesCompletion+"\n\n"))
+// ReadSSEFrame parses a wire fixture with the same classification as the pump.
+func ReadSSEFrame(t testing.TB, raw string) sse.Frame {
+	t.Helper()
+	frame, err := sse.NewReader(strings.NewReader(raw), nil).Read()
+	if err != nil {
+		t.Fatalf("read SSE fixture: %v", err)
+	}
+	return frame
+}
+
+func SSEEvent(t testing.TB, kind, data string) sse.Frame {
+	t.Helper()
+	return ReadSSEFrame(t, "event: "+kind+"\ndata: "+data+"\n\n")
+}
+
+func completionFrame(t *testing.T) sse.Frame {
+	t.Helper()
+	return SSEEvent(t, "response.completed", responsesCompletion)
 }
 
 func TestStreamAdapterMonitorsCompletionObservation(t *testing.T) {
@@ -45,11 +62,11 @@ func TestStreamAdapterMonitorsCompletionObservation(t *testing.T) {
 	logs := &hookLogRecorder{minimum: slog.LevelDebug}
 	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
 	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
-	probe := sseProbe("slow-event", func() { clock.Advance(time.Second) })
+	probe := responsesCompletionProbe("slow-event", func() { clock.Advance(time.Second) })
 	chain := (Registry{probe}).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	observe := chain.StreamAdapter(ctx, monitor)
 
-	observe(completionFrame())
+	observe(completionFrame(t))
 
 	records := logs.snapshot()
 	if len(records) != 2 || recordedHookState(records[0]) != hookStateInFlight || recordedHookState(records[1]) != hookStateReturned {
@@ -72,15 +89,16 @@ func TestStreamAdapterContinuesMonitoringAfterRequestCancellation(t *testing.T) 
 	ctx, summary := requestsummary.Begin(ctx, streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	probe := sseProbe("canceled-sse", func() {
+	probe := responsesCompletionProbe("canceled-sse", func() {
 		close(entered)
 		<-release
 	})
 	chain := (Registry{probe}).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	observe := chain.StreamAdapter(ctx, monitor)
+	frame := completionFrame(t)
 	done := make(chan struct{})
 	go func() {
-		observe(completionFrame())
+		observe(frame)
 		close(done)
 	}()
 	<-entered
@@ -102,7 +120,7 @@ func TestStreamAdapterMonitoredPanicKeepsValueAndAttribution(t *testing.T) {
 	monitor := NewMonitor(slog.New(logs), time.Second, WithClock(clock))
 	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	panicValue := &struct{ label string }{label: "original"}
-	probe := sseProbe("panicking-event", func() {
+	probe := responsesCompletionProbe("panicking-event", func() {
 		clock.Advance(time.Second)
 		panic(panicValue)
 	})
@@ -112,7 +130,7 @@ func TestStreamAdapterMonitoredPanicKeepsValueAndAttribution(t *testing.T) {
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()
-		observe(completionFrame())
+		observe(completionFrame(t))
 	}()
 
 	if recovered != panicValue {
@@ -132,14 +150,14 @@ func TestStreamAdapterConfiguredZeroDisablesMonitoring(t *testing.T) {
 	monitor := NewMonitor(slog.New(logs), 0, WithClock(clock))
 	ctx, summary := requestsummary.Begin(context.Background(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	calls := 0
-	probe := sseProbe("unmonitored-event", func() {
+	probe := responsesCompletionProbe("unmonitored-event", func() {
 		calls++
 		clock.Advance(10 * time.Second)
 	})
 	chain := (Registry{probe}).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 	observe := chain.StreamAdapter(ctx, monitor)
 
-	observe(completionFrame())
+	observe(completionFrame(t))
 	publication := summary.Finish(requestsummary.ResponseResult{})
 
 	if calls != 1 {
@@ -303,9 +321,8 @@ func TestDecliningAdaptersArmWatchdogPerRegistration(t *testing.T) {
 	}
 	checkFrame := func(observe sse.FrameObserver, kind, data string) {
 		t.Helper()
-		raw := "event: " + kind + "\ndata: " + data + "\n\n"
 		before := clock.armed
-		observe(sse.NewFrame(kind, []byte(raw)))
+		observe(SSEEvent(t, kind, data))
 		checkArms(before)
 	}
 	checkFrame(stream, "response.completed", "{")
@@ -336,7 +353,7 @@ func TestMixedPostCommitStepsAttributeEachOverrunToItsRegistration(t *testing.T)
 		return responses.HTTPHooks{ObserveCompletion: func(responses.Completion) { clock.Advance(time.Second) }}
 	}
 	registry := Registry{
-		sseProbe("outer-http", func() { clock.Advance(time.Second) }),
+		responsesCompletionProbe("outer-http", func() { clock.Advance(time.Second) }),
 		typed,
 		{Name: "slow-messages", Enabled: true, Messages: func(context.Context) messages.Hooks {
 			return messages.Hooks{ObserveCompletion: func(messages.Completion) { clock.Advance(time.Second) }}
@@ -345,13 +362,13 @@ func TestMixedPostCommitStepsAttributeEachOverrunToItsRegistration(t *testing.T)
 	}
 	ctx, httpSummary := requestsummary.Begin(t.Context(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, monitor)
-	stream(completionFrame())
+	stream(completionFrame(t))
 	assertHookOverrunsAttr(t, httpSummary.Finish(requestsummary.ResponseResult{}), 2)
 	ctx, msgSummary := requestsummary.Begin(t.Context(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	msgStream := registry.BindHTTP(endpoint.AnthropicMessages()).NewChain(ctx).StreamAdapter(ctx, monitor)
 	const start = `{"type":"message_start","message":{"id":"m","model":"reported","usage":{"input_tokens":1,"output_tokens":2}}}`
-	msgStream(sse.NewFrame("message_start", []byte("event: message_start\ndata: "+start+"\n\n")))
-	msgStream(sse.NewFrame("message_stop", []byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")))
+	msgStream(SSEEvent(t, "message_start", start))
+	msgStream(SSEEvent(t, "message_stop", `{"type":"message_stop"}`))
 	assertHookOverrunsAttr(t, msgSummary.Finish(requestsummary.ResponseResult{}), 1)
 	ctx, wsSummary := requestsummary.Begin(t.Context(), streamOutcomeObserverFunc(func(string, sse.Outcome) {}))
 	session := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)

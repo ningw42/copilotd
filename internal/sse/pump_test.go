@@ -1127,6 +1127,7 @@ func TestPumpSynthesizesTerminalWhenEOFHasNoTerminal(t *testing.T) {
 	dst := &deadlineResponseWriter{header: make(http.Header)}
 	ctx, cancel := context.WithCancel(context.Background())
 
+	var observed []string
 	result := Pump(ctx, cancel, io.NopCloser(strings.NewReader(upstream)), dst, discardLogger(), Policy{
 		Terminal: func(eventType string) bool {
 			return eventType == "message_stop" || eventType == "error"
@@ -1142,7 +1143,10 @@ func TestPumpSynthesizesTerminalWhenEOFHasNoTerminal(t *testing.T) {
 		},
 		WriteTimeout: time.Second,
 		Clock:        RealClock{},
-	}, nil)
+	}, func(f Frame) { observed = append(observed, f.Type) })
+	if len(observed) != 1 || observed[0] != "content_block_delta" {
+		t.Errorf("observed %q; want only the upstream frame before EOF", observed)
+	}
 
 	if result.Outcome != OutcomeSynthesized {
 		t.Errorf("Outcome = %q, want %q", result.Outcome, OutcomeSynthesized)

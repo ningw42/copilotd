@@ -135,7 +135,7 @@ func TestCanonicalShimsPreserveResponsesItemIDsAndMeterNativeUsage(t *testing.T)
 			case usage.TransportSSE:
 				stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, nil)
 				for _, event := range events {
-					observeSSEEvent(t, stream, event.name, event.payload)
+					stream(shim.SSEEvent(t, event.name, event.payload))
 				}
 			case usage.TransportWebSocket:
 				server := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)

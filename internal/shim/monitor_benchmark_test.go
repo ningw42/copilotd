@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/ningw42/copilotd/internal/endpoint"
-	"github.com/ningw42/copilotd/internal/sse"
 )
 
 var benchmarkPayload []byte
@@ -17,7 +16,7 @@ func BenchmarkHookMonitoring(b *testing.B) {
 	ctx := context.Background()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	registry := Registry{
-		sseProbe("benchmark", func() {}),
+		responsesCompletionProbe("benchmark", func() {}),
 		wsProbe("ws-benchmark", func(string) {}),
 	}
 
@@ -31,7 +30,8 @@ func BenchmarkHookMonitoring(b *testing.B) {
 		b.Run("sse_event_transform/"+monitoring.name, func(b *testing.B) {
 			chain := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 			adapter := chain.StreamAdapter(ctx, NewMonitor(logger, monitoring.threshold))
-			frame := sse.NewFrame("response.output_text.delta", []byte("event: response.output_text.delta\ndata: {}\n\n"))
+			// A delta exercises the monitored adapter without a completion callback.
+			frame := SSEEvent(b, "response.output_text.delta", "{}")
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {

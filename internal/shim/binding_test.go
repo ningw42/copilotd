@@ -275,8 +275,8 @@ func TestMessagesBindingOnlyInstallsPresentObservers(t *testing.T) {
 			}
 			observeBufferedUnchanged(t, chain, []byte(message))
 			if stream != nil {
-				observeSSEEvent(t, stream, "message_start", `{"type":"message_start","message":`+message+`}`)
-				observeSSEEvent(t, stream, "message_stop", `{"type":"message_stop"}`)
+				stream(shim.SSEEvent(t, "message_start", `{"type":"message_start","message":`+message+`}`))
+				stream(shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`))
 				if !slices.Equal(completions, []usage.Transport{usage.TransportBuffered, usage.TransportSSE}) {
 					t.Fatalf("completions = %v", completions)
 				}
@@ -310,8 +310,8 @@ func TestMessagesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 				observeBufferedUnchanged(t, chain, []byte(message))
 			} else {
 				stream := chain.StreamAdapter(ctx, nil)
-				observeSSEEvent(t, stream, "message_start", `{"type":"message_start","message":`+message+`}`)
-				observeSSEEvent(t, stream, "message_stop", `{"type":"message_stop"}`)
+				stream(shim.SSEEvent(t, "message_start", `{"type":"message_start","message":`+message+`}`))
+				stream(shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`))
 			}
 			native, ok := recorded.Usage.(usage.AnthropicUsage)
 			if !slices.Equal(order, want) || recorded.Transport != transport || recorded.ResponseID != "m" || !ok || native.CacheReadInputTokens == nil || *native.CacheReadInputTokens != 3 {
@@ -352,7 +352,7 @@ func TestResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 				observeBufferedUnchanged(t, c, []byte(response))
 			case usage.TransportSSE:
 				stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, nil)
-				observeSSEEvent(t, stream, "response.completed", event)
+				stream(shim.SSEEvent(t, "response.completed", event))
 			case usage.TransportWebSocket:
 				server := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
 				observeWSMessage(t, server, []byte(event))
@@ -364,23 +364,6 @@ func TestResponsesObserversRunOnceInReverseWithOwnedEvidence(t *testing.T) {
 			}
 		}
 	}
-}
-
-// Reuse the input immediately to catch retained references to the wire.
-func observeSSEFrame(t *testing.T, observe sse.FrameObserver, kind string, raw []byte) {
-	t.Helper()
-	input := bytes.Clone(raw)
-	observe(sse.NewFrame(kind, input))
-	if !bytes.Equal(input, raw) {
-		t.Fatalf("SSE observation changed %q to %q", raw, input)
-	}
-	clear(input)
-}
-
-func observeSSEEvent(t *testing.T, observe sse.FrameObserver, kind, data string) {
-	t.Helper()
-	raw := "event: " + kind + "\ndata: " + data + "\n\n"
-	observeSSEFrame(t, observe, kind, []byte(raw))
 }
 
 func TestMessagesObserversKeepRequestAndStreamStatePerInstance(t *testing.T) {
@@ -410,10 +393,10 @@ func TestMessagesObserversKeepRequestAndStreamStatePerInstance(t *testing.T) {
 	const buffered = `{"type":"message","id":"m","model":"model","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}`
 	observeBufferedUnchanged(t, start("one"), []byte(buffered))
 	a, b := start("two").StreamAdapter(ctx, nil), start("three").StreamAdapter(ctx, nil)
-	observeSSEEvent(t, a, "message_start", `{"type":"message_start","message":{"id":"a","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`)
-	observeSSEEvent(t, b, "message_start", `{"type":"message_start","message":{"id":"b","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`)
-	observeSSEEvent(t, b, "message_stop", `{"type":"message_stop"}`)
-	observeSSEEvent(t, a, "message_stop", `{"type":"message_stop"}`)
+	a(shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"a","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`))
+	b(shim.SSEEvent(t, "message_start", `{"type":"message_start","message":{"id":"b","model":"model","usage":{"input_tokens":1,"output_tokens":2}}}`))
+	b(shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`))
+	a(shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`))
 	if want := []string{"one:buffered:m", "three:sse:b", "two:sse:a"}; !slices.Equal(got, want) {
 		t.Fatalf("observations = %v, want %v", got, want)
 	}

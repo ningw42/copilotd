@@ -71,7 +71,7 @@ func TestUsageMeterOpenAISSEUsesResponseTierWithoutRequestFallback(t *testing.T)
 	}
 	for _, response := range responses {
 		payload := syntheticOpenAICompletedEvent(response)
-		observeSSEEvent(t, adapter, "response.completed", string(payload))
+		adapter(shim.SSEEvent(t, "response.completed", string(payload)))
 	}
 	turns := sink.snapshot()
 	wantTiers := []*string{stringPointer("default"), nil}

@@ -1,10 +1,6 @@
-package sse_test
+package sse
 
-import (
-	"testing"
-
-	"github.com/ningw42/copilotd/internal/sse"
-)
+import "testing"
 
 func TestFrameDataPresenceAndExistingFieldGrammar(t *testing.T) {
 	for _, tc := range []struct {
@@ -23,7 +19,7 @@ func TestFrameDataPresenceAndExistingFieldGrammar(t *testing.T) {
 		{name: "unterminated field", raw: "data: last", want: "last", present: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			payload, present := sse.NewFrame("", []byte(tc.raw)).Data()
+			payload, present := (Frame{raw: []byte(tc.raw)}).Data()
 			if string(payload) != tc.want || present != tc.present {
 				t.Fatalf("Data() = (%q, %t), want (%q, %t)", payload, present, tc.want, tc.present)
 			}
@@ -33,24 +29,24 @@ func TestFrameDataPresenceAndExistingFieldGrammar(t *testing.T) {
 
 func TestFrameDataReturnsIndependentBytes(t *testing.T) {
 	raw := []byte("data: original\n\n")
-	frame := sse.NewFrame("", raw)
+	frame := Frame{raw: raw}
 	payload, present := frame.Data()
 	if !present || string(payload) != "original" {
 		t.Fatalf("Data() = (%q, %t), want original", payload, present)
 	}
 	payload[0] = 'O'
 	if string(raw) != "data: original\n\n" {
-		t.Fatal("changing extracted data mutated Raw")
+		t.Fatal("changing extracted data mutated the frame")
 	}
 	raw[6] = 'X'
 	if string(payload) != "Original" {
-		t.Fatal("changing Raw mutated extracted data")
+		t.Fatal("changing the frame mutated extracted data")
 	}
 }
 
 func TestFrameDataJoinsFieldsAndRemovesOnlyOneSpace(t *testing.T) {
 	const raw = ": metadata\r\nevent: response.completed\r\ndata: {\r\ndata:  \"type\":\"response.completed\"}\r\nid: opaque\r\n\r\n"
-	frame := sse.NewFrame("advisory", []byte(raw))
+	frame := Frame{raw: []byte(raw)}
 
 	payload, present := frame.Data()
 
@@ -66,7 +62,7 @@ func FuzzFrameDataPreservesInput(f *testing.F) {
 	f.Add(": no data\n\n")
 	f.Fuzz(func(t *testing.T, raw string) {
 		input := []byte(raw)
-		payload, _ := sse.NewFrame("advisory", input).Data()
+		payload, _ := (Frame{raw: input}).Data()
 		if len(payload) > 0 {
 			payload[0] ^= 0xff
 		}

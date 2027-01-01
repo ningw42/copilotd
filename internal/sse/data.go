@@ -9,12 +9,11 @@ func (f Frame) Data() ([]byte, bool) {
 	var payload []byte
 	var present bool
 	for line := range bytes.Lines(f.raw) {
-		line = trimLineEnding(line)
-		if start, ok := dataValueStart(line); ok {
+		if value, ok := dataValue(trimLineEnding(line)); ok {
 			if present {
 				payload = append(payload, '\n')
 			}
-			payload = append(payload, line[start:]...)
+			payload = append(payload, value...)
 			present = true
 		}
 	}
@@ -34,8 +33,8 @@ func (f Frame) hasSingleDataValue(want string) bool {
 		if string(line) == "data" {
 			return false
 		}
-		if start, ok := dataValueStart(line); ok {
-			if found || string(line[start:]) != want {
+		if value, ok := dataValue(line); ok {
+			if found || string(value) != want {
 				return false
 			}
 			found = true
@@ -48,14 +47,11 @@ func trimLineEnding(line []byte) []byte {
 	return bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))
 }
 
-// dataValueStart skips the data: prefix and at most one optional space.
-func dataValueStart(line []byte) (int, bool) {
-	if !bytes.HasPrefix(line, []byte("data:")) {
-		return 0, false
+// dataValue skips the data: prefix and at most one optional space.
+func dataValue(line []byte) ([]byte, bool) {
+	value, ok := bytes.CutPrefix(line, []byte("data:"))
+	if !ok {
+		return nil, false
 	}
-	start := len("data:")
-	if start < len(line) && line[start] == ' ' {
-		start++
-	}
-	return start, true
+	return bytes.TrimPrefix(value, []byte(" ")), true
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -66,6 +67,69 @@ func TestPumpNilAndActiveObserversPreserveReaderCorpusFrameForFrame(t *testing.T
 					t.Errorf("operation %d = %q, want %q", i, dst.ops[i], wantOps[i])
 				}
 			}
+		})
+	}
+}
+
+func TestPumpOptionalTrailerDelivery(t *testing.T) {
+	const terminal = "event: interaction.completed\ndata: {}\n\n"
+	const trailer = "event: done\r\ndata: [DONE]\r\n\r\n"
+	for _, tc := range []struct {
+		name     string
+		writeErr error
+		wantWire string
+		want     Result
+	}{
+		{"clean EOF", nil, terminal + trailer, Result{Outcome: OutcomeClean, Frames: 2}},
+		{"trailer write fails", io.ErrClosedPipe, terminal, Result{Outcome: OutcomeClientCancel, Frames: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				body, send := io.Pipe()
+				defer send.Close()
+				dst := &deadlineResponseWriter{header: make(http.Header)}
+				var observed []string
+				done := make(chan Result, 1)
+				go func() {
+					done <- Pump(ctx, cancel, body, dst, discardLogger(), Policy{
+						AwaitTrailer:      true,
+						Terminal:          func(kind string) bool { return kind == "interaction.completed" },
+						KeepaliveInterval: time.Second,
+						IdleTimeout:       time.Minute,
+						RenderError: func(http.ResponseWriter, Outcome) error {
+							t.Error("rendered a second terminal")
+							return nil
+						},
+					}, func(f Frame) { observed = append(observed, f.Type) })
+				}()
+				if _, err := io.WriteString(send, terminal); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(2 * time.Second) // Advance past a keepalive tick in fake time.
+				synctest.Wait()
+				if string(dst.written) != terminal || dst.flushes != 1 || strings.Join(observed, " ") != "interaction.completed" {
+					t.Fatalf("before trailer: wire=%q flushes=%d observed=%q", dst.written, dst.flushes, observed)
+				}
+				dst.writeErr = tc.writeErr
+				if _, err := io.WriteString(send, trailer); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if string(dst.written) != tc.wantWire || dst.flushes != tc.want.Frames || len(dst.deadlineAtWrite) != 2 || strings.Join(observed, " ") != "interaction.completed done" {
+					t.Errorf("before EOF: wire=%q writes=%d flushes=%d observed=%q", dst.written, len(dst.deadlineAtWrite), dst.flushes, observed)
+				}
+				if tc.writeErr == nil {
+					if ctx.Err() != nil {
+						t.Error("pump stopped before EOF")
+					}
+					send.Close()
+				}
+				if got := <-done; got != tc.want {
+					t.Errorf("result = %+v, want %+v", got, tc.want)
+				}
+			})
 		})
 	}
 }
