@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 	"github.com/ningw42/copilotd/internal/usage/report"
 )
@@ -21,13 +22,13 @@ var errProtocol = errors.New("invalid Usage report protocol")
 // Validate only the wire contract, never aggregate totals or reconstruct the
 // daemon's calendar. Each known member is looked up case-sensitively; additive
 // fields cannot override it through encoding/json's case-insensitive structs.
-func decodeReport(ctx context.Context, body []byte, q report.Query) (report.Report, error) {
+func decodeReport(ctx context.Context, body []byte, q report.Query, version int) (report.Report, error) {
 	if err := unambiguousJSON(ctx, body); err != nil {
 		return report.Report{}, err
 	}
 	d := wireDecoder{ctx: ctx}
 	root := d.object(body)
-	r := report.Report{SchemaVersion: d.integer(root, "schema_version"), GeneratedAt: d.instant(root, "generated_at"), Timezone: d.text(root, "timezone"), Period: d.text(root, "period"), Since: d.date(root, "since"), Until: d.date(root, "until"), WindowStart: d.instant(root, "window_start"), WindowEnd: d.instant(root, "window_end"), Scope: d.text(root, "scope"), Collection: d.text(root, "collection"), Surface: d.text(root, "surface"), Buckets: []report.Bucket{}}
+	r := report.Report{SchemaVersion: d.integer(root, "schema_version"), GeneratedAt: d.instant(root, "generated_at"), Timezone: d.text(root, "timezone"), Period: d.text(root, "period"), Since: d.date(root, "since"), Until: d.date(root, "until"), WindowStart: d.instant(root, "window_start"), WindowEnd: d.instant(root, "window_end"), Scope: d.text(root, "scope"), Collection: d.text(root, "collection"), Buckets: []report.Bucket{}}
 	_, pricingPresent := root["pricing"]
 	if pricingPresent {
 		r.Pricing = d.pricing(d.object(root["pricing"]))
@@ -36,15 +37,29 @@ func decodeReport(ctx context.Context, body []byte, q report.Query) (report.Repo
 	if !bytes.Equal(model, []byte("null")) {
 		value := d.text(root, "model")
 		r.Model = &value
-		if value == "" {
+		if value == "" || len(value) > report.MaxModelBytes {
 			d.err = errProtocol
 		}
 	}
-	if r.SchemaVersion != 1 || r.Scope != "configured_database" || r.Collection != "best_effort" || (r.Surface != "all" && r.Surface != "anthropic" && r.Surface != "openai") || r.Timezone == "" || r.Since < "1970-01-01" || r.Until > "9999-01-01" || r.Since >= r.Until || !r.WindowStart.Before(r.WindowEnd) {
+	if r.SchemaVersion != version || r.Scope != "configured_database" || r.Collection != "best_effort" || r.Timezone == "" || r.Since < "1970-01-01" || r.Until > "9999-01-01" || r.Since >= r.Until || !r.WindowStart.Before(r.WindowEnd) {
 		d.err = errProtocol
 	}
-	if q.Surface == "" {
-		q.Surface = "all"
+	if version == 2 {
+		r.Protocol = usage.Protocol(d.text(root, "protocol"))
+		if !pricingPresent || r.Protocol != q.Protocol || !report.ValidProtocolFilter(r.Protocol) {
+			d.err = errProtocol
+		}
+		if q.Period == "" {
+			q.Period = "day"
+		}
+	} else {
+		r.Surface = d.text(root, "surface")
+		if r.Surface != "all" && r.Surface != "anthropic" && r.Surface != "openai" {
+			d.err = errProtocol
+		}
+		if q.Surface == "" {
+			q.Surface = "all"
+		}
 	}
 	for _, pair := range [][2]string{{q.Timezone, r.Timezone}, {q.Period, r.Period}, {q.Since, r.Since}, {q.Until, r.Until}, {q.Surface, r.Surface}} {
 		if pair[0] != "" && pair[0] != pair[1] {
@@ -61,6 +76,9 @@ func decodeReport(ctx context.Context, body []byte, q report.Query) (report.Repo
 	}
 	bucketNames := map[string]bool{}
 	for _, raw := range d.array(root, "buckets") {
+		if d.err != nil || len(r.Buckets) >= report.MaxBuckets {
+			return report.Report{}, errProtocol
+		}
 		b := d.object(raw)
 		bucket := report.Bucket{StartDate: d.date(b, "start_date"), UntilDate: d.date(b, "until_date"), RangeStart: d.instant(b, "range_start"), RangeEnd: d.instant(b, "range_end"), RangePartial: d.boolean(b, "range_partial"), InProgress: d.boolean(b, "in_progress")}
 		if bucket.StartDate >= bucket.UntilDate || !bucket.RangeStart.Before(bucket.RangeEnd) || bucket.RangeStart.Before(r.WindowStart) || bucket.RangeEnd.After(r.WindowEnd) || bucketNames[bucket.StartDate] {
@@ -72,6 +90,10 @@ func decodeReport(ctx context.Context, body []byte, q report.Query) (report.Repo
 				d.err = errProtocol
 			}
 		}
+		if version == 2 {
+			total := d.subtotal(d.object(d.member(b, "total")), r.Protocol)
+			bucket.Total = &total
+		}
 		bucketNames[bucket.StartDate] = true
 		r.Buckets = append(r.Buckets, bucket)
 	}
@@ -79,6 +101,13 @@ func decodeReport(ctx context.Context, body []byte, q report.Query) (report.Repo
 		d.err = errProtocol
 	} else if !r.Buckets[0].RangeStart.Equal(r.WindowStart) || !r.Buckets[len(r.Buckets)-1].RangeEnd.Equal(r.WindowEnd) {
 		d.err = errProtocol
+	}
+	if version == 2 {
+		d.unified(root, &r)
+		if d.err != nil {
+			return report.Report{}, d.err
+		}
+		return r, ctx.Err()
 	}
 	for _, native := range []struct {
 		name    string

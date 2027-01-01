@@ -3,6 +3,7 @@
 package reporthttp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,10 +11,20 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/report"
 )
 
 const Path = "/usage/v1/report"
+const PathV2 = "/usage/v2/report"
+
+func version(r *http.Request) int {
+	if r.URL.Path == PathV2 {
+		return 2
+	}
+	return 1
+}
+
 const (
 	MaxRawQueryBytes = 16 << 10
 	AdmissionSlots   = 2
@@ -49,7 +60,7 @@ func Handler(query QueryFunc) http.Handler {
 			writeError(w, r, 503, "usage_meter_disabled", "Usage meter is disabled on this daemon.")
 			return
 		}
-		q, err := parseQuery(r.URL.RawQuery)
+		q, err := parseQuery(r.URL.RawQuery, version(r))
 		if err != nil {
 			writeError(w, r, 400, "invalid_query", "Invalid report query parameters.")
 			return
@@ -88,7 +99,7 @@ func Handler(query QueryFunc) http.Handler {
 		writeBody(w, r, 200, body)
 	})
 }
-func parseQuery(raw string) (report.Query, error) {
+func parseQuery(raw string, version int) (report.Query, error) {
 	if len(raw) > MaxRawQueryBytes {
 		return report.Query{}, errors.New("query too long")
 	}
@@ -96,9 +107,13 @@ func parseQuery(raw string) (report.Query, error) {
 	if err != nil {
 		return report.Query{}, err
 	}
+	filter := "surface"
+	if version == 2 {
+		filter = "protocol"
+	}
 	for key, value := range values {
 		switch key {
-		case "period", "since", "until", "timezone", "surface", "model":
+		case "period", "since", "until", "timezone", filter, "model":
 		default:
 			return report.Query{}, errors.New("unknown key")
 		}
@@ -110,6 +125,9 @@ func parseQuery(raw string) (report.Query, error) {
 		return report.Query{}, errors.New("timezone required")
 	}
 	q := report.Query{Period: values.Get("period"), Since: values.Get("since"), Until: values.Get("until"), Timezone: values.Get("timezone"), Surface: values.Get("surface")}
+	if version == 2 {
+		q.Protocol = cmp.Or(usage.Protocol(values.Get("protocol")), report.AllProtocols)
+	}
 	if model, ok := values["model"]; ok {
 		q.Model = &model[0]
 	}
@@ -139,7 +157,7 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code, messag
 			Code    string `json:"code"`
 			Message string `json:"message"`
 		} `json:"error"`
-	}{SchemaVersion: 1, Error: struct {
+	}{SchemaVersion: version(r), Error: struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	}{code, message}})

@@ -24,7 +24,10 @@ func TestReportBypassesReadinessAndOnlyMatchesExactLocalPath(t *testing.T) {
 	for _, tc := range []struct {
 		path   string
 		status int
-	}{{"/usage/v1/report?timezone=UTC", 503}, {"/usage/v1/report/", 404}, {"/usage/v1/report/more", 404}} {
+	}{
+		{"/usage/v1/report?timezone=UTC", 503}, {"/usage/v1/report/", 404}, {"/usage/v1/report/more", 404},
+		{"/usage/v2/report?timezone=UTC&protocol=messages", 503}, {"/usage/v2/report/", 404}, {"/usage/v2/report/more", 404},
+	} {
 		recorder := httptest.NewRecorder()
 		handler.ServeHTTP(recorder, httptest.NewRequest("GET", tc.path, nil))
 		if recorder.Code != tc.status {

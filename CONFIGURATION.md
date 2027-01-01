@@ -279,10 +279,10 @@ Enables best-effort recording of native token counts to
 [`--usage-db-path`](#--usage-db-path) and loads models.dev pricing in memory.
 Off by default (no database files, writer, hooks, or pricing fetches).
 
-**Enabling this flag exposes unauthenticated aggregate Usage reports at
-`GET`/`HEAD /usage/v1/report` on `serve --addr`, including non-loopback
-bindings** ([ADR-0019](docs/adr/0019-serve-unauthenticated-usage-reports.md)).
-Inference API keys and SQLite permissions do not protect this path; restrict
+**Enabling this flag exposes unauthenticated aggregate Usage reports on
+both `/usage/v1/report` and `/usage/v2/report` (`GET`/`HEAD`). This includes
+non-loopback `serve --addr` bindings** ([ADR-0019](docs/adr/0019-serve-unauthenticated-usage-reports.md)).
+Inference API keys and SQLite permissions do not protect these paths; restrict
 access via bind address, firewall, or reverse proxy.
 
 - **Coverage**: meters Anthropic Messages (buffered/SSE) and OpenAI Responses

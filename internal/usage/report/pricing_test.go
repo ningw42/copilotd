@@ -621,6 +621,25 @@ func TestQueryReportsEveryExclusivePricingOutcomeWithRequiredPrecedence(t *testi
 		Amount: amount(t, "0"), PricedTurns: 1,
 		Unpriced: report.UnpricedCoverage{UnknownModel: 1, AmbiguousModel: 1, MissingRate: 1, MissingUsage: 1, InconsistentUsage: 1},
 	}
+	q := selection()
+	q.Surface, q.Protocol = "", "all"
+	unified, err := report.New(history, source).Query(t.Context(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unified.Rows) != len(wantModels) || len(unified.Models) != len(wantModels) {
+		t.Fatalf("unified model groups: %+v", unified)
+	}
+	for i, want := range wantModels {
+		for _, model := range []report.ModelAggregate{unified.Rows[i].ModelAggregate, unified.Models[i]} {
+			if model.Model != want.name || model.PricingMatch != want.match {
+				t.Fatalf("unified %s: %+v", want.name, model)
+			}
+			assertCostEqual(t, model.Cost, want.cost)
+		}
+	}
+	assertCostEqual(t, unified.Buckets[0].Total.Cost, wantTotalCost)
+	assertCostEqual(t, unified.Total.Cost, wantTotalCost)
 	assertCostEqual(t, got.OpenAI.Total.Cost, wantTotalCost)
 	if got.OpenAI.Total.Turns != 6 || *got.OpenAI.Total.Usage["input_tokens"].Sum != 31 || *got.OpenAI.Total.Usage["output_tokens"].Sum != 26 || *got.OpenAI.Total.Usage["cached_tokens"].Sum != 8 || got.OpenAI.Total.Usage["cached_tokens"].ReportedTurns != 2 || *got.OpenAI.Total.Usage["cache_write_tokens"].Sum != 5 || got.OpenAI.Total.Usage["cache_write_tokens"].ReportedTurns != 2 {
 		t.Fatalf("mixed pricing/native total = %+v", got.OpenAI.Total)
@@ -972,10 +991,12 @@ func TestQueryRejectsEntireReportOnPricingOverflow(t *testing.T) {
 	source := pricingSourceFunc(func(context.Context, pricing.ProjectionLimit) (*pricing.Snapshot, pricing.SnapshotStatus, error) {
 		return nil, pricing.SnapshotStatus{}, pricing.ErrOverflow
 	})
-	got, err := report.New(reporttest.History(), source).Query(t.Context(), selection())
-	var failure *report.Error
-	if !errors.As(err, &failure) || failure.Code != report.Overflow || !reflect.DeepEqual(got, report.Report{}) {
-		t.Fatalf("pricing overflow: report = %+v, error = %v; want no report and aggregation_overflow", got, err)
+	for _, q := range []report.Query{selection(), {Protocol: "all", Timezone: "UTC"}} {
+		got, err := report.New(reporttest.History(), source).Query(t.Context(), q)
+		var failure *report.Error
+		if !errors.As(err, &failure) || failure.Code != report.Overflow || !reflect.DeepEqual(got, report.Report{}) {
+			t.Fatalf("pricing overflow: report = %+v, error = %v; want no report and aggregation_overflow", got, err)
+		}
 	}
 }
 

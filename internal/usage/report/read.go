@@ -49,9 +49,10 @@ func (b *readBudget) retainIdentityBytes(size int) error {
 type groupKey struct{ bucket, model string }
 
 type valuedTurn struct {
-	key   groupKey
-	match PricingMatch
-	cost  pricing.Contribution
+	key        groupKey
+	match      PricingMatch
+	cost       pricing.Contribution
+	accounting usage.Accounting
 }
 
 type sectionBuilder struct {
@@ -70,10 +71,24 @@ func newSection(metrics []NativeMetric) *sectionBuilder {
 	}
 }
 
-// Keep the v1 Surface selection and split output here. History itself is one
-// chronological stream, with one set of request-wide budgets.
 func (r *Reporter) aggregate(ctx context.Context, result *Report, budget *readBudget, valuation *pricing.Valuer) error {
 	scan := HistoryScan{StartMS: result.WindowStart.UnixMilli(), EndMS: result.WindowEnd.UnixMilli(), Model: result.Model, MaxRows: budget.limits.maxRows}
+	if result.SchemaVersion == 1 {
+		return r.aggregateV1(ctx, result, budget, valuation, scan)
+	}
+	if result.Protocol != AllProtocols {
+		scan.Protocol = result.Protocol
+	}
+	builder := newUnified(result, budget)
+	if err := r.scan(ctx, result.Buckets, scan, budget, valuation, builder.add); err != nil {
+		return err
+	}
+	return builder.finish(ctx)
+}
+
+// The v1 projection stays independent: its native-only sums need not fit the
+// comparable complete-input count, and its group budget counts each Surface.
+func (r *Reporter) aggregateV1(ctx context.Context, result *Report, budget *readBudget, valuation *pricing.Valuer, scan HistoryScan) error {
 	var messages, responses *sectionBuilder
 	if result.Surface == "anthropic" {
 		scan.Protocol = usage.ProtocolMessages
@@ -88,32 +103,7 @@ func (r *Reporter) aggregate(ctx context.Context, result *Report, budget *readBu
 		responses = newSection(OpenAINativeMetrics())
 		result.OpenAI = responses.section
 	}
-	bucket := 0
-	buckets := result.Buckets
-	err := r.history.Scan(ctx, scan, func(turn StoredTurn) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// Use UTC intervals even when a historical clock reversal displays yesterday.
-		for bucket < len(buckets) && turn.AtMS >= buckets[bucket].RangeEnd.UnixMilli() {
-			bucket++
-		}
-		if bucket == len(buckets) || turn.AtMS < buckets[bucket].RangeStart.UnixMilli() {
-			return ErrHistoryUnavailable
-		}
-		model, interned := budget.identities[turn.Model]
-		if !interned {
-			if err := budget.retainIdentityBytes(len(turn.Model)); err != nil {
-				return err
-			}
-			model = turn.Model
-			budget.identities[model] = model
-		}
-		contribution, match, err := valuation.Value(ctx, model, usage.Account(turn.Usage, turn.Evidence), turn.Evidence)
-		if err != nil {
-			return err
-		}
-		valued := valuedTurn{key: groupKey{buckets[bucket].StartDate, model}, match: reportPricingMatch(match), cost: contribution}
+	err := r.scan(ctx, result.Buckets, scan, budget, valuation, func(_ int, turn StoredTurn, valued valuedTurn) error {
 		switch native := turn.Usage.(type) {
 		case usage.MessagesUsage:
 			return addTurn(messages, budget, valued, usage.MessagesProjection(), native)
@@ -134,6 +124,36 @@ func (r *Reporter) aggregate(ctx context.Context, result *Report, budget *readBu
 		}
 	}
 	return ctx.Err()
+}
+
+func (r *Reporter) scan(ctx context.Context, buckets []Bucket, scan HistoryScan, budget *readBudget, valuation *pricing.Valuer, visit func(int, StoredTurn, valuedTurn) error) error {
+	bucket := 0
+	return r.history.Scan(ctx, scan, func(turn StoredTurn) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Use UTC intervals even when a historical clock reversal displays yesterday.
+		for bucket < len(buckets) && turn.AtMS >= buckets[bucket].RangeEnd.UnixMilli() {
+			bucket++
+		}
+		if bucket == len(buckets) || turn.AtMS < buckets[bucket].RangeStart.UnixMilli() {
+			return ErrHistoryUnavailable
+		}
+		model, interned := budget.identities[turn.Model]
+		if !interned {
+			if err := budget.retainIdentityBytes(len(turn.Model)); err != nil {
+				return err
+			}
+			model = turn.Model
+			budget.identities[model] = model
+		}
+		accounting := usage.Account(turn.Usage, turn.Evidence)
+		contribution, match, err := valuation.Value(ctx, model, accounting, turn.Evidence)
+		if err != nil {
+			return err
+		}
+		return visit(bucket, turn, valuedTurn{key: groupKey{buckets[bucket].StartDate, model}, match: reportPricingMatch(match), cost: contribution, accounting: accounting})
+	})
 }
 
 func addTurn[U usage.Usage](s *sectionBuilder, budget *readBudget, turn valuedTurn, projection usage.Projection[U], native U) error {
@@ -248,5 +268,5 @@ func addCost(cost *Cost, contribution pricing.Contribution) error {
 }
 
 func overflow() error {
-	return &Error{Code: Overflow, Message: "Exact aggregation exceeds supported numeric bounds; narrow the date range or model/Surface selection."}
+	return &Error{Code: Overflow, Message: "Exact aggregation exceeds supported numeric bounds; narrow the date range or model selection."}
 }

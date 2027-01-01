@@ -30,7 +30,7 @@ func (e *Error) Error() string     { return e.Message }
 func (e *Error) Unwrap() error     { return e.cause }
 func invalid(message string) error { return &Error{Code: InvalidQuery, Message: message} }
 func tooLarge() error {
-	return &Error{Code: TooLarge, Message: "Report exceeds a fixed limit; narrow the date range or model/Surface selection."}
+	return &Error{Code: TooLarge, Message: "Report exceeds a fixed limit; narrow the date range or model selection."}
 }
 
 func publicError(ctx context.Context, err error) error {

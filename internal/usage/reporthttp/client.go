@@ -1,6 +1,7 @@
 package reporthttp
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -42,7 +43,7 @@ func NewClient(endpoint string) (*Client, error) {
 			return nil, fmt.Errorf("invalid report endpoint port")
 		}
 	}
-	base.RawPath = strings.TrimRight(base.EscapedPath(), "/") + Path
+	base.RawPath = strings.TrimRight(base.EscapedPath(), "/")
 	base.Path, _ = url.PathUnescape(base.RawPath)
 	transport := &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext, TLSHandshakeTimeout: 10 * time.Second, DisableKeepAlives: true, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}}
 	// Fresh HTTP/1 connections avoid net/http's stale-connection retry. Disable
@@ -51,15 +52,41 @@ func NewClient(endpoint string) (*Client, error) {
 	// credentials, redirect following, or automatic request replay.
 	return &Client{endpoint: base, http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
+
+// FetchReport reads only v2. Nothing is returned until the entire document
+// has passed validation, including every subtotal and native breakdown.
+func (c *Client) FetchReport(ctx context.Context, q report.Query) (report.Report, []byte, error) {
+	if q.Surface != "" {
+		return report.Report{}, nil, fmt.Errorf("v2 uses protocol, not surface")
+	}
+	q.Protocol = cmp.Or(q.Protocol, report.AllProtocols)
+	result, err := c.fetch(ctx, q, 2)
+	return result.Report, result.JSON, err
+}
+
+// Query is the temporary live v1 client for the pre-cutover CLI.
 func (c *Client) Query(ctx context.Context, q report.Query) (Result, error) {
+	if q.Protocol != "" {
+		return Result{}, fmt.Errorf("v1 uses surface, not protocol")
+	}
+	return c.fetch(ctx, q, 1)
+}
+
+func (c *Client) fetch(ctx context.Context, q report.Query, version int) (Result, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 	}
 	endpoint := *c.endpoint
+	path := Path
+	if version == 2 {
+		path = PathV2
+	}
+	endpoint.RawPath += path
+	endpoint.Path += path
 	values := url.Values{}
-	for name, value := range map[string]string{"period": q.Period, "since": q.Since, "until": q.Until, "timezone": q.Timezone, "surface": q.Surface} {
+	for name, value := range map[string]string{"period": q.Period, "since": q.Since, "until": q.Until, "timezone": q.Timezone, "surface": q.Surface, "protocol": string(q.Protocol)} {
 		if value != "" {
 			values.Set(name, value)
 		}
@@ -77,6 +104,10 @@ func (c *Client) Query(ctx context.Context, q report.Query) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("report request failed: %s", diagnostic(err.Error()))
 	}
+	if version == 2 && response.StatusCode == http.StatusNotFound {
+		_ = response.Body.Close()
+		return Result{}, formatResponseFailure(response, "upgrade the copilotd daemon to serve "+PathV2+" or check the endpoint base URL")
+	}
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, MaxBodyBytes+1))
 	closeErr := response.Body.Close()
 	if readErr != nil || closeErr != nil {
@@ -92,13 +123,13 @@ func (c *Client) Query(ctx context.Context, q report.Query) (Result, error) {
 		return Result{}, fmt.Errorf("report response exceeds 8 MiB")
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return Result{}, responseError(ctx, response, body)
+		return Result{}, responseError(ctx, response, body, version)
 	}
 	media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" {
 		return Result{}, errProtocol
 	}
-	result, err := decodeReport(ctx, body, q)
+	result, err := decodeReport(ctx, body, q, version)
 	if err != nil {
 		return Result{}, err
 	}
@@ -111,7 +142,7 @@ func diagnostic(value string) string {
 	}
 	return strconv.QuoteToASCII(value)
 }
-func responseError(ctx context.Context, response *http.Response, body []byte) error {
+func responseError(ctx context.Context, response *http.Response, body []byte, expectedVersion int) error {
 	trustedDetail := ""
 	if unambiguousJSON(ctx, body) == nil {
 		var root map[string]json.RawMessage
@@ -121,7 +152,7 @@ func responseError(ctx context.Context, response *http.Response, body []byte) er
 			problem := d.object(d.member(root, "error"))
 			code := d.text(problem, "code")
 			detail := d.text(problem, "message")
-			if d.err == nil && version == 1 {
+			if d.err == nil && version == expectedVersion {
 				trustedDetail = diagnostic(code) + " " + diagnostic(detail)
 			}
 		}

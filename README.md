@@ -41,8 +41,9 @@ settings, client setup, and opt-in usage reporting (`copilotd usage`).
 | GET / HEAD | `/openai/v1/models` | Provider-shaped OpenAI catalog, or opt-in [Codex catalog](CONFIGURATION.md#--codex-catalog-enabled) |
 
 Local handlers: `GET /healthz` (liveness), `GET /readyz` (local readiness, not
-upstream reachability), and unauthenticated `GET /usage/v1/report` when
-[usage metering](CONFIGURATION.md#--shim-usage-meter-enabled) is enabled.
+upstream reachability), and unauthenticated `GET`/`HEAD` on `/usage/v1/report`
+and `/usage/v2/report` when [usage metering](CONFIGURATION.md#--shim-usage-meter-enabled)
+is enabled.
 
 Not supported: embeddings, multi-tenant keys or quotas, multi-account pooling,
 `background: true` requests, and Responses/Interactions management operations.
@@ -68,7 +69,8 @@ See [client setup](CONFIGURATION.md#client-setup) for per-surface notes.
   can change without notice; no parity with direct provider APIs is guaranteed.
 - **Plain HTTP listener.** Terminate TLS and enforce access control at a reverse
   proxy or firewall — especially when usage metering is enabled, which exposes
-  `/usage/v1/report` without authentication on the same listener.
+  `/usage/v1/report` and `/usage/v2/report` without authentication on the
+  same listener.
 
 ## Documentation and development
 

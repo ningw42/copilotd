@@ -31,6 +31,17 @@ const (
 	ProtocolResponses Protocol = "responses"
 )
 
+// SupportsTransport reports whether this Protocol is metered on t.
+func (p Protocol) SupportsTransport(t Transport) bool {
+	switch t {
+	case TransportBuffered, TransportSSE:
+		return p == ProtocolMessages || p == ProtocolResponses
+	case TransportWebSocket:
+		return p == ProtocolResponses
+	}
+	return false
+}
+
 // Evidence holds optional facts reported by a completed response, not request
 // intent. Nil means unavailable; a pointer to "" means explicitly empty.
 type Evidence struct {
