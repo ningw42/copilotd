@@ -25,36 +25,16 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/ningw42/copilotd/internal/config"
-	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/logging"
+	"github.com/ningw42/copilotd/internal/protocol/messages"
 	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/server"
 	"github.com/ningw42/copilotd/internal/shim"
-	"github.com/ningw42/copilotd/internal/shim/shimtest"
-	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 	"github.com/ningw42/copilotd/internal/usage/report"
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
-
-type panicOnOpenAICompletion struct{}
-
-func (panicOnOpenAICompletion) TransformEvent(_ context.Context, frame sse.Frame) []sse.Frame {
-	if frame.Type == "response.completed" {
-		panic("outer shim failed after usage observation")
-	}
-	return []sse.Frame{frame}
-}
-
-type panicOnAnthropicStop struct{}
-
-func (panicOnAnthropicStop) TransformEvent(_ context.Context, frame sse.Frame) []sse.Frame {
-	if frame.Type == "message_stop" {
-		panic("outer shim failed after usage observation")
-	}
-	return []sse.Frame{frame}
-}
 
 const (
 	usageMeterFixtureShutdownTimeout = 10 * time.Second
@@ -1633,9 +1613,9 @@ func TestServeLifecycleRetainsOpenAIUsageObservedBeforeOuterShimPanic(t *testing
 	t.Cleanup(upstream.Close)
 	var logs bytes.Buffer
 	base := newPhase4Logger(t, &logs)
-	probe := shimtest.HTTP("outer-panic-after-usage", func(context.Context) any {
-		return panicOnOpenAICompletion{}
-	}, endpoint.OpenAIResponsesHTTP())
+	probe := shim.Registration{Name: "outer-panic-after-usage", Enabled: true, ResponsesHTTP: func(context.Context) responses.HTTPHooks {
+		return responses.HTTPHooks{ObserveCompletion: func(responses.Completion) { panic("outer shim failed after usage observation") }}
+	}}
 	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, withOuterShim(probe))
 
 	req, err := http.NewRequest(http.MethodPost, harness.baseURL+"/openai/v1/responses", strings.NewReader(`{"stream":true}`))
@@ -1914,9 +1894,9 @@ func TestServeLifecycleRetainsAnthropicSSEUsageObservedBeforeOuterShimPanic(t *t
 	t.Cleanup(upstream.Close)
 	var logs bytes.Buffer
 	base := newPhase4Logger(t, &logs)
-	probe := shimtest.HTTP("outer-panic-after-anthropic-usage", func(context.Context) any {
-		return panicOnAnthropicStop{}
-	}, endpoint.AnthropicMessages())
+	probe := shim.Registration{Name: "outer-panic-after-anthropic-usage", Enabled: true, Messages: func(context.Context) messages.Hooks {
+		return messages.Hooks{ObserveCompletion: func(messages.Completion) { panic("outer shim failed after usage observation") }}
+	}}
 	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, withOuterShim(probe))
 	req, err := http.NewRequest(http.MethodPost, harness.baseURL+"/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
 	if err != nil {

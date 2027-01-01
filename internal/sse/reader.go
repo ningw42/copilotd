@@ -11,10 +11,16 @@ import (
 // Frame is one SSE event: its identified type and the exact bytes to re-emit
 // downstream, including the terminating blank line. Type is the non-empty event
 // name, the configured JSON fallback, or "message". Data-only frames always have
-// type "message"; their terminal event is recognized from Raw, not Type.
+// type "message"; their terminal event is recognized from the wire, not Type.
 type Frame struct {
 	Type string
-	Raw  []byte
+	raw  []byte
+}
+
+// NewFrame pairs an advisory type with the original event bytes. The caller
+// retains ownership of raw and must not change it while the frame is in use.
+func NewFrame(eventType string, raw []byte) Frame {
+	return Frame{Type: eventType, raw: raw}
 }
 
 // Reader splits an upstream byte stream into SSE frames.
@@ -44,7 +50,7 @@ func (r *Reader) Read() (Frame, error) {
 		}
 		if bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
 			if r.dataOnly {
-				return Frame{Type: "message", Raw: raw}, nil
+				return NewFrame("message", raw), nil
 			}
 			typeName := eventType(raw)
 			if typeName == "" {
@@ -56,7 +62,7 @@ func (r *Reader) Read() (Frame, error) {
 					typeName = "message"
 				}
 			}
-			return Frame{Type: typeName, Raw: raw}, nil
+			return NewFrame(typeName, raw), nil
 		}
 	}
 }
@@ -83,8 +89,8 @@ func eventType(raw []byte) string {
 }
 
 func dataType(raw []byte, field string) string {
-	payload, fields := parseData(raw)
-	if len(fields) == 0 {
+	payload, present := (Frame{raw: raw}).Data()
+	if !present {
 		return ""
 	}
 	if field == "" || field == "type" {

@@ -442,7 +442,7 @@ func observeAnthropicBufferedUsage(t *testing.T, message string) []usage.Turn {
 func observeAnthropicSSEUsage(t *testing.T, frames ...sse.Frame) []usage.Turn {
 	t.Helper()
 	sink := &memoryUsageSink{}
-	transformAnthropicFrames(t, enabledAnthropicUsageStream(context.Background(), sink), frames...)
+	observeFrames(enabledAnthropicUsageStream(context.Background(), sink), frames...)
 	return sink.snapshot()
 }
 

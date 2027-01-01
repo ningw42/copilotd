@@ -4,13 +4,28 @@ import (
 	"context"
 
 	"github.com/ningw42/copilotd/internal/endpoint"
+	"github.com/ningw42/copilotd/internal/protocol/chatcompletions"
+	"github.com/ningw42/copilotd/internal/protocol/counttokens"
+	"github.com/ningw42/copilotd/internal/protocol/interactions"
+	"github.com/ningw42/copilotd/internal/protocol/messages"
 	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/requestsummary"
-	"github.com/ningw42/copilotd/internal/shim/internal/binding"
 )
 
-// Registration is one named feature, with a distinct factory slot per binding.
-type Registration = binding.Registration
+type factory[H any] func(context.Context) H
+
+// Registration is one feature in onion order. Each non-nil factory builds
+// one instance at request or established session time, never at mount.
+type Registration struct {
+	Name            string
+	Enabled         bool
+	Messages        factory[messages.Hooks]
+	CountTokens     factory[counttokens.Hooks]
+	ResponsesHTTP   factory[responses.HTTPHooks]
+	ResponsesWS     factory[responses.WSHooks]
+	ChatCompletions factory[chatcompletions.Hooks]
+	Interactions    factory[interactions.Hooks]
+}
 
 // Registry is the canonical onion order, before projection onto an Endpoint.
 type Registry []Registration
@@ -20,17 +35,17 @@ type Plan struct{ factories []namedFactory }
 
 type namedFactory struct {
 	name  string
-	build binding.Factory[hooks]
+	build factory[hooks]
 }
 
-func adapt[H any](factory binding.Factory[H], adapter func(H) hooks) binding.Factory[hooks] {
-	if factory == nil {
+func adapt[H any](build factory[H], adapter func(H) hooks) factory[hooks] {
+	if build == nil {
 		return nil
 	}
-	return func(ctx context.Context) hooks { return adapter(factory(ctx)) }
+	return func(ctx context.Context) hooks { return adapter(build(ctx)) }
 }
 
-func (r Registry) project(selectFactory func(Registration) binding.Factory[hooks]) Plan {
+func (r Registry) project(selectFactory func(Registration) factory[hooks]) Plan {
 	var plan Plan
 	for _, row := range r {
 		if !row.Enabled {
@@ -45,24 +60,20 @@ func (r Registry) project(selectFactory func(Registration) binding.Factory[hooks
 
 // BindHTTP selects only the factories for this concrete HTTP Endpoint.
 func (r Registry) BindHTTP(ep endpoint.HTTPForward) Plan {
-	return r.project(func(row Registration) binding.Factory[hooks] {
-		var build binding.Factory[hooks]
+	return r.project(func(row Registration) factory[hooks] {
 		switch ep {
 		case endpoint.AnthropicMessages():
-			build = adapt(row.Messages, messagesHooks)
+			return adapt(row.Messages, messagesHooks)
 		case endpoint.AnthropicCountTokens():
-			build = adapt(row.CountTokens, countTokensHooks)
+			return adapt(row.CountTokens, countTokensHooks)
 		case endpoint.OpenAIResponsesHTTP():
-			build = adapt(row.ResponsesHTTP, responsesHTTPHooks)
+			return adapt(row.ResponsesHTTP, responsesHTTPHooks)
 		case endpoint.OpenAIChatCompletions():
-			build = adapt(row.ChatCompletions, chatCompletionsHooks)
+			return adapt(row.ChatCompletions, chatCompletionsHooks)
 		case endpoint.GoogleInteractions():
-			build = adapt(row.Interactions, interactionsHooks)
+			return adapt(row.Interactions, interactionsHooks)
 		}
-		if build == nil {
-			build = adapt(binding.LegacyHTTP(row, ep), bridgeHTTP)
-		}
-		return build
+		return nil
 	})
 }
 
@@ -71,7 +82,7 @@ func (r Registry) BindWS(ep endpoint.WSForward) Plan {
 	if ep != endpoint.OpenAIResponsesWS() {
 		return Plan{}
 	}
-	return r.project(func(row Registration) binding.Factory[hooks] {
+	return r.project(func(row Registration) factory[hooks] {
 		return adapt(row.ResponsesWS, func(h responses.WSHooks) hooks { return hooks{ws: h} })
 	})
 }

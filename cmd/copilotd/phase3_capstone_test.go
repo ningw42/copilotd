@@ -13,16 +13,15 @@ import (
 	"time"
 
 	"github.com/ningw42/copilotd/internal/config"
-	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/protocol/messages"
+	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/shim"
-	"github.com/ningw42/copilotd/internal/shim/shimtest"
-	"github.com/ningw42/copilotd/internal/sse"
 )
 
 const (
 	phase3RequestBody  = "{\n  \"model\": \"claude-3-5-sonnet\",\n  \"stream\": false,\n  \"messages\": [{\"role\":\"user\",\"content\":\"preserve me\"}]\n}"
 	phase3BufferedBody = "{\n  \"id\": \"msg_phase3\",\n  \"content\": [{\"text\":\"unchanged\"}]\n}\n"
+	phase3Start        = "event: message_start\ndata: " + `{"type":"message_start","message":{"id":"msg_phase3","model":"reported","usage":{"input_tokens":1,"output_tokens":2}}}` + "\n\n"
 	phase3FirstFrame   = ": vendor heartbeat\r\nid: 7\r\nevent: vendor.unknown\r\ndata: {\"opaque\":true}\r\ndata: second-line\r\n\r\n"
 	phase3Terminal     = "event: message_stop\ndata: {\"type\":\"message_stop\",\"opaque\":\"terminal\"}\n\n"
 )
@@ -138,7 +137,7 @@ func runPhase3Stream(t *testing.T, cfg config.ServeConfig, decorate func(shim.Re
 		case <-r.Context().Done():
 			return
 		}
-		_, _ = io.WriteString(w, phase3Terminal)
+		_, _ = io.WriteString(w, phase3Start+phase3Terminal)
 		_ = http.NewResponseController(w).Flush()
 	}))
 	t.Cleanup(upstream.Close)
@@ -241,46 +240,21 @@ func TestPhase3EnabledNopMatchesEmptyChainStreamingEndToEnd(t *testing.T) {
 	if enabledNop != empty {
 		t.Fatalf("enabled canonical NopShim transcript = %#v, want empty-chain transcript %#v", enabledNop, empty)
 	}
+	assertPhase3Stream(t, enabledNop)
+}
+
+func assertPhase3Stream(t *testing.T, got phase3StreamTranscript) {
+	t.Helper()
 	want := phase3StreamTranscript{
 		requestBody:  `{"stream":true,"opaque":"request-bytes"}`,
 		status:       http.StatusOK,
 		contentType:  "text/event-stream; charset=utf-8",
 		firstRead:    phase3FirstFrame,
-		responseBody: phase3FirstFrame + phase3Terminal,
+		responseBody: phase3FirstFrame + phase3Start + phase3Terminal,
 	}
-	if enabledNop != want {
-		t.Errorf("stream passthrough transcript = %#v, want exact frame and flush fidelity %#v", enabledNop, want)
+	if got != want {
+		t.Errorf("stream passthrough transcript = %#v, want exact frame and flush fidelity %#v", got, want)
 	}
-}
-
-type phase3HookCalls struct {
-	constructed atomic.Int64
-	event       atomic.Int64
-	finalize    atomic.Int64
-}
-
-type phase3IdentityShim struct{ calls *phase3HookCalls }
-
-var (
-	_ shim.EventTransformer = (*phase3IdentityShim)(nil)
-	_ shim.StreamFinalizer  = (*phase3IdentityShim)(nil)
-)
-
-func (s *phase3IdentityShim) TransformEvent(_ context.Context, frame sse.Frame) []sse.Frame {
-	s.calls.event.Add(1)
-	return []sse.Frame{frame}
-}
-
-func (s *phase3IdentityShim) Finalize(context.Context) []sse.Frame {
-	s.calls.finalize.Add(1)
-	return nil
-}
-
-func phase3IdentityRegistration(calls *phase3HookCalls) shim.Registration {
-	return shimtest.HTTP("phase3-identity-double", func(context.Context) any {
-		calls.constructed.Add(1)
-		return &phase3IdentityShim{calls: calls}
-	}, endpoint.AnthropicMessages())
 }
 
 func TestPhase3DecliningHooksPreserveBufferedRequestAndResponseEndToEnd(t *testing.T) {
@@ -308,42 +282,57 @@ func TestPhase3DecliningHooksPreserveBufferedRequestAndResponseEndToEnd(t *testi
 	}
 }
 
-func TestPhase3IdentityDoublePreservesStreamFramesAndFlushEndToEnd(t *testing.T) {
-	calls := &phase3HookCalls{}
-	got := runPhase3Stream(t, e2eConfig("gho-phase3"), withOuterShim(phase3IdentityRegistration(calls)))
-	want := phase3StreamTranscript{
-		requestBody:  `{"stream":true,"opaque":"request-bytes"}`,
-		status:       http.StatusOK,
-		contentType:  "text/event-stream; charset=utf-8",
-		firstRead:    phase3FirstFrame,
-		responseBody: phase3FirstFrame + phase3Terminal,
-	}
-	if got != want {
-		t.Errorf("identity-shim stream transcript = %#v, want exact frames and incremental first flush %#v", got, want)
-	}
-	if calls.constructed.Load() != 1 || calls.event.Load() != 2 || calls.finalize.Load() != 0 {
-		t.Errorf("stream hook dispatch = constructed:%d event:%d finalize:%d, want 1,2,0",
-			calls.constructed.Load(), calls.event.Load(), calls.finalize.Load())
+func TestPhase3ObserverPreservesStreamFramesAndFlushEndToEnd(t *testing.T) {
+	var constructed, completions atomic.Int64
+	probe := shim.Registration{Name: "observer", Enabled: true, Messages: func(context.Context) messages.Hooks {
+		constructed.Add(1)
+		return messages.Hooks{ObserveCompletion: func(c messages.Completion) {
+			if c.ResponseID != "msg_phase3" || c.Model != "reported" {
+				t.Errorf("unexpected completion: %+v", c)
+			}
+			completions.Add(1)
+		}}
+	}}
+	got := runPhase3Stream(t, e2eConfig("gho-phase3"), withOuterShim(probe))
+	assertPhase3Stream(t, got)
+	if constructed.Load() != 1 || completions.Load() != 1 {
+		t.Errorf("constructed:%d completions:%d, want 1,1", constructed.Load(), completions.Load())
 	}
 }
 
-type phase3PanickingEventShim struct{}
-
-var _ shim.EventTransformer = (*phase3PanickingEventShim)(nil)
-
-func (*phase3PanickingEventShim) TransformEvent(context.Context, sse.Frame) []sse.Frame {
-	panic("phase3-private-panic-value")
-}
-
-type phase3PostTerminalPanickingShim struct{}
-
-var _ shim.EventTransformer = (*phase3PostTerminalPanickingShim)(nil)
-
-func (*phase3PostTerminalPanickingShim) TransformEvent(_ context.Context, frame sse.Frame) []sse.Frame {
-	if frame.Type == "message_stop" {
-		return []sse.Frame{frame}
-	}
-	panic("phase3-private-suppressed-panic")
+func TestServedSSEObserverOverrun(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, phase3Start+phase3Terminal)
+	}))
+	t.Cleanup(upstream.Close)
+	cfg := e2eConfig("gho-phase3")
+	cfg.ShimHookOverrunThreshold = 100 * time.Millisecond
+	logs := newUsageReportLogs()
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	probe := shim.Registration{Name: "slow-observer", Enabled: true, Messages: func(context.Context) messages.Hooks {
+		return messages.Hooks{ObserveCompletion: func(messages.Completion) { <-release }}
+	}}
+	base := startPhase3Lifecycle(t, cfg, upstream.URL, newPhase4Logger(t, logs), withOuterShim(probe))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, body, err := performPhase4Request(nil, "POST", base+"/anthropic/v1/messages", strings.NewReader(`{"stream":true}`), func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer "+testAPIKey)
+			r.Header.Set("X-Request-Id", "slow-sse")
+		})
+		if err != nil || resp.StatusCode != 200 || string(body) != phase3Start+phase3Terminal {
+			t.Errorf("observed stream = %v %q %v", resp, body, err)
+		}
+	}()
+	// The watchdog reports the crossing before the observer returns.
+	logs.await(t, `msg="shim hook overrun"`, "shim=slow-observer", "hook=event_transform", "hook_state=in_flight", "surface=anthropic")
+	unblock()
+	<-done
+	logs.await(t, `msg="shim hook overrun"`, "shim=slow-observer", "hook=event_transform", "hook_state=returned", "surface=anthropic")
+	logs.await(t, "msg=access", "request_id=slow-sse", "outcome=clean", "frames=2", "hook_overruns=1")
 }
 
 func TestPhase3PostCommitShimPanicStaysOnStreamAndIsWarnedAndRedacted(t *testing.T) {
@@ -355,14 +344,15 @@ func TestPhase3PostCommitShimPanicStaysOnStreamAndIsWarnedAndRedacted(t *testing
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"secret\":\""+frameSecret+"\"}\n\n")
+		_, _ = io.WriteString(w, phase3Start+"event: message_stop\ndata: {\"type\":\"message_stop\",\"secret\":\""+frameSecret+"\"}\n\n")
 	}))
 	t.Cleanup(upstream.Close)
 
 	logOutput := newUsageReportLogs()
-	base := startPhase3Lifecycle(t, e2eConfig("gho-phase3"), upstream.URL, newPhase4Logger(t, logOutput), withOuterShim(shimtest.HTTP("phase3-panicking-event", func(context.Context) any {
-		return &phase3PanickingEventShim{}
-	}, endpoint.AnthropicMessages())))
+	probe := shim.Registration{Name: "phase3-panicking-event", Enabled: true, Messages: func(context.Context) messages.Hooks {
+		return messages.Hooks{ObserveCompletion: func(messages.Completion) { panic(panicSecret) }}
+	}}
+	base := startPhase3Lifecycle(t, e2eConfig("gho-phase3"), upstream.URL, newPhase4Logger(t, logOutput), withOuterShim(probe))
 
 	req, err := http.NewRequest(http.MethodPost, base+"/anthropic/v1/messages", strings.NewReader(requestSecret))
 	if err != nil {
@@ -381,14 +371,12 @@ func TestPhase3PostCommitShimPanicStaysOnStreamAndIsWarnedAndRedacted(t *testing
 		t.Fatalf("read post-commit panic response: %v", err)
 	}
 
-	const wantBody = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"copilotd: shim failed\"}}\n\n"
+	const wantBody = phase3Start + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"copilotd: shim failed\"}}\n\n"
 	if resp.StatusCode != http.StatusOK || string(body) != wantBody {
-		t.Errorf("post-commit response = status %d body %q, want committed 200 and only native shim terminal %q", resp.StatusCode, body, wantBody)
+		t.Errorf("post-commit response = status %d body %q, want committed 200 and start followed by native shim terminal %q", resp.StatusCode, body, wantBody)
 	}
+	logOutput.await(t, "msg=access", "request_id=phase3-shim-panic", "level=WARN", "outcome=shim_error", "frames=1")
 	logs := logOutput.String()
-	if !strings.Contains(logs, "level=WARN") || !strings.Contains(logs, "msg=access") || !strings.Contains(logs, "outcome=shim_error") {
-		t.Errorf("post-commit access log missing warn shim_error metadata:\n%s", logs)
-	}
 	for _, secret := range []string{requestSecret, frameSecret, panicSecret, testAPIKey, phase3CopilotToken} {
 		if strings.Contains(logs, secret) {
 			t.Errorf("post-commit logs leaked %q:\n%s", secret, logs)
@@ -401,21 +389,23 @@ func TestPhase3PostTerminalShimPanicIsSuppressedAndRedacted(t *testing.T) {
 		requestSecret  = "phase3-private-suppressed-request"
 		trailingSecret = "phase3-private-trailing-frame"
 		panicSecret    = "phase3-private-suppressed-panic"
-		terminal       = "event: message_stop\ndata: {\"type\":\"message_stop\",\"opaque\":\"safe-wire-value\"}\n\n"
+		terminal       = "event: response.failed\ndata: {\"type\":\"response.failed\",\"opaque\":\"safe-wire-value\"}\n\n"
+		trailing       = "event: response.completed\ndata: " + `{"type":"response.completed","response":{"id":"` + trailingSecret + `","status":"completed","model":"m","usage":{"input_tokens":1,"output_tokens":2}}}` + "\n\n"
 	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, terminal+"event: vendor.trailing\ndata: "+trailingSecret+"\n\n")
+		_, _ = io.WriteString(w, terminal+trailing)
 	}))
 	t.Cleanup(upstream.Close)
 
 	logOutput := newUsageReportLogs()
-	base := startPhase3Lifecycle(t, e2eConfig("gho-phase3"), upstream.URL, newPhase4Logger(t, logOutput), withOuterShim(shimtest.HTTP("phase3-post-terminal-panic", func(context.Context) any {
-		return &phase3PostTerminalPanickingShim{}
-	}, endpoint.AnthropicMessages())))
+	probe := shim.Registration{Name: "phase3-post-terminal-panic", Enabled: true, ResponsesHTTP: func(context.Context) responses.HTTPHooks {
+		return responses.HTTPHooks{ObserveCompletion: func(responses.Completion) { panic(panicSecret) }}
+	}}
+	base := startPhase3Lifecycle(t, e2eConfig("gho-phase3"), upstream.URL, newPhase4Logger(t, logOutput), withOuterShim(probe))
 
-	req, err := http.NewRequest(http.MethodPost, base+"/anthropic/v1/messages", strings.NewReader(requestSecret))
+	req, err := http.NewRequest(http.MethodPost, base+"/openai/v1/responses", strings.NewReader(requestSecret))
 	if err != nil {
 		t.Fatalf("build suppressed panic request: %v", err)
 	}
@@ -435,6 +425,7 @@ func TestPhase3PostTerminalShimPanicIsSuppressedAndRedacted(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(body) != terminal {
 		t.Errorf("suppressed panic response = status %d body %q, want only upstream terminal %q", resp.StatusCode, body, terminal)
 	}
+	logOutput.await(t, "msg=access", "request_id=phase3-suppressed-shim-panic", "outcome=clean", "frames=1")
 	logs := logOutput.String()
 	warningLines := phase4LogLinesContaining(logs, "level=WARN", "suppressed post-terminal shim error", "stage=transform", "component=internal/sse")
 	if len(warningLines) != 1 {

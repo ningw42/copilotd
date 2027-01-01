@@ -68,7 +68,6 @@ type hookRole string
 
 const (
 	hookEventTransform         hookRole = "event_transform"
-	hookStreamFinalize         hookRole = "stream_finalize"
 	hookClientMessageTransform hookRole = "client_message_transform"
 	hookServerMessageTransform hookRole = "server_message_transform"
 )

@@ -8,7 +8,6 @@ import (
 
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/shim"
-	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
@@ -72,12 +71,7 @@ func TestUsageMeterOpenAISSEUsesResponseTierWithoutRequestFallback(t *testing.T)
 	}
 	for _, response := range responses {
 		payload := syntheticOpenAICompletedEvent(response)
-		frame := sse.Frame{Type: "response.completed", Raw: append(append([]byte("event: response.completed\ndata: "), payload...), '\n', '\n')}
-		want := sse.Frame{Type: frame.Type, Raw: bytes.Clone(frame.Raw)}
-		if got := adapter.Transform(ctx, frame); !reflect.DeepEqual(got, []sse.Frame{want}) {
-			t.Fatalf("SSE frame changed: got=%#v want=%#v", got, want)
-		}
-		clear(frame.Raw)
+		observeSSEEvent(t, adapter, "response.completed", string(payload))
 	}
 	turns := sink.snapshot()
 	wantTiers := []*string{stringPointer("default"), nil}

@@ -6,7 +6,6 @@ import (
 	"github.com/ningw42/copilotd/internal/endpoint"
 	"github.com/ningw42/copilotd/internal/shim"
 	"github.com/ningw42/copilotd/internal/shimregistry"
-	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/usage"
 )
 
@@ -136,11 +135,7 @@ func TestCanonicalShimsPreserveResponsesItemIDsAndMeterNativeUsage(t *testing.T)
 			case usage.TransportSSE:
 				stream := registry.BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx).StreamAdapter(ctx, nil)
 				for _, event := range events {
-					raw := "event: " + event.name + "\ndata: " + event.payload + "\n\n"
-					got := stream.Transform(ctx, sse.Frame{Type: event.name, Raw: []byte(raw)})
-					if len(got) != 1 || got[0].Type != event.name || string(got[0].Raw) != raw {
-						t.Fatalf("%s: got %q, want one verbatim frame %q", event.name, got, raw)
-					}
+					observeSSEEvent(t, stream, event.name, event.payload)
 				}
 			case usage.TransportWebSocket:
 				server := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)

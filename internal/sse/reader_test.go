@@ -18,8 +18,8 @@ func TestReaderReadsLFFrameByEventLine(t *testing.T) {
 	if frame.Type != "message_start" {
 		t.Errorf("Type = %q, want message_start", frame.Type)
 	}
-	if string(frame.Raw) != raw {
-		t.Errorf("Raw = %q, want exact upstream bytes %q", frame.Raw, raw)
+	if string(frame.raw) != raw {
+		t.Errorf("Raw = %q, want exact upstream bytes %q", frame.raw, raw)
 	}
 
 	_, err = r.Read()
@@ -39,8 +39,8 @@ func TestReaderPreservesMultilineCRLFFrameAndUnknownType(t *testing.T) {
 	if frame.Type != "vendor.future_event" {
 		t.Errorf("Type = %q, want vendor.future_event", frame.Type)
 	}
-	if string(frame.Raw) != raw {
-		t.Errorf("Raw = %q, want exact upstream bytes %q", frame.Raw, raw)
+	if string(frame.raw) != raw {
+		t.Errorf("Raw = %q, want exact upstream bytes %q", frame.raw, raw)
 	}
 }
 
@@ -57,8 +57,8 @@ func TestReaderPrefersEventLineAndSignalsDataTypeFallback(t *testing.T) {
 	if frame.Type != "line_wins" {
 		t.Errorf("first Type = %q, want line_wins", frame.Type)
 	}
-	if string(frame.Raw) != eventRaw {
-		t.Errorf("first Raw = %q, want %q", frame.Raw, eventRaw)
+	if string(frame.raw) != eventRaw {
+		t.Errorf("first Raw = %q, want %q", frame.raw, eventRaw)
 	}
 	if fallbacks != 0 {
 		t.Errorf("fallback count after event-line frame = %d, want 0", fallbacks)
@@ -71,8 +71,8 @@ func TestReaderPrefersEventLineAndSignalsDataTypeFallback(t *testing.T) {
 	if frame.Type != "response.output_text.delta" {
 		t.Errorf("second Type = %q, want response.output_text.delta", frame.Type)
 	}
-	if string(frame.Raw) != fallbackRaw {
-		t.Errorf("second Raw = %q, want %q", frame.Raw, fallbackRaw)
+	if string(frame.raw) != fallbackRaw {
+		t.Errorf("second Raw = %q, want %q", frame.raw, fallbackRaw)
 	}
 	if fallbacks != 1 {
 		t.Errorf("fallback count after data.type frame = %d, want 1", fallbacks)
@@ -90,8 +90,8 @@ func TestReaderUsesLastRepeatedEventField(t *testing.T) {
 	if frame.Type != "response.completed" {
 		t.Errorf("Type = %q, want last event field response.completed", frame.Type)
 	}
-	if string(frame.Raw) != raw {
-		t.Errorf("Raw = %q, want exact upstream bytes %q", frame.Raw, raw)
+	if string(frame.raw) != raw {
+		t.Errorf("Raw = %q, want exact upstream bytes %q", frame.raw, raw)
 	}
 }
 
@@ -140,8 +140,8 @@ func TestReaderRepeatedEventFallbackFollowsLastField(t *testing.T) {
 			if frame.Type != tt.wantType {
 				t.Errorf("Type = %q, want %q", frame.Type, tt.wantType)
 			}
-			if string(frame.Raw) != tt.raw {
-				t.Errorf("Raw = %q, want exact upstream bytes %q", frame.Raw, tt.raw)
+			if string(frame.raw) != tt.raw {
+				t.Errorf("Raw = %q, want exact upstream bytes %q", frame.raw, tt.raw)
 			}
 			if fallbacks != tt.wantFallbacks {
 				t.Errorf("fallback count = %d, want %d", fallbacks, tt.wantFallbacks)
@@ -176,8 +176,8 @@ func TestReaderEmptyEventAndNeitherCasesUseFallback(t *testing.T) {
 			if frame.Type != tt.want {
 				t.Errorf("Type = %q, want %q", frame.Type, tt.want)
 			}
-			if string(frame.Raw) != tt.raw {
-				t.Errorf("Raw = %q, want exact upstream bytes %q", frame.Raw, tt.raw)
+			if string(frame.raw) != tt.raw {
+				t.Errorf("Raw = %q, want exact upstream bytes %q", frame.raw, tt.raw)
 			}
 			if fallbacks != 1 {
 				t.Errorf("fallback count = %d, want 1", fallbacks)
@@ -198,8 +198,8 @@ func TestReaderFallbackJoinsMultilineDataPayload(t *testing.T) {
 	if frame.Type != "response.completed" {
 		t.Errorf("Type = %q, want response.completed", frame.Type)
 	}
-	if string(frame.Raw) != raw {
-		t.Errorf("Raw = %q, want exact upstream bytes %q", frame.Raw, raw)
+	if string(frame.raw) != raw {
+		t.Errorf("Raw = %q, want exact upstream bytes %q", frame.raw, raw)
 	}
 	if fallbacks != 1 {
 		t.Errorf("fallback count = %d, want 1", fallbacks)
@@ -214,7 +214,7 @@ func TestReaderReturnsEOFForIncompleteFrameWithoutClassifyingIt(t *testing.T) {
 	if err != io.EOF {
 		t.Fatalf("Read() error = %v, want io.EOF", err)
 	}
-	if frame.Type != "" || frame.Raw != nil {
+	if frame.Type != "" || frame.raw != nil {
 		t.Errorf("Frame = %#v, want zero value for incomplete input", frame)
 	}
 	if fallbacks != 0 {
@@ -233,7 +233,7 @@ func TestReaderReturnsUpstreamReadError(t *testing.T) {
 	if !errors.Is(err, boom) {
 		t.Fatalf("Read() error = %v, want %v", err, boom)
 	}
-	if frame.Type != "" || frame.Raw != nil {
+	if frame.Type != "" || frame.raw != nil {
 		t.Errorf("Frame = %#v, want zero value for incomplete input", frame)
 	}
 }
@@ -246,7 +246,7 @@ func TestReaderAllowsNilFallbackSignal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Read() error = %v, want nil", err)
 	}
-	if frame.Type != "message" || string(frame.Raw) != raw {
+	if frame.Type != "message" || string(frame.raw) != raw {
 		t.Errorf("Frame = %#v, want message with exact raw bytes %q", frame, raw)
 	}
 }

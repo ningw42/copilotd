@@ -39,7 +39,7 @@ func enabledOpenAIUsageHTTP(ctx context.Context, sink usage.Sink) *shim.Chain {
 	return enabledUsageMeterRegistry(sink).BindHTTP(endpoint.OpenAIResponsesHTTP()).NewChain(ctx)
 }
 
-func enabledOpenAIUsageStream(ctx context.Context, sink usage.Sink) sse.FrameTransformer {
+func enabledOpenAIUsageStream(ctx context.Context, sink usage.Sink) sse.FrameObserver {
 	return enabledOpenAIUsageHTTP(ctx, sink).StreamAdapter(ctx, nil)
 }
 
@@ -59,7 +59,7 @@ func observeWSMessage(t *testing.T, server *shim.WSServerAdapter, payload []byte
 	clear(input)
 }
 
-func TestOpenAIUsageMeterRecordsRecordedSSECompletionWithoutChangingFrames(t *testing.T) {
+func TestOpenAIUsageMeterRecordsSSECompletionFromCapture(t *testing.T) {
 	file, err := os.Open(filepath.Join("testdata", "usage", "openai-responses-sse.recorded.sse"))
 	if err != nil {
 		t.Fatal(err)
@@ -79,10 +79,7 @@ func TestOpenAIUsageMeterRecordsRecordedSSECompletionWithoutChangingFrames(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := adapter.Transform(context.Background(), frame)
-		if !reflect.DeepEqual(got, []sse.Frame{frame}) {
-			t.Fatalf("Transform(%q) = %#v, want exact original frame %#v", frame.Type, got, frame)
-		}
+		adapter(frame)
 	}
 	turns := sink.snapshot()
 	if len(turns) != 1 {
@@ -112,16 +109,7 @@ func TestOpenAIUsageMeterRecordsRecordedSSECompletionWithoutChangingFrames(t *te
 func TestOpenAIUsageMeterJoinsRepeatedCRLFDataFieldsWithoutChangingTheFrame(t *testing.T) {
 	sink := &memoryUsageSink{}
 	adapter := enabledOpenAIUsageStream(context.Background(), sink)
-	frame := sse.Frame{
-		Type: "response.completed",
-		Raw:  []byte("event: response.completed\r\ndata: {\"type\":\"response.completed\",\r\ndata:\t\"response\":{\"id\":\"resp-multiline\",\"model\":\"reported-model\",\"status\":\"completed\",\r\ndata: \"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}\r\n\r\n"),
-	}
-
-	got := adapter.Transform(context.Background(), frame)
-
-	if !reflect.DeepEqual(got, []sse.Frame{frame}) {
-		t.Fatalf("Transform() = %#v, want exact original frame %#v", got, frame)
-	}
+	observeSSEFrame(t, adapter, "response.completed", []byte("event: response.completed\r\ndata: {\"type\":\"response.completed\",\r\ndata:\t\"response\":{\"id\":\"resp-multiline\",\"model\":\"reported-model\",\"status\":\"completed\",\r\ndata: \"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}\r\n\r\n"))
 	turns := sink.snapshot()
 	if len(turns) != 1 || turns[0].ResponseID != "resp-multiline" || turns[0].Model != "reported-model" ||
 		turns[0].Transport != usage.TransportSSE || turns[0].TurnIndex != 0 {
@@ -162,13 +150,7 @@ func TestOpenAIUsageMeterDeclinesNonqualifyingSSEFramesExactly(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			sink := &memoryUsageSink{}
 			adapter := enabledOpenAIUsageStream(context.Background(), sink)
-			frame := sse.Frame{Type: test.kind, Raw: []byte(test.raw)}
-
-			got := adapter.Transform(context.Background(), frame)
-
-			if !reflect.DeepEqual(got, []sse.Frame{frame}) {
-				t.Errorf("Transform() = %#v, want exact original frame %#v", got, frame)
-			}
+			observeSSEFrame(t, adapter, test.kind, []byte(test.raw))
 			if turns := sink.snapshot(); len(turns) != 0 {
 				t.Errorf("declined frame recorded Turns: %+v", turns)
 			}
@@ -183,20 +165,15 @@ func TestOpenAIUsageMeterKeepsSSECompletionsSelfContainedAcrossInterleavingAndDu
 	// Synthetic interleaved completions exercise per-completion tier ownership;
 	// no recorded fixture is modified.
 	frames := []sse.Frame{
-		{Type: "response.failed", Raw: []byte("event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n")},
-		{Type: "response.completed", Raw: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-a\",\"model\":\"model-a\",\"status\":\"completed\",\"usage\":{\"input_tokens\":41}}}\n\n")},
-		{Type: "response.incomplete", Raw: []byte("event: response.incomplete\ndata: {\"type\":\"response.incomplete\"}\n\n")},
-		{Type: "response.completed", Raw: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-b\",\"model\":\"model-b\",\"status\":\"completed\",\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":7,\"output_tokens\":8}}}\n\n")},
-		{Type: "error", Raw: []byte("event: error\ndata: {\"type\":\"error\"}\n\n")},
-		{Type: "response.completed", Raw: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-a\",\"model\":\"model-a\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n")},
-		{Type: "response.completed", Raw: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-b\",\"model\":\"model-b-duplicate\",\"status\":\"completed\",\"service_tier\":\"flex\",\"usage\":{\"input_tokens\":70,\"output_tokens\":80}}}\n\n")},
+		sse.NewFrame("response.failed", []byte("event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n")),
+		sse.NewFrame("response.completed", []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-a\",\"model\":\"model-a\",\"status\":\"completed\",\"usage\":{\"input_tokens\":41}}}\n\n")),
+		sse.NewFrame("response.incomplete", []byte("event: response.incomplete\ndata: {\"type\":\"response.incomplete\"}\n\n")),
+		sse.NewFrame("response.completed", []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-b\",\"model\":\"model-b\",\"status\":\"completed\",\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":7,\"output_tokens\":8}}}\n\n")),
+		sse.NewFrame("error", []byte("event: error\ndata: {\"type\":\"error\"}\n\n")),
+		sse.NewFrame("response.completed", []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-a\",\"model\":\"model-a\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n")),
+		sse.NewFrame("response.completed", []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-b\",\"model\":\"model-b-duplicate\",\"status\":\"completed\",\"service_tier\":\"flex\",\"usage\":{\"input_tokens\":70,\"output_tokens\":80}}}\n\n")),
 	}
-	for _, frame := range frames {
-		hookCtx := logging.WithRequestID(context.Background(), "must-not-replace-construction-correlation")
-		if got := adapter.Transform(hookCtx, frame); !reflect.DeepEqual(got, []sse.Frame{frame}) {
-			t.Fatalf("Transform(%q) = %#v, want exact original frame %#v", frame.Type, got, frame)
-		}
-	}
+	observeFrames(adapter, frames...)
 
 	turns := sink.snapshot()
 	if len(turns) != 3 {
@@ -220,12 +197,9 @@ func TestOpenAIUsageMeterKeepsSSECompletionsSelfContainedAcrossInterleavingAndDu
 func TestOpenAIUsageMeterAdvancesDuplicateSSESubmissionOrdinalWhenSinkDrops(t *testing.T) {
 	sink := &dropFirstUsageSink{}
 	adapter := enabledOpenAIUsageStream(context.Background(), sink)
-	frame := sse.Frame{Type: "response.completed", Raw: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-duplicate\",\"model\":\"reported\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n")}
-
+	raw := []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-duplicate\",\"model\":\"reported\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n")
 	for range 2 {
-		if got := adapter.Transform(context.Background(), frame); !reflect.DeepEqual(got, []sse.Frame{frame}) {
-			t.Fatalf("Transform() = %#v, want exact original frame %#v", got, frame)
-		}
+		observeSSEFrame(t, adapter, "response.completed", raw)
 	}
 
 	turns := sink.kept.snapshot()
@@ -529,23 +503,8 @@ func TestOpenAIUsageMeterIgnoresEarlierEventTierEvidence(t *testing.T) {
 	t.Run("SSE", func(t *testing.T) {
 		sink := &memoryUsageSink{}
 		adapter := enabledOpenAIUsageStream(context.Background(), sink)
-		frames := []sse.Frame{
-			{
-				Type: "response.created",
-				Raw:  []byte("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"service_tier\":\"priority\"}}\n\n"),
-			},
-			{
-				Type: "response.completed",
-				Raw:  []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-tier\",\"model\":\"reported\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"),
-			},
-		}
-		for _, frame := range frames {
-			want := sse.Frame{Type: frame.Type, Raw: bytes.Clone(frame.Raw)}
-			if got := adapter.Transform(context.Background(), frame); !reflect.DeepEqual(got, []sse.Frame{want}) {
-				t.Fatalf("frame changed: got=%#v want=%#v", got, want)
-			}
-			clear(frame.Raw)
-		}
+		observeSSEFrame(t, adapter, "response.created", []byte("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"service_tier\":\"priority\"}}\n\n"))
+		observeSSEFrame(t, adapter, "response.completed", []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-tier\",\"model\":\"reported\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"))
 		turns := sink.snapshot()
 		if len(turns) != 1 || turns[0].OpenAIServiceTier != nil {
 			t.Fatalf("Turns = %+v, want completion-local unavailable tier", turns)
@@ -605,12 +564,7 @@ func observeSyntheticOpenAICompletions(t *testing.T, transport syntheticOpenAITr
 		stream := enabledOpenAIUsageStream(ctx, sink)
 		observe = func(response []byte) {
 			payload := syntheticOpenAICompletedEvent(response)
-			frame := sse.Frame{Type: "response.completed", Raw: append(append([]byte("event: response.completed\ndata: "), payload...), '\n', '\n')}
-			want := sse.Frame{Type: frame.Type, Raw: bytes.Clone(frame.Raw)}
-			if got := stream.Transform(ctx, frame); !reflect.DeepEqual(got, []sse.Frame{want}) || &got[0].Raw[0] != &frame.Raw[0] {
-				t.Fatalf("SSE completion changed: got=%#v want=%#v", got, want)
-			}
-			clear(frame.Raw)
+			observeSSEEvent(t, stream, "response.completed", string(payload))
 		}
 	case usage.TransportWebSocket:
 		server := enabledOpenAIUsageWSServer(ctx, sink)
