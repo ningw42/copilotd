@@ -943,31 +943,6 @@ func (c *downstreamWriteFailureConn) Write(payload []byte) (int, error) {
 	}
 }
 
-type heldServerMessageShim struct {
-	entered     chan struct{}
-	release     chan struct{}
-	enteredOnce sync.Once
-	releaseOnce sync.Once
-}
-
-func newHeldServerMessageShim() *heldServerMessageShim {
-	return &heldServerMessageShim{entered: make(chan struct{}), release: make(chan struct{})}
-}
-
-func (s *heldServerMessageShim) TransformServerMessage(_ context.Context, _ *shim.Message) bool {
-	s.enteredOnce.Do(func() { close(s.entered) })
-	<-s.release
-	return true
-}
-
-func (s *heldServerMessageShim) Release() {
-	s.releaseOnce.Do(func() { close(s.release) })
-}
-
-func withHeldServerMessageShim(held *heldServerMessageShim) func(shim.Registry) shim.Registry {
-	return withOuterShim(shimtest.WS("hold-after-usage-observation", func(context.Context) any { return held }))
-}
-
 func TestServeLifecycleRetainsOpenAIWebSocketUsageObservedBeforeDownstreamWriteFailure(t *testing.T) {
 	completion := []byte(`{"type":"response.completed","response":{"id":"resp-before-write-failure","model":"reported-before-write-failure","status":"completed","usage":{"input_tokens":13,"output_tokens":21}}}`)
 	upstreamClosed := make(chan websocket.StatusCode, 1)
@@ -990,26 +965,17 @@ func TestServeLifecycleRetainsOpenAIWebSocketUsageObservedBeforeDownstreamWriteF
 	}))
 	t.Cleanup(upstream.Close)
 
-	held := newHeldServerMessageShim()
-	t.Cleanup(held.Release)
 	listener := newDownstreamWriteFailureListener(t)
+	// Server observers run in reverse order. Arm the next write after metering.
+	probe := observeCompletionProbe("after-meter", "resp-before-write-failure", listener.Arm)
 	var logs bytes.Buffer
 	base := newPhase4Logger(t, &logs)
-	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, withHeldServerMessageShim(held), listener)
+	harness := startUsageMeterServeHarness(t, upstream.URL, base, nil, withOuterShim(probe), listener)
 	conn := dialUsageMeterWebSocket(t, harness.baseURL, "websocket-downstream-write-failure")
 	t.Cleanup(func() { _ = conn.CloseNow() })
 	if err := conn.Write(context.Background(), websocket.MessageText, []byte(`{"type":"response.create"}`)); err != nil {
 		t.Fatalf("write client Message: %v", err)
 	}
-	select {
-	case <-held.entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("outer Shim did not hold the Message after the Usage meter observed it")
-	}
-	// The WebSocket handshake and usage observation are complete. The next
-	// downstream transport write is therefore the released completion itself.
-	listener.Arm()
-	held.Release()
 	select {
 	case <-listener.failed:
 	case <-time.After(2 * time.Second):
@@ -1217,7 +1183,7 @@ func TestServeLifecycleFinalizesPendingUsageWithAFreshBudgetAfterForcedDrain(t *
 	}))
 	t.Cleanup(upstream.Close)
 
-	held := newHeldServerMessageShim()
+	held := newUsageMeterHold("resp-pending-at-forced-drain")
 	t.Cleanup(held.Release)
 	logState := &blockingForcedDrainWarnState{entered: make(chan struct{}), release: make(chan struct{})}
 	t.Cleanup(logState.Release)
@@ -1228,7 +1194,7 @@ func TestServeLifecycleFinalizesPendingUsageWithAFreshBudgetAfterForcedDrain(t *
 	harness := startUsageMeterServeHarness(t, upstream.URL, base, func(cfg *config.ServeConfig) {
 		cfg.ShutdownTimeout = shutdownTimeout
 		seedLargeUsageReport(t, cfg.UsageDBPath)
-	}, withHeldServerMessageShim(held), usageBackpressureListener(t))
+	}, holdAfterUsageMeter(held), usageBackpressureListener(t))
 	slowReport := startSlowUsageResponse(t, harness, "report-during-forced-ws-drain")
 
 	// Hold SQLite's write lock from before the observation until inside the fresh
@@ -1261,7 +1227,7 @@ func TestServeLifecycleFinalizesPendingUsageWithAFreshBudgetAfterForcedDrain(t *
 	select {
 	case <-held.entered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("outer Shim did not hold the Message after usage observation")
+		t.Fatal("completion probe did not run after usage observation")
 	}
 
 	results := make(chan serveResult, 1)
@@ -1378,10 +1344,10 @@ func (h blockingForcedDrainWarnHandler) WithGroup(name string) slog.Handler {
 	return blockingForcedDrainWarnHandler{inner: h.inner.WithGroup(name), state: h.state, component: h.component}
 }
 
-// usageMeterHold holds the server Message carrying marker before the real usage
-// meter observes it; observed closes once that observation has returned.
+// Pause a chosen completion before or after the real meter, without access
+// to the Message or the ability to change what is written.
 type usageMeterHold struct {
-	marker       string
+	responseID   string
 	entered      chan struct{}
 	release      chan struct{}
 	observed     chan struct{}
@@ -1390,30 +1356,38 @@ type usageMeterHold struct {
 	observedOnce sync.Once
 }
 
-func newUsageMeterHold(marker string) *usageMeterHold {
-	return &usageMeterHold{marker: marker, entered: make(chan struct{}), release: make(chan struct{}), observed: make(chan struct{})}
+func newUsageMeterHold(responseID string) *usageMeterHold {
+	return &usageMeterHold{responseID: responseID, entered: make(chan struct{}), release: make(chan struct{}), observed: make(chan struct{})}
 }
 
 func (h *usageMeterHold) Release() { h.releaseOnce.Do(func() { close(h.release) }) }
 
-// Two completion probes bracket the real meter in reverse (server) order.
-// Neither probe needs access to the meter factory or raw Message.
-func holdBeforeUsageMeter(hold *usageMeterHold) func(shim.Registry) shim.Registry {
-	probe := func(name string, onMatch func()) shim.Registration {
-		return shim.Registration{Name: name, Enabled: true, ResponsesWS: func(context.Context) responses.WSHooks {
-			return responses.WSHooks{ObserveCompletion: func(c responses.Completion) {
-				if c.ResponseID == hold.marker {
-					onMatch()
-				}
-			}}
+func observeCompletionProbe(name, responseID string, onMatch func()) shim.Registration {
+	return shim.Registration{Name: name, Enabled: true, ResponsesWS: func(context.Context) responses.WSHooks {
+		return responses.WSHooks{ObserveCompletion: func(c responses.Completion) {
+			if c.ResponseID == responseID {
+				onMatch()
+			}
 		}}
-	}
+	}}
+}
+
+func (h *usageMeterHold) pause() {
+	h.enteredOnce.Do(func() { close(h.entered) })
+	<-h.release
+}
+
+func holdAfterUsageMeter(hold *usageMeterHold) func(shim.Registry) shim.Registry {
+	return withOuterShim(observeCompletionProbe("after-meter", hold.responseID, hold.pause))
+}
+
+// Two completion probes bracket the real meter in reverse (server) order.
+func holdBeforeUsageMeter(hold *usageMeterHold) func(shim.Registry) shim.Registry {
 	return func(registry shim.Registry) shim.Registry {
-		before := probe("before-meter", func() {
-			hold.enteredOnce.Do(func() { close(hold.entered) })
-			<-hold.release
+		before := observeCompletionProbe("before-meter", hold.responseID, hold.pause)
+		after := observeCompletionProbe("after-meter", hold.responseID, func() {
+			hold.observedOnce.Do(func() { close(hold.observed) })
 		})
-		after := probe("after-meter", func() { hold.observedOnce.Do(func() { close(hold.observed) }) })
 		return append(append(shim.Registry{after}, registry...), before)
 	}
 }

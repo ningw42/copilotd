@@ -10,7 +10,6 @@ import (
 	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/shim/internal/wire"
 	"github.com/ningw42/copilotd/internal/sse"
-	"github.com/ningw42/copilotd/internal/usage"
 )
 
 type modelRewrite func([]byte, func(string) (string, bool)) []byte
@@ -39,27 +38,6 @@ func chatCompletionsHooks(h chatcompletions.Hooks) hooks {
 
 func interactionsHooks(h interactions.Hooks) hooks {
 	return requestHooks(wire.RewriteInteractionModel, h.RewriteRequestModel, nil)
-}
-
-func responsesWSHooks(h responses.WSHooks) hooks {
-	var step hooks
-	if h.RewriteCreationModel != nil {
-		step.client = func(_ context.Context, m *Message) bool {
-			if m.Kind == MessageText {
-				m.Data = wire.RewriteCreationModel(m.Data, h.RewriteCreationModel)
-			}
-			return true
-		}
-	}
-	if h.ObserveCompletion != nil {
-		step.server = func(_ context.Context, m *Message) bool {
-			if c, ok := wire.ResponseEvent(m.Data, usage.TransportWebSocket); ok {
-				h.ObserveCompletion(c)
-			}
-			return true
-		}
-	}
-	return step
 }
 
 func bufferedObserver[C any](decode func([]byte) (C, bool), observe func(C)) func(context.Context, *Body) error {

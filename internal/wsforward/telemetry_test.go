@@ -20,7 +20,6 @@ import (
 	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim"
-	"github.com/ningw42/copilotd/internal/shim/shimtest"
 	"github.com/ningw42/copilotd/internal/sse"
 	"github.com/ningw42/copilotd/internal/upstream"
 )
@@ -104,41 +103,6 @@ func (t *websocketMonitorTimer) Reset(d time.Duration) bool {
 	t.deadline = t.clock.now.Add(d)
 	t.active = true
 	return wasActive
-}
-
-type monitoredBidirectionalShim struct {
-	clock *websocketMonitorClock
-
-	mu                sync.Mutex
-	executionHadScope bool
-	clientInvocations int
-	serverInvocations int
-}
-
-func (s *monitoredBidirectionalShim) TransformClientMessage(ctx context.Context, _ *shim.Message) bool {
-	s.mu.Lock()
-	_, s.executionHadScope = logging.RequestIDFrom(ctx)
-	s.clientInvocations++
-	s.mu.Unlock()
-	s.clock.Advance(375 * time.Millisecond)
-	return true
-}
-
-func (s *monitoredBidirectionalShim) TransformServerMessage(ctx context.Context, _ *shim.Message) bool {
-	s.mu.Lock()
-	if _, scoped := logging.RequestIDFrom(ctx); scoped {
-		s.executionHadScope = true
-	}
-	s.serverInvocations++
-	s.mu.Unlock()
-	s.clock.Advance(375 * time.Millisecond)
-	return true
-}
-
-func (s *monitoredBidirectionalShim) snapshot() (bool, int, int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.executionHadScope, s.clientInvocations, s.serverInvocations
 }
 
 type telemetryStreamObserver struct{}
@@ -472,7 +436,6 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 		upstreamRequestID = "ws-hook-upstream"
 	)
 	clock := newWebSocketMonitorClock()
-	hooks := &monitoredBidirectionalShim{clock: clock}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Request-Id", upstreamRequestID)
 		conn, err := websocket.Accept(w, r, nil)
@@ -481,14 +444,13 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 			return
 		}
 		defer func() { _ = conn.CloseNow() }()
-		if err := conn.Write(context.Background(), websocket.MessageText, []byte("server-first")); err != nil {
+		if err := conn.Write(context.Background(), websocket.MessageText, []byte(completion)); err != nil {
 			return
 		}
-		kind, payload, err := conn.Read(context.Background())
-		if err != nil {
+		if _, _, err := conn.Read(context.Background()); err != nil {
 			return
 		}
-		if err := conn.Write(context.Background(), kind, payload); err != nil {
+		if err := conn.Write(context.Background(), websocket.MessageBinary, []byte(completion)); err != nil {
 			return
 		}
 		_ = conn.Close(websocket.StatusNormalClosure, "done")
@@ -503,9 +465,15 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 	proxyLogger := logging.ForComponent(base, "internal/wsforward")
 	shimLogger := logging.ForComponent(base, "internal/shim")
 	provider := identity.NewStatic(identity.Credential{BaseURL: upstream.URL, Token: "private-copilot-token"}, true)
-	registry := shim.Registry{shimtest.WS("observed-bidirectional", func(context.Context) any {
-		return hooks
-	})}
+	registry := wsRegistry("observed-bidirectional", func(context.Context) responses.WSHooks {
+		return responses.WSHooks{
+			RewriteCreationModel: func(string) (string, bool) {
+				clock.Advance(375 * time.Millisecond)
+				return "", false
+			},
+			ObserveCompletion: func(responses.Completion) { clock.Advance(375 * time.Millisecond) },
+		}
+	})
 	proxy := New(newTestCaller(provider, proxyLogger), time.Second, time.Second, 1<<20,
 		registry, proxyLogger, shimLogger, 375*time.Millisecond, WsMetrics{}, WithShimMonitorClock(clock))
 	defer func() {
@@ -517,8 +485,11 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 	}()
 
 	publications := make(chan requestsummary.Publication, 1)
+	cancelHandshake := make(chan context.CancelFunc, 1)
 	downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := logging.WithRequestID(r.Context(), requestID)
+		ctx, cancel := context.WithCancel(logging.WithRequestID(r.Context(), requestID))
+		defer cancel()
+		cancelHandshake <- cancel
 		ctx = logging.With(ctx,
 			slog.String(logging.SurfaceKey, endpoint.OpenAI.String()),
 			slog.String(logging.InboundKey, "GET /openai/v1/responses"),
@@ -540,14 +511,16 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 	defer func() { _ = client.CloseNow() }()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if _, payload, err := client.Read(ctx); err != nil || string(payload) != "server-first" {
-		t.Fatalf("server-first message = %q, %v", payload, err)
+	if kind, payload, err := client.Read(ctx); err != nil || kind != websocket.MessageText || string(payload) != completion {
+		t.Fatalf("server-first Message = %v %q, %v", kind, payload, err)
 	}
-	if err := client.Write(ctx, websocket.MessageText, []byte("client-echo")); err != nil {
-		t.Fatalf("write client message: %v", err)
+	// The handshake supplies log correlation, not the lifetime of either pump.
+	(<-cancelHandshake)()
+	if err := client.Write(ctx, websocket.MessageText, []byte(creation)); err != nil {
+		t.Fatalf("write client Message: %v", err)
 	}
-	if _, payload, err := client.Read(ctx); err != nil || string(payload) != "client-echo" {
-		t.Fatalf("echoed message = %q, %v", payload, err)
+	if kind, payload, err := client.Read(ctx); err != nil || kind != websocket.MessageBinary || string(payload) != completion {
+		t.Fatalf("second Message = %v %q, %v", kind, payload, err)
 	}
 	_, _, _ = client.Read(ctx)
 	publication := <-publications
@@ -564,10 +537,6 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 	}
 	if !foundOverruns {
 		t.Fatalf("publication attributes = %#v, want %#v", publication.Attrs, wantOverruns)
-	}
-	hadScope, clientCalls, serverCalls := hooks.snapshot()
-	if hadScope || clientCalls != 1 || serverCalls != 2 {
-		t.Fatalf("hook execution scope/calls = scoped:%t client:%d server:%d, want false/1/2", hadScope, clientCalls, serverCalls)
 	}
 	var overrunLines []string
 	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
@@ -595,101 +564,62 @@ func TestProxyMonitorsBothDirectionsWithCorrelatedScopeAndProcessRootedExecution
 	}
 }
 
-func TestProxyDroppedClientMessageIsNotForwardedOrCounted(t *testing.T) {
-	observed := &recordingWsMetrics{}
-	var logs bytes.Buffer
-	registry := shim.Registry{shimtest.WS("drop-client-message", func(context.Context) any {
-		return clientMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
-			return string(message.Data) != "drop"
-		})
-	})}
-	received := make(chan string, 1)
-	client, handlerDone, resultSummaries, cleanup := startTelemetrySessionWithRegistry(
-		t,
-		slog.New(slog.NewTextHandler(&logs, nil)),
-		observed,
-		1<<20,
-		registry,
-		func(conn *websocket.Conn) {
-			kind, data, err := conn.Read(context.Background())
-			if err != nil {
+func TestProxyCountsEverySuccessfulWriteWithPostOverrideBytes(t *testing.T) {
+	const rewritten = `{"type":"response.create","model":"replacement"}`
+	var lookups, completions int
+	registry := wsRegistry("both", func(context.Context) responses.WSHooks {
+		return responses.WSHooks{
+			RewriteCreationModel: func(string) (string, bool) {
+				lookups++
+				return "replacement", true
+			},
+			ObserveCompletion: func(responses.Completion) { completions++ },
+		}
+	})
+	client, done, summaries, cleanup := startTelemetrySessionWithRegistry(t, slog.New(slog.DiscardHandler), &recordingWsMetrics{}, 1<<20, registry, func(conn *websocket.Conn) {
+		for {
+			kind, payload, err := conn.Read(t.Context())
+			if err != nil || conn.Write(t.Context(), kind, payload) != nil {
 				return
 			}
-			received <- string(data)
-			_ = conn.Write(context.Background(), kind, []byte("ack"))
-			_, _, _ = conn.Read(context.Background())
-		},
-	)
+		}
+	})
 	defer cleanup()
-
-	for _, data := range []string{"drop", "keep"} {
-		if err := client.Write(context.Background(), websocket.MessageText, []byte(data)); err != nil {
-			t.Fatalf("write %q: %v", data, err)
-		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	if _, _, err := client.Read(ctx); err != nil {
-		t.Fatalf("read upstream acknowledgment: %v", err)
+	messages := []struct {
+		kind        websocket.MessageType
+		input, want string
+	}{
+		{websocket.MessageText, creation, rewritten},
+		{websocket.MessageBinary, creation, creation},
+		{websocket.MessageBinary, "\x00\xff", "\x00\xff"},
+		{websocket.MessageText, "", ""},
+		{websocket.MessageText, completion, completion},
+		{websocket.MessageBinary, completion, completion},
 	}
-	select {
-	case got := <-received:
-		if got != "keep" {
-			t.Errorf("upstream message = %q, want keep", got)
+	var total int64
+	for _, msg := range messages {
+		if err := client.Write(ctx, msg.kind, []byte(msg.input)); err != nil {
+			t.Fatal(err)
 		}
-	case <-ctx.Done():
-		t.Fatal("kept message was not forwarded")
+		kind, data, err := client.Read(ctx)
+		if err != nil || kind != msg.kind || string(data) != msg.want {
+			t.Fatalf("echo = (%v, %q, %v), want (%v, %q)", kind, data, err, msg.kind, msg.want)
+		}
+		total += int64(len(msg.want))
 	}
 	if err := client.Close(websocket.StatusNormalClosure, "done"); err != nil {
-		t.Fatalf("close client: %v", err)
+		t.Fatal(err)
 	}
-	waitForHandler(t, handlerDone)
-
-	result := publishedSessionResult(t, resultSummaries)
-	if result.MsgsC2U != 1 || result.BytesC2U != 4 {
-		t.Errorf("client-to-upstream session result = %#v, want one four-byte message", result)
+	waitForHandler(t, done)
+	if lookups != 1 || completions != 2 {
+		t.Errorf("lookups = %d, completions = %d; want 1 and 2", lookups, completions)
 	}
-}
-
-func TestProxyDroppedServerMessageIsNotForwardedOrCounted(t *testing.T) {
-	observed := &recordingWsMetrics{}
-	var logs bytes.Buffer
-	registry := shim.Registry{shimtest.WS("drop-server-message", func(context.Context) any {
-		return serverMessageTransformFunc(func(_ context.Context, message *shim.Message) bool {
-			return string(message.Data) != "drop"
-		})
-	})}
-	client, handlerDone, resultSummaries, cleanup := startTelemetrySessionWithRegistry(
-		t,
-		slog.New(slog.NewTextHandler(&logs, nil)),
-		observed,
-		1<<20,
-		registry,
-		func(conn *websocket.Conn) {
-			_ = conn.Write(context.Background(), websocket.MessageText, []byte("drop"))
-			_ = conn.Write(context.Background(), websocket.MessageText, []byte("keep"))
-			_, _, _ = conn.Read(context.Background())
-		},
-	)
-	defer cleanup()
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_, data, err := client.Read(ctx)
-	if err != nil {
-		t.Fatalf("read kept server message: %v", err)
-	}
-	if string(data) != "keep" {
-		t.Errorf("server message = %q, want keep", data)
-	}
-	if err := client.Close(websocket.StatusNormalClosure, "done"); err != nil {
-		t.Fatalf("close client: %v", err)
-	}
-	waitForHandler(t, handlerDone)
-
-	result := publishedSessionResult(t, resultSummaries)
-	if result.MsgsU2C != 1 || result.BytesU2C != 4 {
-		t.Errorf("upstream-to-client session result = %#v, want one four-byte message", result)
+	result := publishedSessionResult(t, summaries)
+	count := int64(len(messages))
+	if result.MsgsC2U != count || result.BytesC2U != total || result.MsgsU2C != count || result.BytesU2C != total {
+		t.Errorf("session = %+v, want %d Messages and %d bytes each way", result, count, total)
 	}
 }
 
@@ -700,11 +630,9 @@ func TestProxyClientMessageShimPanicIsWarnedAndRedacted(t *testing.T) {
 	)
 	observed := &recordingWsMetrics{}
 	var logs bytes.Buffer
-	registry := shim.Registry{shimtest.WS("panicking-client-message", func(context.Context) any {
-		return clientMessageTransformFunc(func(context.Context, *shim.Message) bool {
-			panic(panicSecret)
-		})
-	})}
+	registry := wsRegistry("panicking-client-message", func(context.Context) responses.WSHooks {
+		return responses.WSHooks{RewriteCreationModel: func(string) (string, bool) { panic(panicSecret) }}
+	})
 	upstreamClosed := make(chan websocket.StatusCode, 1)
 	client, handlerDone, resultSummaries, cleanup := startTelemetrySessionWithRegistry(
 		t,
@@ -721,7 +649,7 @@ func TestProxyClientMessageShimPanicIsWarnedAndRedacted(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := client.Write(ctx, websocket.MessageText, []byte(messageSecret)); err != nil {
+	if err := client.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"`+messageSecret+`"}`)); err != nil {
 		t.Fatalf("write panic trigger: %v", err)
 	}
 	_, _, err := client.Read(ctx)
@@ -745,6 +673,9 @@ func TestProxyClientMessageShimPanicIsWarnedAndRedacted(t *testing.T) {
 	result := publishedSessionResult(t, resultSummaries)
 	if result.Terminal != requestsummary.WebSocketError || result.CloseCode != int(websocket.StatusInternalError) {
 		t.Errorf("panic session result = %#v, want error/1011", result)
+	}
+	if result.MsgsC2U != 0 || result.BytesC2U != 0 {
+		t.Errorf("session counted the unwritten creation: %+v", result)
 	}
 	logText := logs.String()
 	for _, secret := range []string{panicSecret, messageSecret, "private-copilot-token"} {

@@ -120,12 +120,11 @@ func TestCanonicalShimsPreserveResponsesItemIDsAndMeterNativeUsage(t *testing.T)
 	// One output index, deliberately different IDs at each point in its lifecycle.
 	events := []struct {
 		name    string
-		kind    shim.MessageKind
 		payload string
 	}{
-		{"response.output_item.added", shim.MessageText, `{"type":"response.output_item.added","output_index":0,"item":{"id":"item-first"}}`},
-		{"response.output_text.delta", shim.MessageText, `{"type":"response.output_text.delta","output_index":0,"item_id":"item-delta","delta":"hello"}`},
-		{"response.completed", shim.MessageBinary, `{"type":"response.completed","response":{"id":"response-upstream","model":"model-upstream","status":"completed","output":[{"id":"item-final","content":[ 1, 2 ]}],"usage":{"input_tokens":13,"output_tokens":21}}}`},
+		{"response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"item-first"}}`},
+		{"response.output_text.delta", `{"type":"response.output_text.delta","output_index":0,"item_id":"item-delta","delta":"hello"}`},
+		{"response.completed", `{"type":"response.completed","response":{"id":"response-upstream","model":"model-upstream","status":"completed","output":[{"id":"item-final","content":[ 1, 2 ]}],"usage":{"input_tokens":13,"output_tokens":21}}}`},
 	}
 	for _, transport := range []usage.Transport{usage.TransportSSE, usage.TransportWebSocket} {
 		t.Run(string(transport), func(t *testing.T) {
@@ -149,10 +148,7 @@ func TestCanonicalShimsPreserveResponsesItemIDsAndMeterNativeUsage(t *testing.T)
 			case usage.TransportWebSocket:
 				server := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx).WSServerAdapter(ctx, nil)
 				for _, event := range events {
-					msg := &shim.Message{Kind: event.kind, Data: []byte(event.payload)}
-					if emit := server(ctx, msg); !emit || msg.Kind != event.kind || string(msg.Data) != event.payload {
-						t.Fatalf("%s: emit=%t kind=%v data=%q, want %v %q", event.name, emit, msg.Kind, msg.Data, event.kind, event.payload)
-					}
+					observeWSMessage(t, server, []byte(event.payload))
 				}
 			}
 

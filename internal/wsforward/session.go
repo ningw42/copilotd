@@ -25,8 +25,16 @@ type pumpOperation int
 const (
 	readOperation pumpOperation = iota
 	writeOperation
-	transformOperation
+	hookOperation
 )
+
+// Each peer owns the adapter for Messages read from its connection.
+type pumpPeer struct {
+	conn    *websocket.Conn
+	id      sessionPeer
+	rewrite *shim.WSClientAdapter
+	observe *shim.WSServerAdapter
+}
 
 type pumpStats struct {
 	messages int64
@@ -51,7 +59,7 @@ type sessionResult struct {
 // runSession pumps messages in both directions until either peer fails. Pump
 // goroutines rendezvous here before returning so the terminal close frames are
 // sent before errgroup cancellation tears down the sibling connection.
-func runSession(drainCtx, baseCtx context.Context, client, upstream *websocket.Conn, writeTimeout time.Duration, maxMessageBytes int64, clientToUpstreamTransform, upstreamToClientTransform shim.MessageTransform) sessionResult {
+func runSession(drainCtx, baseCtx context.Context, client, upstream *websocket.Conn, writeTimeout time.Duration, maxMessageBytes int64, rewrite *shim.WSClientAdapter, observe *shim.WSServerAdapter) sessionResult {
 	client.SetReadLimit(maxMessageBytes)
 	upstream.SetReadLimit(maxMessageBytes)
 
@@ -62,17 +70,19 @@ func runSession(drainCtx, baseCtx context.Context, client, upstream *websocket.C
 	terminal := make(chan pumpFailure, 2)
 	release := make(chan struct{})
 	var clientToUpstream, upstreamToClient pumpStats
-	startPump := func(source, destination *websocket.Conn, sourcePeer, destinationPeer sessionPeer, stats *pumpStats, transform shim.MessageTransform) {
+	startPump := func(source, destination pumpPeer, stats *pumpStats) {
 		group.Go(func() error {
-			observed, failure := pump(pumpCtx, source, destination, sourcePeer, destinationPeer, writeTimeout, transform)
+			observed, failure := pump(pumpCtx, source, destination, writeTimeout)
 			*stats = observed
 			terminal <- failure
 			<-release
 			return failure.err
 		})
 	}
-	startPump(client, upstream, clientPeer, upstreamPeer, &clientToUpstream, clientToUpstreamTransform)
-	startPump(upstream, client, upstreamPeer, clientPeer, &upstreamToClient, upstreamToClientTransform)
+	clientSide := pumpPeer{conn: client, id: clientPeer, rewrite: rewrite}
+	upstreamSide := pumpPeer{conn: upstream, id: upstreamPeer, observe: observe}
+	startPump(clientSide, upstreamSide, &clientToUpstream)
+	startPump(upstreamSide, clientSide, &upstreamToClient)
 
 	var failure pumpFailure
 	shutdown := false
@@ -106,64 +116,55 @@ func resultFrom(clientToUpstream, upstreamToClient pumpStats, code websocket.Sta
 	}
 }
 
-func pump(ctx context.Context, source, destination *websocket.Conn, sourcePeer, destinationPeer sessionPeer, writeTimeout time.Duration, transform shim.MessageTransform) (pumpStats, pumpFailure) {
+func pump(ctx context.Context, source, destination pumpPeer, writeTimeout time.Duration) (pumpStats, pumpFailure) {
 	var stats pumpStats
 	for {
-		messageType, payload, err := source.Read(ctx)
+		messageType, payload, err := source.conn.Read(ctx)
 		if err != nil {
-			return stats, pumpFailure{peer: sourcePeer, operation: readOperation, err: err}
+			return stats, pumpFailure{peer: source.id, operation: readOperation, err: err}
 		}
-		if transform != nil {
-			message := shim.Message{Kind: kindFromType(messageType), Data: payload}
-			emit, panicked := invokeMessageTransform(ctx, transform, &message)
-			if panicked {
-				return stats, pumpFailure{peer: sourcePeer, operation: transformOperation, err: errMessageTransformPanic}
-			}
-			if !emit {
-				continue
-			}
-			messageType, payload = typeFromKind(message.Kind), message.Data
+		if source.rewrite != nil {
+			err = invokeHook(func() {
+				payload = source.rewrite.RewriteCreationModel(kindFromType(messageType), payload)
+			})
+		} else if source.observe != nil {
+			err = invokeHook(func() { source.observe.Observe(payload) })
+		}
+		if err != nil {
+			return stats, pumpFailure{peer: source.id, operation: hookOperation, err: err}
 		}
 
 		writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
-		err = destination.Write(writeCtx, messageType, payload)
+		err = destination.conn.Write(writeCtx, messageType, payload)
 		writeCtxErr := writeCtx.Err()
 		cancel()
 		if err != nil {
 			if errors.Is(writeCtxErr, context.DeadlineExceeded) {
 				err = context.DeadlineExceeded
 			}
-			return stats, pumpFailure{peer: destinationPeer, operation: writeOperation, err: err}
+			return stats, pumpFailure{peer: destination.id, operation: writeOperation, err: err}
 		}
 		stats.messages++
 		stats.bytes += int64(len(payload))
 	}
 }
 
-var errMessageTransformPanic = errors.New("message transform panicked")
-
-func invokeMessageTransform(ctx context.Context, transform shim.MessageTransform, message *shim.Message) (emit bool, panicked bool) {
+// Recover only around Shim execution, never around transport reads or writes.
+func invokeHook(invoke func()) (err error) {
 	defer func() {
 		if recover() != nil {
-			emit = false
-			panicked = true
+			err = errors.New("WebSocket Shim hook panicked")
 		}
 	}()
-	return transform(ctx, message), false
+	invoke()
+	return nil
 }
 
 func kindFromType(messageType websocket.MessageType) shim.MessageKind {
-	if messageType == websocket.MessageBinary {
-		return shim.MessageBinary
+	if messageType == websocket.MessageText {
+		return shim.MessageText
 	}
-	return shim.MessageText
-}
-
-func typeFromKind(kind shim.MessageKind) websocket.MessageType {
-	if kind == shim.MessageBinary {
-		return websocket.MessageBinary
-	}
-	return websocket.MessageText
+	return shim.MessageBinary
 }
 
 func terminalClose(failure pumpFailure, shutdown bool) (websocket.StatusCode, string) {

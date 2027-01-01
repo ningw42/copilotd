@@ -20,20 +20,19 @@ func (benchmarkPostCommitHooks) TransformEvent(_ context.Context, frame sse.Fram
 
 func (benchmarkPostCommitHooks) Finalize(context.Context) []sse.Frame { return nil }
 
-func (benchmarkPostCommitHooks) TransformClientMessage(context.Context, *Message) bool { return true }
-
-func (benchmarkPostCommitHooks) TransformServerMessage(context.Context, *Message) bool { return true }
-
 var (
-	benchmarkFrames []sse.Frame
-	benchmarkEmit   bool
+	benchmarkFrames  []sse.Frame
+	benchmarkPayload []byte
 )
 
 func BenchmarkHookMonitoring(b *testing.B) {
 	ctx := context.Background()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	newProbe := func(context.Context) any { return benchmarkPostCommitHooks{} }
-	registry := Registry{shimtest.HTTP("benchmark", newProbe, endpoint.OpenAIResponsesHTTP()), shimtest.WS("ws-benchmark", newProbe)}
+	registry := Registry{
+		shimtest.HTTP("benchmark", newProbe, endpoint.OpenAIResponsesHTTP()),
+		wsProbe("ws-benchmark", func(string) {}),
+	}
 
 	for _, monitoring := range []struct {
 		name      string
@@ -56,22 +55,22 @@ func BenchmarkHookMonitoring(b *testing.B) {
 		b.Run("websocket_client_message/"+monitoring.name, func(b *testing.B) {
 			chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 			adapter := chain.WSClientAdapter(ctx, NewMonitor(logger, monitoring.threshold))
-			message := Message{Kind: MessageText, Data: []byte(`{"type":"response.create"}`)}
+			message := []byte(wsCreation)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				benchmarkEmit = adapter(ctx, &message)
+				benchmarkPayload = adapter.RewriteCreationModel(MessageText, message)
 			}
 		})
 
 		b.Run("websocket_server_message/"+monitoring.name, func(b *testing.B) {
 			chain := registry.BindWS(endpoint.OpenAIResponsesWS()).NewChain(ctx)
 			adapter := chain.WSServerAdapter(ctx, NewMonitor(logger, monitoring.threshold))
-			message := Message{Kind: MessageText, Data: []byte(`{"type":"response.output_text.delta"}`)}
+			message := []byte(responsesCompletion)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				benchmarkEmit = adapter(ctx, &message)
+				adapter.Observe(message)
 			}
 		})
 	}

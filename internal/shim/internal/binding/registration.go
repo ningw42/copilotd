@@ -1,4 +1,4 @@
-// Package binding keeps the temporary legacy factory slots private to the
+// Package binding keeps the temporary legacy HTTP factory slots private to the
 // framework and its transport test probes. Only Registration is re-exported.
 package binding
 
@@ -28,14 +28,12 @@ type Registration struct {
 	Interactions    Factory[interactions.Hooks]
 
 	http map[endpoint.HTTPForward]Factory[any]
-	ws   Factory[any]
 }
 
 // Bridge is temporary (#323). Each concrete binding can migrate independently.
-func Bridge(r Registration, http map[endpoint.HTTPForward]Factory[any], ws Factory[any]) Registration {
-	r.http, r.ws = http, ws
+func Bridge(r Registration, http map[endpoint.HTTPForward]Factory[any]) Registration {
+	r.http = http
 	return r
 }
 
 func LegacyHTTP(r Registration, ep endpoint.HTTPForward) Factory[any] { return r.http[ep] }
-func LegacyWS(r Registration) Factory[any]                            { return r.ws }

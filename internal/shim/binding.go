@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/ningw42/copilotd/internal/endpoint"
+	"github.com/ningw42/copilotd/internal/protocol/responses"
 	"github.com/ningw42/copilotd/internal/requestsummary"
 	"github.com/ningw42/copilotd/internal/shim/internal/binding"
 )
@@ -71,10 +72,7 @@ func (r Registry) BindWS(ep endpoint.WSForward) Plan {
 		return Plan{}
 	}
 	return r.project(func(row Registration) binding.Factory[hooks] {
-		if row.ResponsesWS != nil {
-			return adapt(row.ResponsesWS, responsesWSHooks)
-		}
-		return adapt(binding.LegacyWS(row), bridgeWS)
+		return adapt(row.ResponsesWS, func(h responses.WSHooks) hooks { return hooks{ws: h} })
 	})
 }
 
