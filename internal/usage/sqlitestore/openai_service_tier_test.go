@@ -24,8 +24,8 @@ func TestStoreRoundTripsNullableOpenAIServiceTierExactly(t *testing.T) {
 	for index, serviceTier := range values {
 		requested := fmt.Sprintf("requested-%d", index)
 		store.Record(usage.Turn{
-			At: time.UnixMilli(int64(index + 1)), RequestID: "request", ResponseID: fmt.Sprintf("response-%d", index),
-			Model: fmt.Sprintf("reported-%d", index), RequestedModel: &requested, OpenAIServiceTier: serviceTier,
+			At: time.UnixMilli(int64(index + 1)), RequestID: "request", CompletionID: fmt.Sprintf("response-%d", index),
+			Model: fmt.Sprintf("reported-%d", index), RequestedModel: &requested, Evidence: usage.Evidence{ServiceTier: serviceTier},
 			Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2},
 		})
 	}
@@ -65,7 +65,7 @@ func TestStoreIgnoresOpenAIServiceTierOnAnthropicTurns(t *testing.T) {
 	path, store := openStore(t, io.Discard)
 	serviceTier := "unsupported-metadata"
 	store.Record(usage.Turn{
-		At: time.UnixMilli(1), ResponseID: "message", Model: "reported", OpenAIServiceTier: &serviceTier,
+		At: time.UnixMilli(1), CompletionID: "message", Model: "reported", Evidence: usage.Evidence{ServiceTier: &serviceTier},
 		Transport: usage.TransportBuffered, Usage: usage.AnthropicUsage{InputTokens: 1, OutputTokens: 2},
 	})
 	if report := closeStore(t, store); report.FinalFlushLosses != 0 || report.RuntimeWriteLosses != 0 || !report.DriverCleanupCompleted {

@@ -167,8 +167,8 @@ func TestCanonicalShimsPreserveResponsesItemIDsAndMeterNativeUsage(t *testing.T)
 				t.Fatalf("recorded Turns = %+v, want one completion", turns)
 			}
 			turn := turns[0]
-			native := turn.Usage.(usage.OpenAIUsage)
-			if turn.ResponseID != "response-upstream" || turn.Model != "model-upstream" ||
+			native := turn.Usage.(usage.ResponsesUsage)
+			if turn.CompletionID != "response-upstream" || turn.Model != "model-upstream" ||
 				turn.Transport != transport || native.InputTokens != 13 || native.OutputTokens != 21 {
 				t.Errorf("upstream-basis Turn = %+v usage=%+v", turn, native)
 			}

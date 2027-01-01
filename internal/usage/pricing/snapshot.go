@@ -13,19 +13,18 @@ import (
 	"slices"
 	"sort"
 	"unicode/utf8"
+
+	"github.com/ningw42/copilotd/internal/usage/modelmatch"
 )
 
 var selectedProviders = [...]string{"openai", "anthropic", "google", "xai"}
 
 // ErrProjectionLimit reports that a caller's retained-identity budget cannot
-// hold this otherwise valid snapshot projection.
+// hold the snapshot projection or its report-time matcher.
 var ErrProjectionLimit = errors.New("pricing snapshot identity projection exceeds limit")
 
 // Identity names one model in its original-provider namespace.
-type Identity struct {
-	Provider string
-	Model    string
-}
+type Identity = modelmatch.Identity
 
 // Rates is one USD-per-million-token rate vector. Each nil rate is absent; a
 // non-nil zero remains an explicitly reported zero.

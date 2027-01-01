@@ -5,7 +5,7 @@ import (
 	"iter"
 )
 
-// NativeCount declares one Surface-native token count of U. Its name is also
+// NativeCount declares one Protocol-native token count of U. Its name is also
 // the storage column, the Usage report metric name and the report wire key.
 // Its path locates the count inside the provider's usage object, with a dot
 // separating a detail container from the count within it. A required count
@@ -62,7 +62,7 @@ func optionalCount[U Usage](name, path string, field func(*U) **int64) NativeCou
 	}
 }
 
-// Projection is one Surface's complete native count projection in its fixed
+// Projection is one Protocol's complete native count projection in its fixed
 // declaration order. It is the only source of that order: any vector with one
 // nullable value per count follows it, and consumers build such vectors only by
 // iterating All. A Projection is an immutable value that shares its storage.
@@ -108,27 +108,27 @@ func (p Projection[U]) Usage(values []*int64) (U, error) {
 	return native, nil
 }
 
-// AnthropicProjection is the frozen seven-count Messages projection.
-func AnthropicProjection() Projection[AnthropicUsage] { return anthropicProjection }
+// MessagesProjection is the frozen seven-count Messages projection.
+func MessagesProjection() Projection[MessagesUsage] { return messagesProjection }
 
-// OpenAIProjection is the frozen six-count Responses projection.
-func OpenAIProjection() Projection[OpenAIUsage] { return openAIProjection }
+// ResponsesProjection is the frozen six-count Responses projection.
+func ResponsesProjection() Projection[ResponsesUsage] { return responsesProjection }
 
-var anthropicProjection = Projection[AnthropicUsage]{counts: []NativeCount[AnthropicUsage]{
-	requiredCount("input_tokens", "input_tokens", func(u *AnthropicUsage) *int64 { return &u.InputTokens }),
-	requiredCount("output_tokens", "output_tokens", func(u *AnthropicUsage) *int64 { return &u.OutputTokens }),
-	optionalCount("cache_creation_input_tokens", "cache_creation_input_tokens", func(u *AnthropicUsage) **int64 { return &u.CacheCreationInputTokens }),
-	optionalCount("cache_read_input_tokens", "cache_read_input_tokens", func(u *AnthropicUsage) **int64 { return &u.CacheReadInputTokens }),
-	optionalCount("ephemeral_5m_input_tokens", "cache_creation.ephemeral_5m_input_tokens", func(u *AnthropicUsage) **int64 { return &u.Ephemeral5mInputTokens }),
-	optionalCount("ephemeral_1h_input_tokens", "cache_creation.ephemeral_1h_input_tokens", func(u *AnthropicUsage) **int64 { return &u.Ephemeral1hInputTokens }),
-	optionalCount("thinking_tokens", "output_tokens_details.thinking_tokens", func(u *AnthropicUsage) **int64 { return &u.ThinkingTokens }),
+var messagesProjection = Projection[MessagesUsage]{counts: []NativeCount[MessagesUsage]{
+	requiredCount("input_tokens", "input_tokens", func(u *MessagesUsage) *int64 { return &u.InputTokens }),
+	requiredCount("output_tokens", "output_tokens", func(u *MessagesUsage) *int64 { return &u.OutputTokens }),
+	optionalCount("cache_creation_input_tokens", "cache_creation_input_tokens", func(u *MessagesUsage) **int64 { return &u.CacheCreationInputTokens }),
+	optionalCount("cache_read_input_tokens", "cache_read_input_tokens", func(u *MessagesUsage) **int64 { return &u.CacheReadInputTokens }),
+	optionalCount("ephemeral_5m_input_tokens", "cache_creation.ephemeral_5m_input_tokens", func(u *MessagesUsage) **int64 { return &u.Ephemeral5mInputTokens }),
+	optionalCount("ephemeral_1h_input_tokens", "cache_creation.ephemeral_1h_input_tokens", func(u *MessagesUsage) **int64 { return &u.Ephemeral1hInputTokens }),
+	optionalCount("thinking_tokens", "output_tokens_details.thinking_tokens", func(u *MessagesUsage) **int64 { return &u.ThinkingTokens }),
 }}
 
-var openAIProjection = Projection[OpenAIUsage]{counts: []NativeCount[OpenAIUsage]{
-	requiredCount("input_tokens", "input_tokens", func(u *OpenAIUsage) *int64 { return &u.InputTokens }),
-	requiredCount("output_tokens", "output_tokens", func(u *OpenAIUsage) *int64 { return &u.OutputTokens }),
-	optionalCount("cached_tokens", "input_tokens_details.cached_tokens", func(u *OpenAIUsage) **int64 { return &u.CachedTokens }),
-	optionalCount("cache_write_tokens", "input_tokens_details.cache_write_tokens", func(u *OpenAIUsage) **int64 { return &u.CacheWriteTokens }),
-	optionalCount("reasoning_tokens", "output_tokens_details.reasoning_tokens", func(u *OpenAIUsage) **int64 { return &u.ReasoningTokens }),
-	optionalCount("total_tokens", "total_tokens", func(u *OpenAIUsage) **int64 { return &u.TotalTokens }),
+var responsesProjection = Projection[ResponsesUsage]{counts: []NativeCount[ResponsesUsage]{
+	requiredCount("input_tokens", "input_tokens", func(u *ResponsesUsage) *int64 { return &u.InputTokens }),
+	requiredCount("output_tokens", "output_tokens", func(u *ResponsesUsage) *int64 { return &u.OutputTokens }),
+	optionalCount("cached_tokens", "input_tokens_details.cached_tokens", func(u *ResponsesUsage) **int64 { return &u.CachedTokens }),
+	optionalCount("cache_write_tokens", "input_tokens_details.cache_write_tokens", func(u *ResponsesUsage) **int64 { return &u.CacheWriteTokens }),
+	optionalCount("reasoning_tokens", "output_tokens_details.reasoning_tokens", func(u *ResponsesUsage) **int64 { return &u.ReasoningTokens }),
+	optionalCount("total_tokens", "total_tokens", func(u *ResponsesUsage) **int64 { return &u.TotalTokens }),
 }}

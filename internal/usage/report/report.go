@@ -156,12 +156,12 @@ type NativeMetric struct {
 // OpenAINativeMetrics describes the frozen native projection; subsets are never
 // added to their containing counts. The returned list is independent of
 // internal state.
-func OpenAINativeMetrics() []NativeMetric { return nativeMetrics(usage.OpenAIProjection()) }
+func OpenAINativeMetrics() []NativeMetric { return nativeMetrics(usage.ResponsesProjection()) }
 
 // AnthropicNativeMetrics describes the frozen native projection. Input is the
 // uncached remainder; TTL counts are cache-creation subsets and thinking is
 // inside output. The returned list is independent of internal state.
-func AnthropicNativeMetrics() []NativeMetric { return nativeMetrics(usage.AnthropicProjection()) }
+func AnthropicNativeMetrics() []NativeMetric { return nativeMetrics(usage.MessagesProjection()) }
 
 // OpenAIMetrics names OpenAINativeMetrics in the same order.
 func OpenAIMetrics() []string { return metricNames(OpenAINativeMetrics()) }
@@ -211,7 +211,7 @@ func (r *Reporter) Query(ctx context.Context, q Query) (result Report, err error
 		return Report{}, err
 	}
 	budget := readBudget{limits: r.limits, afterExaminedTurn: r.afterExaminedTurn, identities: map[string]string{}}
-	valuation, status, captureErr := r.capturePricing(ctx, &budget)
+	valuation, status, charged, captureErr := pricing.Capture(ctx, r.pricingSource, budget.remainingIdentityBytes())
 	if err = ctx.Err(); err != nil {
 		return Report{}, err
 	}
@@ -238,10 +238,13 @@ func (r *Reporter) Query(ctx context.Context, q Query) (result Report, err error
 		return Report{}, err
 	}
 	if captureErr != nil {
-		if errors.Is(captureErr, pricing.ErrProjectionLimit) || errors.Is(captureErr, modelmatch.ErrRetentionLimit) {
+		if errors.Is(captureErr, pricing.ErrProjectionLimit) {
 			return Report{}, tooLarge()
 		}
 		return Report{}, captureErr
+	}
+	if err := budget.retainIdentityBytes(charged); err != nil {
+		return Report{}, err
 	}
 	result = Report{SchemaVersion: 1, GeneratedAt: now, Timezone: q.Timezone, Period: q.Period, Since: q.Since, Until: q.Until, Surface: q.Surface, Model: q.Model, WindowStart: start, WindowEnd: end, Scope: "configured_database", Collection: "best_effort", Buckets: buckets, Pricing: pricingProvenance(status)}
 	sections, err := r.read(ctx, result.Buckets, q.Surface, q.Model, &budget, valuation)
@@ -250,74 +253,6 @@ func (r *Reporter) Query(ctx context.Context, q Query) (result Report, err error
 	}
 	result.Anthropic, result.OpenAI = sections["anthropic"], sections["openai"]
 	return result, ctx.Err()
-}
-
-type capturedPricing struct {
-	snapshot *pricing.Snapshot
-	matcher  *modelmatch.Matcher
-	memo     map[string]modelPricing
-}
-
-type modelPricing struct {
-	match  PricingMatch
-	tariff pricing.Tariff
-}
-
-func (r *Reporter) capturePricing(ctx context.Context, budget *readBudget) (*capturedPricing, pricing.SnapshotStatus, error) {
-	if r.pricingSource == nil {
-		return nil, pricing.SnapshotStatus{}, errors.New("pricing source is unavailable")
-	}
-	snapshot, status, err := r.pricingSource.Current(ctx, pricing.ProjectionLimit{MaxIdentityBytes: budget.remainingIdentityBytes()})
-	if err != nil {
-		return nil, pricing.SnapshotStatus{}, err
-	}
-	if snapshot == nil {
-		return nil, pricing.SnapshotStatus{}, errors.New("pricing source returned no snapshot")
-	}
-	if err := budget.retainIdentityBytes(snapshot.IdentityBytes()); err != nil {
-		return nil, pricing.SnapshotStatus{}, err
-	}
-	identities := snapshot.Identities()
-	candidates := make([]modelmatch.Identity, 0, len(identities))
-	for _, identity := range identities {
-		if err := ctx.Err(); err != nil {
-			return nil, pricing.SnapshotStatus{}, err
-		}
-		candidates = append(candidates, modelmatch.Identity{Provider: identity.Provider, Model: identity.Model})
-	}
-	matcher, err := modelmatch.New(ctx, candidates, modelmatch.RetentionLimit{MaxIdentityBytes: budget.remainingIdentityBytes()})
-	if err != nil {
-		return nil, pricing.SnapshotStatus{}, err
-	}
-	if err := budget.retainIdentityBytes(matcher.RetainedIdentityBytes()); err != nil {
-		return nil, pricing.SnapshotStatus{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, pricing.SnapshotStatus{}, err
-	}
-	return &capturedPricing{snapshot: snapshot, matcher: matcher, memo: make(map[string]modelPricing)}, status, nil
-}
-
-func (c *capturedPricing) model(ctx context.Context, reported string) (modelPricing, error) {
-	if resolved, ok := c.memo[reported]; ok {
-		return resolved, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return modelPricing{}, err
-	}
-	resolution := c.matcher.Resolve(reported)
-	selected := modelPricing{match: reportPricingMatch(resolution)}
-	if resolution.Status == modelmatch.StatusMatched {
-		selected.tariff, _ = c.snapshot.Tariff(pricing.Identity{
-			Provider: resolution.Identity.Provider,
-			Model:    resolution.Identity.Model,
-		})
-	}
-	if err := ctx.Err(); err != nil {
-		return modelPricing{}, err
-	}
-	c.memo[reported] = selected
-	return selected, nil
 }
 
 func reportPricingMatch(resolution modelmatch.Resolution) PricingMatch {

@@ -370,7 +370,7 @@ func TestCachedSourceReplacesDeletedAndUnpricedFastDeclarationsAuthoritatively(t
 	source := pricing.NewCachedSource(pricing.CacheConfig{RefreshInterval: time.Hour}, pricing.NewRemote(server.URL, server.Client().Transport), registry, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	priority := "priority"
 	zero := int64(0)
-	native := usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1, CachedTokens: &zero, CacheWriteTokens: &zero}
+	native := usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1, CachedTokens: &zero, CacheWriteTokens: &zero}
 	for index, want := range []struct {
 		amount string
 		reason pricing.ExclusionReason
@@ -388,7 +388,7 @@ func TestCachedSourceReplacesDeletedAndUnpricedFastDeclarationsAuthoritatively(t
 		if !ok {
 			t.Fatalf("revision %d has no tariff", index)
 		}
-		contribution, err := tariff.CalculateOpenAI(native, &priority)
+		contribution, err := valueNative(tariff, native, &priority)
 		if err != nil {
 			t.Fatal(err)
 		}

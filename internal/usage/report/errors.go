@@ -3,6 +3,8 @@ package report
 import (
 	"context"
 	"errors"
+
+	"github.com/ningw42/copilotd/internal/usage/pricing"
 )
 
 // Code classifies report-domain failures independently of inference errors.
@@ -38,6 +40,9 @@ func publicError(ctx context.Context, err error) error {
 			code = Timeout
 		}
 		return &Error{Code: code, Message: "Report work was canceled or timed out.", cause: ctx.Err()}
+	}
+	if errors.Is(err, pricing.ErrOverflow) {
+		return overflow()
 	}
 	var failure *Error
 	if errors.As(err, &failure) {

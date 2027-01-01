@@ -318,7 +318,7 @@ func TestModelOverrideRunsBeforeUsageMeterSoRequestedModelIsSubstituted(t *testi
 	response := []byte(`{"id":"resp","model":"gpt-5.6-sol-reported","status":"completed","service_tier":"default","usage":{"input_tokens":3,"output_tokens":2}}`)
 	observeBufferedUnchanged(t, chain, response)
 	if len(turns) != 1 || turns[0].RequestedModel == nil || *turns[0].RequestedModel != "gpt-5.6-sol-fast" ||
-		turns[0].Model != "gpt-5.6-sol-reported" || turns[0].OpenAIServiceTier == nil || *turns[0].OpenAIServiceTier != "default" {
+		turns[0].Model != "gpt-5.6-sol-reported" || turns[0].Evidence.ServiceTier == nil || *turns[0].Evidence.ServiceTier != "default" {
 		t.Fatalf("Turns = %+v, want post-override Requested model with completion-derived model and tier", turns)
 	}
 }

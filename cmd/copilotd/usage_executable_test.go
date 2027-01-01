@@ -578,7 +578,7 @@ func TestUsageCostExecutableAcceptance(t *testing.T) {
 	priority := "priority"
 	path := filepath.Join(t.TempDir(), "usage", "usage.db")
 	seedUsageHistory(t, path,
-		usage.Turn{At: at, Model: "gpt-tiered", Transport: usage.TransportBuffered, OpenAIServiceTier: &priority, Usage: usage.OpenAIUsage{InputTokens: 3 * million, OutputTokens: million, CachedTokens: &million, CacheWriteTokens: &million}},
+		usage.Turn{At: at, Model: "gpt-tiered", Transport: usage.TransportBuffered, Evidence: usage.Evidence{ServiceTier: &priority}, Usage: usage.OpenAIUsage{InputTokens: 3 * million, OutputTokens: million, CachedTokens: &million, CacheWriteTokens: &million}},
 		// This short-context Turn resolves to the same Pricing model but must use
 		// its base vector rather than either structured context tier.
 		usage.Turn{At: at, Model: "gpt-tiered-fast", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 100, CachedTokens: &zero, CacheWriteTokens: &zero}},

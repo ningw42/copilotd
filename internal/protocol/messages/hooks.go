@@ -8,7 +8,7 @@ type Completion struct {
 	ResponseID string
 	Model      string
 	Transport  usage.Transport
-	Usage      usage.AnthropicUsage
+	Usage      usage.MessagesUsage
 }
 
 // Hooks applies to one Messages HTTP request. Nil callbacks do nothing.

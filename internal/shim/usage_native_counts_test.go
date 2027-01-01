@@ -20,12 +20,12 @@ func int64Pointer(value int64) *int64 { return &value }
 
 type anthropicCountCase struct {
 	name   string
-	object string                // literal Messages usage object
-	want   *usage.AnthropicUsage // nil means the candidate is declined
+	object string               // literal Messages usage object
+	want   *usage.MessagesUsage // nil means the candidate is declined
 }
 
 func anthropicCountCases() []anthropicCountCase {
-	required := &usage.AnthropicUsage{InputTokens: 1, OutputTokens: 2}
+	required := &usage.MessagesUsage{InputTokens: 1, OutputTokens: 2}
 	return []anthropicCountCase{
 		{name: "missing detail containers", object: `{"input_tokens":1,"output_tokens":2}`, want: required},
 		{name: "null detail containers", object: `{"input_tokens":1,"output_tokens":2,"cache_creation":null,"output_tokens_details":null}`, want: required},
@@ -37,17 +37,17 @@ func anthropicCountCases() []anthropicCountCase {
 		{
 			name:   "negative zero",
 			object: `{"input_tokens":-0,"output_tokens":2,"cache_read_input_tokens":-0}`,
-			want:   &usage.AnthropicUsage{InputTokens: 0, OutputTokens: 2, CacheReadInputTokens: int64Pointer(0)},
+			want:   &usage.MessagesUsage{InputTokens: 0, OutputTokens: 2, CacheReadInputTokens: int64Pointer(0)},
 		},
 		{
 			name:   "maximum int64",
 			object: `{"input_tokens":9223372036854775807,"output_tokens":9223372036854775807,"cache_creation":{"ephemeral_1h_input_tokens":9223372036854775807}}`,
-			want:   &usage.AnthropicUsage{InputTokens: 9223372036854775807, OutputTokens: 9223372036854775807, Ephemeral1hInputTokens: int64Pointer(9223372036854775807)},
+			want:   &usage.MessagesUsage{InputTokens: 9223372036854775807, OutputTokens: 9223372036854775807, Ephemeral1hInputTokens: int64Pointer(9223372036854775807)},
 		},
 		{
 			name:   "above float64 integer precision",
 			object: `{"input_tokens":9007199254740993,"output_tokens":2,"output_tokens_details":{"thinking_tokens":9007199254740995}}`,
-			want:   &usage.AnthropicUsage{InputTokens: 9007199254740993, OutputTokens: 2, ThinkingTokens: int64Pointer(9007199254740995)},
+			want:   &usage.MessagesUsage{InputTokens: 9007199254740993, OutputTokens: 2, ThinkingTokens: int64Pointer(9007199254740995)},
 		},
 		{name: "required overflow", object: `{"input_tokens":9223372036854775808,"output_tokens":2}`},
 		{name: "optional overflow", object: `{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":9223372036854775808}`},
@@ -64,41 +64,41 @@ func anthropicCountCases() []anthropicCountCase {
 		{
 			name:   "escaped keys",
 			object: `{"\u0069nput_tokens":1,"output_tokens":2,"cache_\u0072ead_input_tokens":4,"\u0063ache_creation":{"ephemeral_5m_input_token\u0073":5}}`,
-			want:   &usage.AnthropicUsage{InputTokens: 1, OutputTokens: 2, CacheReadInputTokens: int64Pointer(4), Ephemeral5mInputTokens: int64Pointer(5)},
+			want:   &usage.MessagesUsage{InputTokens: 1, OutputTokens: 2, CacheReadInputTokens: int64Pointer(4), Ephemeral5mInputTokens: int64Pointer(5)},
 		},
 		{
 			name:   "duplicate count invalid then valid",
 			object: `{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":"bad","cache_read_input_tokens":4}`,
-			want:   &usage.AnthropicUsage{InputTokens: 1, OutputTokens: 2, CacheReadInputTokens: int64Pointer(4)},
+			want:   &usage.MessagesUsage{InputTokens: 1, OutputTokens: 2, CacheReadInputTokens: int64Pointer(4)},
 		},
 		{name: "duplicate count valid then invalid", object: `{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":4,"cache_read_input_tokens":"bad"}`},
 		{name: "duplicate count valid then null", object: `{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":4,"cache_read_input_tokens":null}`, want: required},
 		{
 			name:   "duplicate escaped count",
 			object: `{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":4,"cache_read_input_token\u0073":8}`,
-			want:   &usage.AnthropicUsage{InputTokens: 1, OutputTokens: 2, CacheReadInputTokens: int64Pointer(8)},
+			want:   &usage.MessagesUsage{InputTokens: 1, OutputTokens: 2, CacheReadInputTokens: int64Pointer(8)},
 		},
-		{name: "duplicate required count", object: `{"input_tokens":1,"output_tokens":2,"input_tokens":3}`, want: &usage.AnthropicUsage{InputTokens: 3, OutputTokens: 2}},
+		{name: "duplicate required count", object: `{"input_tokens":1,"output_tokens":2,"input_tokens":3}`, want: &usage.MessagesUsage{InputTokens: 3, OutputTokens: 2}},
 		{
 			name:   "duplicate container invalid then valid",
 			object: `{"input_tokens":1,"output_tokens":2,"cache_creation":[],"cache_creation":{"ephemeral_5m_input_tokens":5}}`,
-			want:   &usage.AnthropicUsage{InputTokens: 1, OutputTokens: 2, Ephemeral5mInputTokens: int64Pointer(5)},
+			want:   &usage.MessagesUsage{InputTokens: 1, OutputTokens: 2, Ephemeral5mInputTokens: int64Pointer(5)},
 		},
 		{name: "duplicate container valid then invalid", object: `{"input_tokens":1,"output_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":5},"cache_creation":[]}`},
 		{
 			name:   "duplicate containers are not merged",
 			object: `{"input_tokens":1,"output_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":5},"cache_creation":{"ephemeral_1h_input_tokens":6}}`,
-			want:   &usage.AnthropicUsage{InputTokens: 1, OutputTokens: 2, Ephemeral1hInputTokens: int64Pointer(6)},
+			want:   &usage.MessagesUsage{InputTokens: 1, OutputTokens: 2, Ephemeral1hInputTokens: int64Pointer(6)},
 		},
 		{
 			name:   "unknown fields and enormous unknown numbers",
 			object: `{"input_tokens":1,"output_tokens":2,"future_usage":1e999999,"future_count":123456789012345678901234567890,"future_object":{"nested":[-1.5,"x",null]},"cache_creation":{"ephemeral_5m_input_tokens":5,"future_ttl":-1e400},"output_tokens_details":{"thinking_tokens":7,"future_output":99999999999999999999999}}`,
-			want:   &usage.AnthropicUsage{InputTokens: 1, OutputTokens: 2, Ephemeral5mInputTokens: int64Pointer(5), ThinkingTokens: int64Pointer(7)},
+			want:   &usage.MessagesUsage{InputTokens: 1, OutputTokens: 2, Ephemeral5mInputTokens: int64Pointer(5), ThinkingTokens: int64Pointer(7)},
 		},
 		{
 			name:   "insignificant whitespace",
 			object: "{ \"input_tokens\" : 1 ,\t\"output_tokens\":2 , \"cache_creation\" : { \"ephemeral_5m_input_tokens\" : 5 } , \"cache_read_input_tokens\" : null }",
-			want:   &usage.AnthropicUsage{InputTokens: 1, OutputTokens: 2, Ephemeral5mInputTokens: int64Pointer(5)},
+			want:   &usage.MessagesUsage{InputTokens: 1, OutputTokens: 2, Ephemeral5mInputTokens: int64Pointer(5)},
 		},
 	}
 }
@@ -138,19 +138,19 @@ func TestAnthropicUsageMeterSSECountSequenceCharacterization(t *testing.T) {
 	}
 	stop := shim.SSEEvent(t, "message_stop", `{"type":"message_stop"}`)
 	complete := `{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":6},"output_tokens_details":{"thinking_tokens":7}}`
-	completeUsage := &usage.AnthropicUsage{
+	completeUsage := &usage.MessagesUsage{
 		InputTokens: 1, OutputTokens: 2, CacheCreationInputTokens: int64Pointer(3), CacheReadInputTokens: int64Pointer(4),
 		Ephemeral5mInputTokens: int64Pointer(5), Ephemeral1hInputTokens: int64Pointer(6), ThinkingTokens: int64Pointer(7),
 	}
 	tests := []struct {
 		name   string
 		frames []sse.Frame
-		want   *usage.AnthropicUsage
+		want   *usage.MessagesUsage
 	}{
 		{
 			name:   "partial counts qualify only at stop",
 			frames: []sse.Frame{start(`{"input_tokens":1}`), delta(`{"cache_read_input_tokens":4}`), delta(`{"output_tokens":2}`), stop},
-			want:   &usage.AnthropicUsage{InputTokens: 1, OutputTokens: 2, CacheReadInputTokens: int64Pointer(4)},
+			want:   &usage.MessagesUsage{InputTokens: 1, OutputTokens: 2, CacheReadInputTokens: int64Pointer(4)},
 		},
 		{
 			name:   "partial counts still missing a required count at stop",
@@ -159,7 +159,7 @@ func TestAnthropicUsageMeterSSECountSequenceCharacterization(t *testing.T) {
 		{
 			name:   "valid pre-start delta is decoded and discarded",
 			frames: []sse.Frame{delta(`{"input_tokens":5,"output_tokens":6,"cache_read_input_tokens":7}`), start(`{"input_tokens":1,"output_tokens":2}`), stop},
-			want:   &usage.AnthropicUsage{InputTokens: 1, OutputTokens: 2},
+			want:   &usage.MessagesUsage{InputTokens: 1, OutputTokens: 2},
 		},
 		{
 			name:   "valid pre-start delta does not supply required counts",
@@ -198,7 +198,7 @@ func TestAnthropicUsageMeterSSECountSequenceCharacterization(t *testing.T) {
 		{
 			name:   "later smaller and zero reports replace earlier ones",
 			frames: []sse.Frame{start(complete), delta(`{"input_tokens":0,"cache_creation_input_tokens":1,"cache_creation":{"ephemeral_1h_input_tokens":0}}`), stop},
-			want: &usage.AnthropicUsage{
+			want: &usage.MessagesUsage{
 				InputTokens: 0, OutputTokens: 2, CacheCreationInputTokens: int64Pointer(1), CacheReadInputTokens: int64Pointer(4),
 				Ephemeral5mInputTokens: int64Pointer(5), Ephemeral1hInputTokens: int64Pointer(0), ThinkingTokens: int64Pointer(7),
 			},
@@ -217,12 +217,12 @@ func TestAnthropicUsageMeterSSECountSequenceCharacterization(t *testing.T) {
 
 type openAICountCase struct {
 	name   string
-	object string             // literal Responses usage object
-	want   *usage.OpenAIUsage // nil means the candidate is declined
+	object string                // literal Responses usage object
+	want   *usage.ResponsesUsage // nil means the candidate is declined
 }
 
 func openAICountCases() []openAICountCase {
-	required := &usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2}
+	required := &usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2}
 	return []openAICountCase{
 		{name: "missing detail containers", object: `{"input_tokens":1,"output_tokens":2}`, want: required},
 		{name: "null detail containers", object: `{"input_tokens":1,"output_tokens":2,"input_tokens_details":null,"output_tokens_details":null}`, want: required},
@@ -234,17 +234,17 @@ func openAICountCases() []openAICountCase {
 		{
 			name:   "negative zero",
 			object: `{"input_tokens":-0,"output_tokens":2,"total_tokens":-0}`,
-			want:   &usage.OpenAIUsage{InputTokens: 0, OutputTokens: 2, TotalTokens: int64Pointer(0)},
+			want:   &usage.ResponsesUsage{InputTokens: 0, OutputTokens: 2, TotalTokens: int64Pointer(0)},
 		},
 		{
 			name:   "maximum int64",
 			object: `{"input_tokens":9223372036854775807,"output_tokens":9223372036854775807,"output_tokens_details":{"reasoning_tokens":9223372036854775807}}`,
-			want:   &usage.OpenAIUsage{InputTokens: 9223372036854775807, OutputTokens: 9223372036854775807, ReasoningTokens: int64Pointer(9223372036854775807)},
+			want:   &usage.ResponsesUsage{InputTokens: 9223372036854775807, OutputTokens: 9223372036854775807, ReasoningTokens: int64Pointer(9223372036854775807)},
 		},
 		{
 			name:   "above float64 integer precision",
 			object: `{"input_tokens":9007199254740993,"output_tokens":2,"input_tokens_details":{"cache_write_tokens":9007199254740995}}`,
-			want:   &usage.OpenAIUsage{InputTokens: 9007199254740993, OutputTokens: 2, CacheWriteTokens: int64Pointer(9007199254740995)},
+			want:   &usage.ResponsesUsage{InputTokens: 9007199254740993, OutputTokens: 2, CacheWriteTokens: int64Pointer(9007199254740995)},
 		},
 		{name: "required overflow", object: `{"input_tokens":1,"output_tokens":9223372036854775808}`},
 		{name: "optional overflow", object: `{"input_tokens":1,"output_tokens":2,"total_tokens":9223372036854775808}`},
@@ -261,41 +261,41 @@ func openAICountCases() []openAICountCase {
 		{
 			name:   "escaped keys",
 			object: `{"\u0069nput_tokens":1,"output_tokens":2,"total_token\u0073":3,"\u0069nput_tokens_details":{"cached_\u0074okens":4}}`,
-			want:   &usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2, CachedTokens: int64Pointer(4), TotalTokens: int64Pointer(3)},
+			want:   &usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2, CachedTokens: int64Pointer(4), TotalTokens: int64Pointer(3)},
 		},
 		{
 			name:   "duplicate count invalid then valid",
 			object: `{"input_tokens":1,"output_tokens":2,"total_tokens":"bad","total_tokens":3}`,
-			want:   &usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2, TotalTokens: int64Pointer(3)},
+			want:   &usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2, TotalTokens: int64Pointer(3)},
 		},
 		{name: "duplicate count valid then invalid", object: `{"input_tokens":1,"output_tokens":2,"total_tokens":3,"total_tokens":"bad"}`},
 		{name: "duplicate count valid then null", object: `{"input_tokens":1,"output_tokens":2,"total_tokens":3,"total_tokens":null}`, want: required},
 		{
 			name:   "duplicate escaped count",
 			object: `{"input_tokens":1,"output_tokens":2,"total_tokens":3,"total_token\u0073":8}`,
-			want:   &usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2, TotalTokens: int64Pointer(8)},
+			want:   &usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2, TotalTokens: int64Pointer(8)},
 		},
-		{name: "duplicate required count", object: `{"input_tokens":1,"output_tokens":2,"output_tokens":3}`, want: &usage.OpenAIUsage{InputTokens: 1, OutputTokens: 3}},
+		{name: "duplicate required count", object: `{"input_tokens":1,"output_tokens":2,"output_tokens":3}`, want: &usage.ResponsesUsage{InputTokens: 1, OutputTokens: 3}},
 		{
 			name:   "duplicate container invalid then valid",
 			object: `{"input_tokens":1,"output_tokens":2,"input_tokens_details":[],"input_tokens_details":{"cached_tokens":4}}`,
-			want:   &usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2, CachedTokens: int64Pointer(4)},
+			want:   &usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2, CachedTokens: int64Pointer(4)},
 		},
 		{name: "duplicate container valid then invalid", object: `{"input_tokens":1,"output_tokens":2,"input_tokens_details":{"cached_tokens":4},"input_tokens_details":[]}`},
 		{
 			name:   "duplicate containers are not merged",
 			object: `{"input_tokens":1,"output_tokens":2,"input_tokens_details":{"cached_tokens":4},"input_tokens_details":{"cache_write_tokens":5}}`,
-			want:   &usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2, CacheWriteTokens: int64Pointer(5)},
+			want:   &usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2, CacheWriteTokens: int64Pointer(5)},
 		},
 		{
 			name:   "unknown fields and enormous unknown numbers",
 			object: `{"input_tokens":1,"output_tokens":2,"future_usage":1e999999,"future_count":123456789012345678901234567890,"future_object":{"nested":[-1.5,"x",null]},"input_tokens_details":{"cached_tokens":4,"future_input":-1e400},"output_tokens_details":{"reasoning_tokens":5,"future_output":99999999999999999999999}}`,
-			want:   &usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2, CachedTokens: int64Pointer(4), ReasoningTokens: int64Pointer(5)},
+			want:   &usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2, CachedTokens: int64Pointer(4), ReasoningTokens: int64Pointer(5)},
 		},
 		{
 			name:   "insignificant whitespace",
 			object: "{ \"input_tokens\" : 1 ,\t\"output_tokens\":2 , \"input_tokens_details\" : { \"cached_tokens\" : 4 } , \"total_tokens\" : null }",
-			want:   &usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2, CachedTokens: int64Pointer(4)},
+			want:   &usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2, CachedTokens: int64Pointer(4)},
 		},
 	}
 }
@@ -326,11 +326,11 @@ func TestOpenAIUsageMeterCountParsingCharacterization(t *testing.T) {
 func TestUsageMeterBindsEveryNativeCountToItsOwnField(t *testing.T) {
 	t.Run("Anthropic buffered", func(t *testing.T) {
 		turns := observeAnthropicBufferedUsage(t, `{"id":"msg-distinct","type":"message","model":"reported","stop_reason":"end_turn","usage":{"input_tokens":1001,"output_tokens":1002,"cache_creation_input_tokens":1003,"cache_read_input_tokens":1004,"cache_creation":{"ephemeral_5m_input_tokens":1005,"ephemeral_1h_input_tokens":1006},"output_tokens_details":{"thinking_tokens":1007}}}`)
-		want := usage.AnthropicUsage{
+		want := usage.MessagesUsage{
 			InputTokens: 1001, OutputTokens: 1002, CacheCreationInputTokens: int64Pointer(1003), CacheReadInputTokens: int64Pointer(1004),
 			Ephemeral5mInputTokens: int64Pointer(1005), Ephemeral1hInputTokens: int64Pointer(1006), ThinkingTokens: int64Pointer(1007),
 		}
-		assertAllNativeCountsReported(t, usage.AnthropicProjection(), want)
+		assertAllNativeCountsReported(t, usage.MessagesProjection(), want)
 		assertAnthropicCountTurns(t, turns, usage.TransportBuffered, &want)
 	})
 
@@ -344,12 +344,12 @@ func TestUsageMeterBindsEveryNativeCountToItsOwnField(t *testing.T) {
 	sseTests := []struct {
 		name   string
 		frames []sse.Frame
-		want   usage.AnthropicUsage
+		want   usage.MessagesUsage
 	}{
 		{
 			name:   "start reports every count",
 			frames: []sse.Frame{start(`{"input_tokens":2001,"output_tokens":2002,"cache_creation_input_tokens":2003,"cache_read_input_tokens":2004,"cache_creation":{"ephemeral_5m_input_tokens":2005,"ephemeral_1h_input_tokens":2006},"output_tokens_details":{"thinking_tokens":2007}}`), stop},
-			want: usage.AnthropicUsage{
+			want: usage.MessagesUsage{
 				InputTokens: 2001, OutputTokens: 2002, CacheCreationInputTokens: int64Pointer(2003), CacheReadInputTokens: int64Pointer(2004),
 				Ephemeral5mInputTokens: int64Pointer(2005), Ephemeral1hInputTokens: int64Pointer(2006), ThinkingTokens: int64Pointer(2007),
 			},
@@ -361,7 +361,7 @@ func TestUsageMeterBindsEveryNativeCountToItsOwnField(t *testing.T) {
 				delta(`{"input_tokens":3001,"output_tokens":3002,"cache_creation_input_tokens":3003,"cache_read_input_tokens":3004,"cache_creation":{"ephemeral_5m_input_tokens":3005,"ephemeral_1h_input_tokens":3006},"output_tokens_details":{"thinking_tokens":3007}}`),
 				stop,
 			},
-			want: usage.AnthropicUsage{
+			want: usage.MessagesUsage{
 				InputTokens: 3001, OutputTokens: 3002, CacheCreationInputTokens: int64Pointer(3003), CacheReadInputTokens: int64Pointer(3004),
 				Ephemeral5mInputTokens: int64Pointer(3005), Ephemeral1hInputTokens: int64Pointer(3006), ThinkingTokens: int64Pointer(3007),
 			},
@@ -373,7 +373,7 @@ func TestUsageMeterBindsEveryNativeCountToItsOwnField(t *testing.T) {
 				delta(`{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens_details":{"thinking_tokens":0}}`),
 				stop,
 			},
-			want: usage.AnthropicUsage{
+			want: usage.MessagesUsage{
 				InputTokens: 0, OutputTokens: 0, CacheCreationInputTokens: int64Pointer(0), CacheReadInputTokens: int64Pointer(0),
 				Ephemeral5mInputTokens: int64Pointer(0), Ephemeral1hInputTokens: int64Pointer(0), ThinkingTokens: int64Pointer(0),
 			},
@@ -391,7 +391,7 @@ func TestUsageMeterBindsEveryNativeCountToItsOwnField(t *testing.T) {
 				delta(`{"output_tokens_details":{"thinking_tokens":4007}}`),
 				stop,
 			},
-			want: usage.AnthropicUsage{
+			want: usage.MessagesUsage{
 				InputTokens: 4001, OutputTokens: 4002, CacheCreationInputTokens: int64Pointer(4003), CacheReadInputTokens: int64Pointer(4004),
 				Ephemeral5mInputTokens: int64Pointer(4005), Ephemeral1hInputTokens: int64Pointer(4006), ThinkingTokens: int64Pointer(4007),
 			},
@@ -399,19 +399,19 @@ func TestUsageMeterBindsEveryNativeCountToItsOwnField(t *testing.T) {
 	}
 	for _, tc := range sseTests {
 		t.Run("Anthropic SSE "+tc.name, func(t *testing.T) {
-			assertAllNativeCountsReported(t, usage.AnthropicProjection(), tc.want)
+			assertAllNativeCountsReported(t, usage.MessagesProjection(), tc.want)
 			assertAnthropicCountTurns(t, observeAnthropicSSEUsage(t, tc.frames...), usage.TransportSSE, &tc.want)
 		})
 	}
 
 	response := `{"id":"resp-distinct","model":"reported","status":"completed","usage":{"input_tokens":5001,"input_tokens_details":{"cached_tokens":5002,"cache_write_tokens":5003},"output_tokens":5004,"output_tokens_details":{"reasoning_tokens":5005},"total_tokens":5006}}`
-	want := usage.OpenAIUsage{
+	want := usage.ResponsesUsage{
 		InputTokens: 5001, CachedTokens: int64Pointer(5002), CacheWriteTokens: int64Pointer(5003),
 		OutputTokens: 5004, ReasoningTokens: int64Pointer(5005), TotalTokens: int64Pointer(5006),
 	}
 	for _, transport := range syntheticOpenAITransportCases() {
 		t.Run("OpenAI "+transport.name, func(t *testing.T) {
-			assertAllNativeCountsReported(t, usage.OpenAIProjection(), want)
+			assertAllNativeCountsReported(t, usage.ResponsesProjection(), want)
 			turns := observeSyntheticOpenAICompletions(t, transport, 1, []byte(response))
 			if got := turns[0].Usage; !reflect.DeepEqual(got, want) {
 				t.Errorf("native usage = %s, want %s", formatOpenAIUsage(got), formatOpenAIUsage(want))
@@ -447,7 +447,7 @@ func observeAnthropicSSEUsage(t *testing.T, frames ...sse.Frame) []usage.Turn {
 	return sink.snapshot()
 }
 
-func assertAnthropicCountTurns(t *testing.T, turns []usage.Turn, transport usage.Transport, want *usage.AnthropicUsage) {
+func assertAnthropicCountTurns(t *testing.T, turns []usage.Turn, transport usage.Transport, want *usage.MessagesUsage) {
 	t.Helper()
 	if want == nil {
 		if len(turns) != 0 {
@@ -464,7 +464,7 @@ func assertAnthropicCountTurns(t *testing.T, turns []usage.Turn, transport usage
 }
 
 func formatAnthropicUsage(value usage.Usage) string {
-	native, ok := value.(usage.AnthropicUsage)
+	native, ok := value.(usage.MessagesUsage)
 	if !ok {
 		return reflect.TypeOf(value).String()
 	}
@@ -477,7 +477,7 @@ func formatAnthropicUsage(value usage.Usage) string {
 }
 
 func formatOpenAIUsage(value usage.Usage) string {
-	native, ok := value.(usage.OpenAIUsage)
+	native, ok := value.(usage.ResponsesUsage)
 	if !ok {
 		return reflect.TypeOf(value).String()
 	}

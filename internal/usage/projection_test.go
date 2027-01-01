@@ -51,7 +51,7 @@ func usageFromNames[U usage.Usage](t *testing.T, projection usage.Projection[U],
 
 // The expectations below are written independently of the declaration, so a
 // row that binds a name or path to the wrong field of the same type fails.
-func TestAnthropicProjectionBindsEachNameAndPathToItsDocumentedField(t *testing.T) {
+func TestMessagesProjectionBindsEachNameAndPathToItsDocumentedField(t *testing.T) {
 	want := map[string]declaredCount{
 		"input_tokens":                {name: "input_tokens", path: "input_tokens", required: true},
 		"output_tokens":               {name: "output_tokens", path: "output_tokens", required: true},
@@ -61,23 +61,23 @@ func TestAnthropicProjectionBindsEachNameAndPathToItsDocumentedField(t *testing.
 		"ephemeral_1h_input_tokens":   {name: "ephemeral_1h_input_tokens", path: "cache_creation.ephemeral_1h_input_tokens"},
 		"thinking_tokens":             {name: "thinking_tokens", path: "output_tokens_details.thinking_tokens"},
 	}
-	if got := declaredByName(usage.AnthropicProjection()); !reflect.DeepEqual(got, want) {
-		t.Errorf("Anthropic declaration = %+v, want %+v", got, want)
+	if got := declaredByName(usage.MessagesProjection()); !reflect.DeepEqual(got, want) {
+		t.Errorf("Messages declaration = %+v, want %+v", got, want)
 	}
-	got := usageFromNames(t, usage.AnthropicProjection(), map[string]int64{
+	got := usageFromNames(t, usage.MessagesProjection(), map[string]int64{
 		"input_tokens": 11, "output_tokens": 12, "cache_creation_input_tokens": 13, "cache_read_input_tokens": 14,
 		"ephemeral_5m_input_tokens": 15, "ephemeral_1h_input_tokens": 16, "thinking_tokens": 17,
 	})
-	wantUsage := usage.AnthropicUsage{
+	wantUsage := usage.MessagesUsage{
 		InputTokens: 11, OutputTokens: 12, CacheCreationInputTokens: pointer(13), CacheReadInputTokens: pointer(14),
 		Ephemeral5mInputTokens: pointer(15), Ephemeral1hInputTokens: pointer(16), ThinkingTokens: pointer(17),
 	}
 	if !reflect.DeepEqual(got, wantUsage) {
-		t.Errorf("Anthropic usage = %+v, want %+v", got, wantUsage)
+		t.Errorf("Messages usage = %+v, want %+v", got, wantUsage)
 	}
 }
 
-func TestOpenAIProjectionBindsEachNameAndPathToItsDocumentedField(t *testing.T) {
+func TestResponsesProjectionBindsEachNameAndPathToItsDocumentedField(t *testing.T) {
 	want := map[string]declaredCount{
 		"input_tokens":       {name: "input_tokens", path: "input_tokens", required: true},
 		"output_tokens":      {name: "output_tokens", path: "output_tokens", required: true},
@@ -86,25 +86,25 @@ func TestOpenAIProjectionBindsEachNameAndPathToItsDocumentedField(t *testing.T) 
 		"reasoning_tokens":   {name: "reasoning_tokens", path: "output_tokens_details.reasoning_tokens"},
 		"total_tokens":       {name: "total_tokens", path: "total_tokens"},
 	}
-	if got := declaredByName(usage.OpenAIProjection()); !reflect.DeepEqual(got, want) {
-		t.Errorf("OpenAI declaration = %+v, want %+v", got, want)
+	if got := declaredByName(usage.ResponsesProjection()); !reflect.DeepEqual(got, want) {
+		t.Errorf("Responses declaration = %+v, want %+v", got, want)
 	}
-	got := usageFromNames(t, usage.OpenAIProjection(), map[string]int64{
+	got := usageFromNames(t, usage.ResponsesProjection(), map[string]int64{
 		"input_tokens": 21, "output_tokens": 22, "cached_tokens": 23, "cache_write_tokens": 24,
 		"reasoning_tokens": 25, "total_tokens": 26,
 	})
-	wantUsage := usage.OpenAIUsage{
+	wantUsage := usage.ResponsesUsage{
 		InputTokens: 21, OutputTokens: 22, CachedTokens: pointer(23), CacheWriteTokens: pointer(24),
 		ReasoningTokens: pointer(25), TotalTokens: pointer(26),
 	}
 	if !reflect.DeepEqual(got, wantUsage) {
-		t.Errorf("OpenAI usage = %+v, want %+v", got, wantUsage)
+		t.Errorf("Responses usage = %+v, want %+v", got, wantUsage)
 	}
 }
 
 func TestProjectionNamesAndPathsAreUniqueWellFormedAndReadable(t *testing.T) {
-	t.Run("Anthropic", func(t *testing.T) { assertWellFormedProjection(t, usage.AnthropicProjection()) })
-	t.Run("OpenAI", func(t *testing.T) { assertWellFormedProjection(t, usage.OpenAIProjection()) })
+	t.Run("Messages", func(t *testing.T) { assertWellFormedProjection(t, usage.MessagesProjection()) })
+	t.Run("Responses", func(t *testing.T) { assertWellFormedProjection(t, usage.ResponsesProjection()) })
 }
 
 // assertWellFormedProjection requires unique non-empty names, unique paths
@@ -149,11 +149,11 @@ func distinctUsage[U usage.Usage](t *testing.T, projection usage.Projection[U]) 
 
 func TestProjectionUsageRejectsMissingRequiredCounts(t *testing.T) {
 	for _, name := range []string{"input_tokens", "output_tokens"} {
-		t.Run("Anthropic "+name, func(t *testing.T) {
-			assertMissingRequired(t, usage.AnthropicProjection(), name)
+		t.Run("Messages "+name, func(t *testing.T) {
+			assertMissingRequired(t, usage.MessagesProjection(), name)
 		})
-		t.Run("OpenAI "+name, func(t *testing.T) {
-			assertMissingRequired(t, usage.OpenAIProjection(), name)
+		t.Run("Responses "+name, func(t *testing.T) {
+			assertMissingRequired(t, usage.ResponsesProjection(), name)
 		})
 	}
 }
@@ -182,27 +182,27 @@ func TestProjectionUsageRejectsWrongVectorLength(t *testing.T) {
 		for index := range vector {
 			vector[index] = pointer(1)
 		}
-		if length != usage.AnthropicProjection().Len() {
-			if native, err := usage.AnthropicProjection().Usage(vector); err == nil {
-				t.Errorf("Anthropic Usage(len %d) = %+v, want error", length, native)
+		if length != usage.MessagesProjection().Len() {
+			if native, err := usage.MessagesProjection().Usage(vector); err == nil {
+				t.Errorf("Messages Usage(len %d) = %+v, want error", length, native)
 			}
 		}
-		if length != usage.OpenAIProjection().Len() {
-			if native, err := usage.OpenAIProjection().Usage(vector); err == nil {
-				t.Errorf("OpenAI Usage(len %d) = %+v, want error", length, native)
+		if length != usage.ResponsesProjection().Len() {
+			if native, err := usage.ResponsesProjection().Usage(vector); err == nil {
+				t.Errorf("Responses Usage(len %d) = %+v, want error", length, native)
 			}
 		}
 	}
-	if got := usage.AnthropicProjection().Len(); got != 7 {
-		t.Errorf("Anthropic projection length = %d, want 7", got)
+	if got := usage.MessagesProjection().Len(); got != 7 {
+		t.Errorf("Messages projection length = %d, want 7", got)
 	}
-	if got := usage.OpenAIProjection().Len(); got != 6 {
-		t.Errorf("OpenAI projection length = %d, want 6", got)
+	if got := usage.ResponsesProjection().Len(); got != 6 {
+		t.Errorf("Responses projection length = %d, want 6", got)
 	}
 }
 
 func TestProjectionUsageOwnsItsSnapshotAfterTheCallerReusesItsVector(t *testing.T) {
-	projection := usage.AnthropicProjection()
+	projection := usage.MessagesProjection()
 	storage := make([]int64, projection.Len())
 	vector := vectorFromNames(projection, storage, map[string]int64{
 		"input_tokens": 1, "output_tokens": 2, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 4,
@@ -212,7 +212,7 @@ func TestProjectionUsageOwnsItsSnapshotAfterTheCallerReusesItsVector(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := usage.AnthropicUsage{
+	want := usage.MessagesUsage{
 		InputTokens: 1, OutputTokens: 2, CacheCreationInputTokens: pointer(3), CacheReadInputTokens: pointer(4),
 		Ephemeral1hInputTokens: pointer(6), ThinkingTokens: pointer(7),
 	}
@@ -241,14 +241,14 @@ func TestProjectionUsageOwnsItsSnapshotAfterTheCallerReusesItsVector(t *testing.
 }
 
 func TestProjectionUsageKeepsUnreportedOptionalNilAndReportedZero(t *testing.T) {
-	projection := usage.OpenAIProjection()
+	projection := usage.ResponsesProjection()
 	storage := make([]int64, projection.Len())
 	vector := vectorFromNames(projection, storage, map[string]int64{"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "reasoning_tokens": 0})
 	native, err := projection.Usage(vector)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := usage.OpenAIUsage{CachedTokens: pointer(0), ReasoningTokens: pointer(0)}
+	want := usage.ResponsesUsage{CachedTokens: pointer(0), ReasoningTokens: pointer(0)}
 	if !reflect.DeepEqual(native, want) || native.CacheWriteTokens != nil || native.TotalTokens != nil {
 		t.Errorf("Usage = %+v, want %+v", native, want)
 	}

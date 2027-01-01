@@ -18,7 +18,7 @@ func TestStoreRoundTripsNullableRequestedModelInBothTables(t *testing.T) {
 			usage.AnthropicUsage{InputTokens: 12, OutputTokens: 6},
 		} {
 			store.Record(usage.Turn{
-				At: time.UnixMilli(1), RequestID: "reused", ResponseID: "reused",
+				At: time.UnixMilli(1), RequestID: "reused", CompletionID: "reused",
 				Model: "reported", RequestedModel: requested, Transport: usage.TransportBuffered, Usage: native,
 			})
 		}

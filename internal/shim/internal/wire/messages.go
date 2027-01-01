@@ -87,7 +87,7 @@ func (m *MessageStream) observeStart(event map[string]json.RawMessage) {
 	m.active = true
 	m.messageID = messageID
 	m.model = model
-	m.counts = make([]*int64, usage.AnthropicProjection().Len())
+	m.counts = make([]*int64, usage.MessagesProjection().Len())
 	m.apply(counts)
 }
 
@@ -104,7 +104,7 @@ func (m *MessageStream) observeDelta(event map[string]json.RawMessage) {
 
 func (m *MessageStream) observeStop(observe func(messages.Completion)) {
 	if m.active {
-		if native, err := usage.AnthropicProjection().Usage(m.counts); err == nil {
+		if native, err := usage.MessagesProjection().Usage(m.counts); err == nil {
 			observe(messages.Completion{
 				ResponseID: m.messageID,
 				Model:      m.model,
@@ -150,7 +150,7 @@ func BufferedMessage(raw []byte) (messages.Completion, bool) {
 	if !ok {
 		return messages.Completion{}, false
 	}
-	native, ok := decodeNativeUsage(usage.AnthropicProjection(), usageObject)
+	native, ok := decodeNativeUsage(usage.MessagesProjection(), usageObject)
 	if !ok {
 		return messages.Completion{}, false
 	}
@@ -167,5 +167,5 @@ func decodeOptionalAnthropicCounts(object map[string]json.RawMessage) ([]*int64,
 	if !present {
 		return nil, true
 	}
-	return decodeNativeCounts(usage.AnthropicProjection(), usageObject)
+	return decodeNativeCounts(usage.MessagesProjection(), usageObject)
 }
