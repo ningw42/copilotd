@@ -15,12 +15,12 @@ import (
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
-func TestQueryBothNativeSectionsShareOneCommittedSnapshot(t *testing.T) {
+func TestQueryBothProtocolsShareOneCommittedSnapshot(t *testing.T) {
 	var turns []usage.Turn
 	for range 256 {
 		turns = append(turns,
-			turn("2026-09-01T00:00:00Z", "same-model", usage.AnthropicUsage{InputTokens: 12, OutputTokens: 9}),
-			turn("2026-09-01T00:00:00Z", "same-model", usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9}))
+			turn("2026-09-01T00:00:00Z", "same-model", usage.MessagesUsage{InputTokens: 12, OutputTokens: 9}),
+			turn("2026-09-01T00:00:00Z", "same-model", usage.ResponsesUsage{InputTokens: 8012, OutputTokens: 9}))
 	}
 	path := stored(t, turns...)
 	writer, err := sql.Open("sqlite", sqlitestore.LiteralFileURL(path).String())
@@ -40,15 +40,15 @@ func TestQueryBothNativeSectionsShareOneCommittedSnapshot(t *testing.T) {
 		var writeErr error
 		defer func() { done <- writeErr }()
 		for revision := 0; ctx.Err() == nil; revision++ {
-			a, o := 24, 16024
+			messagesInput, responsesInput := 24, 16024
 			if revision%2 != 0 {
-				a, o = 12, 8012
+				messagesInput, responsesInput = 12, 8012
 			}
 			// Stop between transactions rather than canceling a SQL operation:
 			// this fixture observes the same writer connection's pragmas below.
 			_, err := writer.Exec(`UPDATE turn SET native_usage=json_set(native_usage,'$.input_tokens',
 			CASE protocol WHEN 'messages' THEN ? WHEN 'responses' THEN ? END)
-			WHERE protocol IN ('messages','responses')`, a, o)
+			WHERE protocol IN ('messages','responses')`, messagesInput, responsesInput)
 			if err != nil {
 				writeErr = err
 				if revision == 0 {
@@ -84,14 +84,14 @@ func TestQueryBothNativeSectionsShareOneCommittedSnapshot(t *testing.T) {
 		if len(got.Rows) != 1 || len(got.Models) != 1 {
 			t.Fatalf("snapshot groups: %+v", got)
 		}
-		inputA, inputO := *got.Total.ByProtocol["messages"].Usage["input_tokens"].Sum, *got.Total.ByProtocol["responses"].Usage["input_tokens"].Sum
+		messagesInput, responsesInput := *got.Total.ByProtocol["messages"].Usage["input_tokens"].Sum, *got.Total.ByProtocol["responses"].Usage["input_tokens"].Sum
 		// Only these two states can be committed. A read begun for each
 		// Protocol independently can mix them into an impossible pair.
-		if !(inputA == 3072 && inputO == 2051072 || inputA == 6144 && inputO == 4102144) {
-			t.Fatalf("mixed committed snapshots: Anthropic=%d OpenAI=%d", inputA, inputO)
+		if !(messagesInput == 3072 && responsesInput == 2051072 || messagesInput == 6144 && responsesInput == 4102144) {
+			t.Fatalf("mixed committed snapshots: Messages=%d Responses=%d", messagesInput, responsesInput)
 		}
 		for _, a := range []report.Aggregate{got.Total, got.Models[0].Aggregate, got.Rows[0].Aggregate, got.Buckets[0].Total} {
-			assertNativeCounts(t, a, 256, 2304, map[usage.Protocol]int64{"messages": inputA, "responses": inputO})
+			assertNativeCounts(t, a, 256, 2304, map[usage.Protocol]int64{"messages": messagesInput, "responses": responsesInput})
 		}
 	}
 	cancel()
@@ -140,7 +140,7 @@ func TestQueryReadsCommittedHistoryWithoutFlushingOrRetainingWriter(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	writer.Record(turn("2026-09-01T00:00:00Z", "committed", usage.OpenAIUsage{InputTokens: 7, OutputTokens: 2}))
+	writer.Record(turn("2026-09-01T00:00:00Z", "committed", usage.ResponsesUsage{InputTokens: 7, OutputTokens: 2}))
 	// Do not request a report flush. Only the writer's own finalization commits
 	// the queued fixture, after which the same reader sees the persisted history.
 	writer.Close(context.Background())

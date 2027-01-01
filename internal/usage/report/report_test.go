@@ -16,7 +16,7 @@ func ptr(n int64) *int64 { return &n }
 func selection() report.Query {
 	return report.Query{Protocol: "responses", Period: "day", Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-03"}
 }
-func turn(date, model string, counts usage.OpenAIUsage) usage.Turn {
+func turn(date, model string, counts usage.Usage) usage.Turn {
 	at, err := time.Parse(time.RFC3339, date)
 	if err != nil {
 		panic(err)
@@ -70,7 +70,7 @@ func TestQueryEnforcesWholeReportResourceLimits(t *testing.T) {
 			if !errors.As(err, &failure) || failure.Code != report.TooLarge || got.SchemaVersion != 0 {
 				t.Fatalf("resource limit: report=%+v error=%v", got, err)
 			}
-			// Each section fits alone; the combined query must still fail atomically.
+			// Each Protocol fits alone; the combined query must still fail atomically.
 			cutoff := len(turns) / 2
 			for i := range cutoff {
 				turns[i].Usage = usage.MessagesUsage{}
@@ -79,14 +79,14 @@ func TestQueryEnforcesWholeReportResourceLimits(t *testing.T) {
 			reader := limited(history)
 			q := selection()
 			q.Protocol = "messages"
-			a, err := reader.Query(context.Background(), q)
-			if err != nil || a.Total.Turns != int64(cutoff) {
-				t.Fatalf("Anthropic alone should fit: %+v %v", a, err)
+			messages, err := reader.Query(context.Background(), q)
+			if err != nil || messages.Total.Turns != int64(cutoff) {
+				t.Fatalf("Messages alone should fit: %+v %v", messages, err)
 			}
 			q.Protocol = "responses"
-			o, err := reader.Query(context.Background(), q)
-			if err != nil || o.Total.Turns != int64(len(turns)-cutoff) {
-				t.Fatalf("OpenAI alone should fit: %+v %v", o, err)
+			responses, err := reader.Query(context.Background(), q)
+			if err != nil || responses.Total.Turns != int64(len(turns)-cutoff) {
+				t.Fatalf("Responses alone should fit: %+v %v", responses, err)
 			}
 			q.Protocol = "all"
 			got, err = reader.Query(context.Background(), q)
@@ -148,17 +148,15 @@ func TestQueryRejectsUnsupportedSelectionsBeforeScanningHistory(t *testing.T) {
 	}
 }
 
-func TestQueryDailyOpenAINativeCounts(t *testing.T) {
-	sse := turn("2026-09-01T12:00:00Z", "z", usage.OpenAIUsage{InputTokens: 10, OutputTokens: 3, CacheWriteTokens: ptr(0)})
+func TestQueryDailyResponsesNativeCounts(t *testing.T) {
+	sse := turn("2026-09-01T12:00:00Z", "z", usage.ResponsesUsage{InputTokens: 10, OutputTokens: 3, CacheWriteTokens: ptr(0)})
 	sse.Transport = usage.TransportSSE
-	requested := "not-the-reported-model"
-	sse.RequestedModel = &requested
-	websocket := turn("2026-09-02T23:59:59Z", "A", usage.OpenAIUsage{InputTokens: 9007199254740993, OutputTokens: 1})
+	websocket := turn("2026-09-02T23:59:59Z", "A", usage.ResponsesUsage{InputTokens: 9007199254740993, OutputTokens: 1})
 	websocket.Transport = usage.TransportWebSocket
 	history := reporttest.History(
-		turn("2026-09-01T00:00:00Z", "z", usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9, CachedTokens: ptr(6000), CacheWriteTokens: ptr(2000), ReasoningTokens: ptr(4), TotalTokens: ptr(8021)}),
+		turn("2026-09-01T00:00:00Z", "z", usage.ResponsesUsage{InputTokens: 8012, OutputTokens: 9, CachedTokens: ptr(6000), CacheWriteTokens: ptr(2000), ReasoningTokens: ptr(4), TotalTokens: ptr(8021)}),
 		sse, websocket,
-		turn("2026-09-03T00:00:00Z", "excluded", usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}))
+		turn("2026-09-03T00:00:00Z", "excluded", usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}))
 	got, err := newReporter(t, history).Query(context.Background(), selection())
 	if err != nil {
 		t.Fatal(err)
@@ -166,21 +164,20 @@ func TestQueryDailyOpenAINativeCounts(t *testing.T) {
 	if got.SchemaVersion != 2 || got.Protocol != "responses" || got.Timezone != "UTC" || got.Scope != "configured_database" || got.Collection != "best_effort" || len(got.Buckets) != 2 {
 		t.Fatalf("metadata: %+v", got)
 	}
-	s := got
-	if len(s.Rows) != 2 || len(s.Models) != 2 || s.Models[0].Model != "A" || s.Models[1].Model != "z" || s.Rows[0].BucketStart != "2026-09-01" {
-		t.Fatalf("section: %+v", s)
+	if len(got.Rows) != 2 || len(got.Models) != 2 || got.Models[0].Model != "A" || got.Models[1].Model != "z" || got.Rows[0].BucketStart != "2026-09-01" {
+		t.Fatalf("rows: %+v", got)
 	}
-	if s.Total.Turns != 3 || *s.Total.Usage.Input.Sum != 9007199254749015 || *s.Total.Usage.Output.Sum != 13 {
-		t.Fatalf("total: %+v", s.Total)
+	if got.Total.Turns != 3 || *got.Total.Usage.Input.Sum != 9007199254749015 || *got.Total.Usage.Output.Sum != 13 {
+		t.Fatalf("total: %+v", got.Total)
 	}
 	want := map[string]report.Count{"input_tokens": {Sum: ptr(8022), CoveredTurns: 2}, "output_tokens": {Sum: ptr(12), CoveredTurns: 2}, "cached_tokens": {Sum: ptr(6000), CoveredTurns: 1}, "cache_write_tokens": {Sum: ptr(2000), CoveredTurns: 2}, "reasoning_tokens": {Sum: ptr(4), CoveredTurns: 1}, "total_tokens": {Sum: ptr(8021), CoveredTurns: 1}}
 	for name, m := range want {
-		g := s.Rows[0].ByProtocol["responses"].Usage[name]
+		g := got.Rows[0].ByProtocol["responses"].Usage[name]
 		if g.Sum == nil || *g.Sum != *m.Sum || g.CoveredTurns != m.CoveredTurns {
 			t.Errorf("%s: %+v want %+v", name, g, m)
 		}
 	}
-	if s.Rows[1].ByProtocol["responses"].Usage["cached_tokens"].Sum != nil || s.Rows[1].ByProtocol["responses"].Usage["cached_tokens"].CoveredTurns != 0 {
+	if got.Rows[1].ByProtocol["responses"].Usage["cached_tokens"].Sum != nil || got.Rows[1].ByProtocol["responses"].Usage["cached_tokens"].CoveredTurns != 0 {
 		t.Fatal("absent metric repaired")
 	}
 }

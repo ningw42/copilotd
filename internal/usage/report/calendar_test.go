@@ -13,7 +13,7 @@ import (
 )
 
 func TestQueryMonthsIncludeLeapDayAndEmptyFutureMetadata(t *testing.T) {
-	history := reporttest.History(turn("2024-02-29T23:59:59Z", "m", usage.OpenAIUsage{InputTokens: 17}), turn("2024-03-01T00:00:00Z", "m", usage.OpenAIUsage{InputTokens: 19}))
+	history := reporttest.History(turn("2024-02-29T23:59:59Z", "m", usage.ResponsesUsage{InputTokens: 17}), turn("2024-03-01T00:00:00Z", "m", usage.ResponsesUsage{InputTokens: 19}))
 	got, err := newReporter(t, history).Query(context.Background(), report.Query{Period: "month", Timezone: "UTC", Since: "2024-02-29", Until: "2024-04-02", Protocol: "responses"})
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +33,7 @@ func TestQueryMonthsIncludeLeapDayAndEmptyFutureMetadata(t *testing.T) {
 }
 
 func TestQueryYearsRetainJanuaryLabelsAtFourDigitBoundary(t *testing.T) {
-	history := reporttest.History(turn("9998-12-31T23:59:59Z", "m", usage.OpenAIUsage{InputTokens: 23}))
+	history := reporttest.History(turn("9998-12-31T23:59:59Z", "m", usage.ResponsesUsage{InputTokens: 23}))
 	got, err := newReporter(t, history).Query(context.Background(), report.Query{Period: "year", Timezone: "UTC", Since: "9997-12-31", Until: "9999-01-01"})
 	if err != nil {
 		t.Fatal(err)
@@ -49,11 +49,11 @@ func TestQueryYearsRetainJanuaryLabelsAtFourDigitBoundary(t *testing.T) {
 
 func TestQueryGooseBayReversalUsesEarliestUTCIntervalMembership(t *testing.T) {
 	history := reporttest.History(
-		turn("1988-10-30T01:59:59Z", "before", usage.OpenAIUsage{InputTokens: 1}),
-		turn("1988-10-30T02:00:00Z", "m", usage.OpenAIUsage{InputTokens: 7}),
-		turn("1988-10-30T02:01:00Z", "m", usage.OpenAIUsage{InputTokens: 11}),
-		turn("1988-10-30T04:00:00Z", "m", usage.OpenAIUsage{InputTokens: 13}),
-		turn("1988-10-31T04:00:00Z", "after", usage.OpenAIUsage{InputTokens: 999}))
+		turn("1988-10-30T01:59:59Z", "before", usage.ResponsesUsage{InputTokens: 1}),
+		turn("1988-10-30T02:00:00Z", "m", usage.ResponsesUsage{InputTokens: 7}),
+		turn("1988-10-30T02:01:00Z", "m", usage.ResponsesUsage{InputTokens: 11}),
+		turn("1988-10-30T04:00:00Z", "m", usage.ResponsesUsage{InputTokens: 13}),
+		turn("1988-10-31T04:00:00Z", "after", usage.ResponsesUsage{InputTokens: 999}))
 	q := report.Query{Timezone: "America/Goose_Bay", Since: "1988-10-30", Until: "1988-10-31", Protocol: "responses"}
 	got, err := newReporter(t, history).Query(context.Background(), q)
 	if err != nil {
@@ -71,7 +71,7 @@ func TestQueryGooseBayReversalUsesEarliestUTCIntervalMembership(t *testing.T) {
 }
 
 func TestQuerySkippedDateRejectsExplicitBoundsButOmitsCoincidentDailyBucket(t *testing.T) {
-	history := reporttest.History(turn("2011-12-30T09:59:59Z", "m", usage.OpenAIUsage{InputTokens: 7}), turn("2011-12-30T10:00:00Z", "m", usage.OpenAIUsage{InputTokens: 11}))
+	history := reporttest.History(turn("2011-12-30T09:59:59Z", "m", usage.ResponsesUsage{InputTokens: 7}), turn("2011-12-30T10:00:00Z", "m", usage.ResponsesUsage{InputTokens: 11}))
 	q := report.Query{Timezone: "Pacific/Apia", Since: "2011-12-29", Until: "2012-01-01"}
 	got, err := newReporter(t, history).Query(context.Background(), q)
 	if err != nil {
@@ -114,7 +114,7 @@ func TestQueryDateStartsAcrossDSTAndMidnightChanges(t *testing.T) {
 		{"America/Havana", "2020-11-01", "2020-11-02", "2020-11-01T04:00:00Z", "2020-11-02T05:00:00Z"},
 	} {
 		t.Run(tc.zone+tc.since, func(t *testing.T) {
-			history := reporttest.History(turn(tc.start, "m", usage.OpenAIUsage{InputTokens: 7}), turn(tc.end, "excluded", usage.OpenAIUsage{InputTokens: 999}))
+			history := reporttest.History(turn(tc.start, "m", usage.ResponsesUsage{InputTokens: 7}), turn(tc.end, "excluded", usage.ResponsesUsage{InputTokens: 999}))
 			got, err := newReporter(t, history).Query(context.Background(), report.Query{Timezone: tc.zone, Since: tc.since, Until: tc.until})
 			if err != nil || len(got.Buckets) != 1 || !got.WindowStart.Equal(instant(tc.start)) || !got.WindowEnd.Equal(instant(tc.end)) || got.Total.Turns != 1 || *got.Total.Usage.Input.Sum != 7 {
 				t.Fatalf("transition interval: %+v %v", got, err)
@@ -177,10 +177,10 @@ func instant(s string) time.Time {
 
 func TestQueryWeeksUseMondayLabelsAcrossYearsAndClipBothEnds(t *testing.T) {
 	history := reporttest.History(
-		turn("2020-12-31T00:00:00Z", "m", usage.OpenAIUsage{InputTokens: 7}),
-		turn("2021-01-03T23:59:59Z", "m", usage.OpenAIUsage{InputTokens: 11}),
-		turn("2021-01-04T00:00:00Z", "m", usage.OpenAIUsage{InputTokens: 13}),
-		turn("2021-01-05T00:00:00Z", "excluded", usage.OpenAIUsage{InputTokens: 999}))
+		turn("2020-12-31T00:00:00Z", "m", usage.ResponsesUsage{InputTokens: 7}),
+		turn("2021-01-03T23:59:59Z", "m", usage.ResponsesUsage{InputTokens: 11}),
+		turn("2021-01-04T00:00:00Z", "m", usage.ResponsesUsage{InputTokens: 13}),
+		turn("2021-01-05T00:00:00Z", "excluded", usage.ResponsesUsage{InputTokens: 999}))
 	got, err := newReporter(t, history).Query(context.Background(), report.Query{Period: "week", Timezone: "UTC", Since: "2020-12-31", Until: "2021-01-05", Protocol: "responses"})
 	if err != nil {
 		t.Fatal(err)

@@ -14,8 +14,8 @@ func TestStoreRoundTripsNullableRequestedModelInBothProtocols(t *testing.T) {
 	empty, exact := "", "  GPT.Alias\t雪\n  "
 	for _, requested := range []*string{nil, &empty, &exact} {
 		for _, native := range []usage.Usage{
-			usage.OpenAIUsage{InputTokens: 12, OutputTokens: 6},
-			usage.AnthropicUsage{InputTokens: 12, OutputTokens: 6},
+			usage.ResponsesUsage{InputTokens: 12, OutputTokens: 6},
+			usage.MessagesUsage{InputTokens: 12, OutputTokens: 6},
 		} {
 			store.Record(usage.Turn{
 				At: time.UnixMilli(1), RequestID: "reused", CompletionID: "reused",

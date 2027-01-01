@@ -901,7 +901,7 @@ func TestFinalizeUsageStoreNeedsAFreshBudgetForAPendingObservation(t *testing.T)
 					}
 				})
 			}
-			store.Record(usage.Turn{At: time.Now(), RequestID: "pending", CompletionID: "resp-pending", Model: "reported-pending", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2}})
+			store.Record(usage.Turn{At: time.Now(), RequestID: "pending", CompletionID: "resp-pending", Model: "reported-pending", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2}})
 			if tc.fresh {
 				// Release the contention inside the budget.
 				timer := time.AfterFunc(tc.budget/4, unlock)

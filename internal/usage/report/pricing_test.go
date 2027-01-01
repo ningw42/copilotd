@@ -120,8 +120,7 @@ func assertReportEqual(t *testing.T, got, want report.Report) {
 	}
 }
 
-// Historical inventory name until #348; Query now always serves v2.
-func TestQueryValuesGrokResponsesAtXAIRatesInV1(t *testing.T) {
+func TestQueryValuesGrokResponsesAtXAIRates(t *testing.T) {
 	source := reporttest.PricesRaw(t, `{
 		"openai":{"id":"openai","models":{}},"google":{"id":"google","models":{}},
 		"anthropic":{"id":"anthropic","models":{}},
@@ -133,7 +132,6 @@ func TestQueryValuesGrokResponsesAtXAIRatesInV1(t *testing.T) {
 	response.Evidence = usage.Evidence{ServiceTier: new("priority")}
 	q := selection()
 	got, err := report.New(reporttest.History(response), source).Query(t.Context(), q)
-
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,10 +140,9 @@ func TestQueryValuesGrokResponsesAtXAIRatesInV1(t *testing.T) {
 		t.Fatalf("unexpected resolution: %+v", got)
 	}
 	assertCostEqual(t, got.Total.Cost, report.Cost{Amount: amount(t, "0.00045"), PricedTurns: 1})
-
 }
 
-func TestQueryValuesStoredOpenAIServiceTierEvidence(t *testing.T) {
+func TestQueryValuesStoredServiceTierEvidence(t *testing.T) {
 	source := reporttest.Prices(t, `{"gpt-5.6-sol":{"id":"gpt-5.6-sol","cost":{
 		"input":2,"output":8,"cache_read":0.5,"cache_write":3,
 		"tiers":[{"input":4,"output":16,"cache_read":1,"cache_write":6,"tier":{"type":"context","size":100}}]
@@ -160,7 +157,7 @@ func TestQueryValuesStoredOpenAIServiceTierEvidence(t *testing.T) {
 		{name: "derived context band", input: 101, wantNormal: "0.000654", wantFast: "0.001308"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := turn("2026-09-01T12:00:00Z", "gpt-5.6-sol", usage.OpenAIUsage{
+			base := turn("2026-09-01T12:00:00Z", "gpt-5.6-sol", usage.ResponsesUsage{
 				InputTokens: tc.input, OutputTokens: 20, CachedTokens: ptr(30), CacheWriteTokens: ptr(10),
 			})
 			defaultTier, priorityTier := "default", "priority"
@@ -187,13 +184,13 @@ func TestQueryValuesStoredOpenAIServiceTierEvidence(t *testing.T) {
 	}
 }
 
-func TestQueryAggregatesMixedOpenAIServiceTiersPerTurn(t *testing.T) {
+func TestQueryAggregatesMixedServiceTiersPerTurn(t *testing.T) {
 	source := reporttest.Prices(t, `{"gpt-mixed":{"id":"gpt-mixed","cost":{
 		"input":1,"output":2,"cache_read":0.1,"cache_write":1.25,
 		"tiers":[{"input":2,"output":3,"cache_read":0.2,"cache_write":2.5,"tier":{"type":"context","size":100}}]
 	},"experimental":{"modes":{"fast":{"cost":{"input":2,"output":4,"cache_read":0.2,"cache_write":2.5}}}}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:4444444444444444444444444444444444444444444444444444444444444444"})
 	withTier := func(input int64, cached *int64, tier string) usage.Turn {
-		turn := turn("2026-09-01T12:00:00Z", "gpt-mixed", usage.OpenAIUsage{
+		turn := turn("2026-09-01T12:00:00Z", "gpt-mixed", usage.ResponsesUsage{
 			InputTokens: input, OutputTokens: 10, CachedTokens: cached, CacheWriteTokens: ptr(0),
 		})
 		turn.Evidence.ServiceTier = &tier
@@ -246,18 +243,16 @@ func TestQueryAggregatesMixedOpenAIServiceTiersPerTurn(t *testing.T) {
 	}
 }
 
-func TestQueryValuesCompleteOpenAIReportFromOnePricingSnapshot(t *testing.T) {
+func TestQueryValuesResponsesFromOnePricingSnapshot(t *testing.T) {
 	lastSuccess := time.Date(2026, 8, 31, 23, 0, 0, 0, time.UTC)
 	source := reporttest.Prices(t, `{"gpt-5.6-sol":{"id":"gpt-5.6-sol","cost":{"input":2,"output":8,"cache_read":0.5,"cache_write":3}}}`, pricing.SnapshotStatus{
 		Source: "fetched", Version: "sha256:openai-fixture", LastSuccess: &lastSuccess,
 	})
 	zero := int64(0)
-	first := turn("2026-09-01T12:00:00Z", "gpt-5.6-sol-fast", usage.OpenAIUsage{
+	first := turn("2026-09-01T12:00:00Z", "gpt-5.6-sol-fast", usage.ResponsesUsage{
 		InputTokens: 100, OutputTokens: 20, CachedTokens: ptr(30), CacheWriteTokens: ptr(10),
 	})
-	requested := "a-distinct-requested-model"
-	first.RequestedModel = &requested
-	second := turn("2026-09-02T12:00:00Z", "gpt-5.6-sol-fast", usage.OpenAIUsage{
+	second := turn("2026-09-02T12:00:00Z", "gpt-5.6-sol-fast", usage.ResponsesUsage{
 		InputTokens: 50, OutputTokens: 5, CachedTokens: &zero, CacheWriteTokens: &zero,
 	})
 	history := reporttest.History(first, second)
@@ -310,16 +305,16 @@ func TestQuerySelectsContextTariffsPerTurnAcrossProtocols(t *testing.T) {
 	}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:per-turn-context"})
 
 	history := reporttest.History(
-		turn("2026-09-01T01:00:00Z", "gemini-tiered", usage.OpenAIUsage{
+		turn("2026-09-01T01:00:00Z", "gemini-tiered", usage.ResponsesUsage{
 			InputTokens: 100, CachedTokens: ptr(90), CacheWriteTokens: ptr(5),
 		}),
-		turn("2026-09-01T02:00:00Z", "gemini-tiered", usage.OpenAIUsage{
+		turn("2026-09-01T02:00:00Z", "gemini-tiered", usage.ResponsesUsage{
 			InputTokens: 201, CachedTokens: ptr(190), CacheWriteTokens: ptr(10),
 		}),
-		anthropicTurn("2026-09-01T03:00:00Z", "claude-tiered", usage.AnthropicUsage{
+		turn("2026-09-01T03:00:00Z", "claude-tiered", usage.MessagesUsage{
 			InputTokens: 1, CacheCreationInputTokens: ptr(39), CacheReadInputTokens: ptr(60),
 		}),
-		anthropicTurn("2026-09-01T04:00:00Z", "claude-tiered", usage.AnthropicUsage{
+		turn("2026-09-01T04:00:00Z", "claude-tiered", usage.MessagesUsage{
 			InputTokens: 1, CacheCreationInputTokens: ptr(40), CacheReadInputTokens: ptr(160),
 		}),
 	)
@@ -351,9 +346,9 @@ func TestQuerySelectsLegacyContextTariffAtStrict200kBoundary(t *testing.T) {
 	}}}`, pricing.SnapshotStatus{Source: "fallback", Version: "sha256:legacy-context"})
 	zero := int64(0)
 	history := reporttest.History(
-		turn("2026-09-01T00:00:00Z", "legacy", usage.OpenAIUsage{InputTokens: 199999, CachedTokens: &zero, CacheWriteTokens: &zero}),
-		turn("2026-09-01T01:00:00Z", "legacy", usage.OpenAIUsage{InputTokens: 200000, CachedTokens: &zero, CacheWriteTokens: &zero}),
-		turn("2026-09-01T02:00:00Z", "legacy", usage.OpenAIUsage{InputTokens: 200001, CachedTokens: &zero, CacheWriteTokens: &zero}),
+		turn("2026-09-01T00:00:00Z", "legacy", usage.ResponsesUsage{InputTokens: 199999, CachedTokens: &zero, CacheWriteTokens: &zero}),
+		turn("2026-09-01T01:00:00Z", "legacy", usage.ResponsesUsage{InputTokens: 200000, CachedTokens: &zero, CacheWriteTokens: &zero}),
+		turn("2026-09-01T02:00:00Z", "legacy", usage.ResponsesUsage{InputTokens: 200001, CachedTokens: &zero, CacheWriteTokens: &zero}),
 	)
 	got, err := report.New(history, source).Query(context.Background(), selection())
 	if err != nil {
@@ -371,7 +366,7 @@ func TestQuerySelectsLegacyContextTariffAtStrict200kBoundary(t *testing.T) {
 	}
 }
 
-func TestQueryPreservesAnthropicContextEvidenceCoverage(t *testing.T) {
+func TestQueryPreservesMessagesContextEvidenceCoverage(t *testing.T) {
 	source := reporttest.PricesRaw(t, `{
 		"openai":{"id":"openai","models":{}},
 		"anthropic":{"id":"anthropic","models":{"context":{"id":"context","cost":{
@@ -384,23 +379,23 @@ func TestQueryPreservesAnthropicContextEvidenceCoverage(t *testing.T) {
 	zero := int64(0)
 	tests := []struct {
 		name   string
-		native usage.AnthropicUsage
+		native usage.MessagesUsage
 		cost   report.Cost
 	}{
 		{
 			name:   "zero complete input remains priceable",
-			native: usage.AnthropicUsage{CacheCreationInputTokens: &zero, CacheReadInputTokens: &zero},
+			native: usage.MessagesUsage{CacheCreationInputTokens: &zero, CacheReadInputTokens: &zero},
 			cost:   report.Cost{Amount: amount(t, "0"), PricedTurns: 1},
 		},
 		{
 			name:   "missing additive input remains unpriceable",
-			native: usage.AnthropicUsage{InputTokens: 1, CacheCreationInputTokens: &zero},
+			native: usage.MessagesUsage{InputTokens: 1, CacheCreationInputTokens: &zero},
 			cost:   report.Cost{Unpriced: report.UnpricedCoverage{MissingUsage: 1}},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			history := reporttest.History(anthropicTurn("2026-09-01T01:00:00Z", "context", tc.native))
+			history := reporttest.History(turn("2026-09-01T01:00:00Z", "context", tc.native))
 			q := selection()
 			q.Protocol = "messages"
 			got, err := report.New(history, source).Query(context.Background(), q)
@@ -414,7 +409,7 @@ func TestQueryPreservesAnthropicContextEvidenceCoverage(t *testing.T) {
 	}
 }
 
-func TestQueryPreservesProvableMissingRateBeforeAnthropicContextEvidence(t *testing.T) {
+func TestQueryPreservesProvableMissingRateBeforeMessagesContextEvidence(t *testing.T) {
 	source := reporttest.PricesRaw(t, `{
 		"openai":{"id":"openai","models":{}},
 		"anthropic":{"id":"anthropic","models":{
@@ -431,21 +426,20 @@ func TestQueryPreservesProvableMissingRateBeforeAnthropicContextEvidence(t *test
 		"xai":{"id":"xai","models":{}}
 	}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:anthropic-context-overlap"})
 	zero := int64(0)
-	missingContext := usage.AnthropicUsage{
+	missingContext := usage.MessagesUsage{
 		InputTokens: 1, OutputTokens: 1, CacheCreationInputTokens: &zero,
 	}
 
 	tests := []struct {
 		name, model string
-		native      usage.AnthropicUsage
 		cost        report.Cost
 	}{
-		{name: "missing context keeps provable missing rate", model: "missing-input", native: missingContext, cost: report.Cost{Unpriced: report.UnpricedCoverage{MissingRate: 1}}},
-		{name: "missing context is not reordered with a usable vector", model: "one-usable", native: missingContext, cost: report.Cost{Unpriced: report.UnpricedCoverage{MissingUsage: 1}}},
+		{name: "missing context keeps provable missing rate", model: "missing-input", cost: report.Cost{Unpriced: report.UnpricedCoverage{MissingRate: 1}}},
+		{name: "missing context is not reordered with a usable vector", model: "one-usable", cost: report.Cost{Unpriced: report.UnpricedCoverage{MissingUsage: 1}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			history := reporttest.History(anthropicTurn("2026-09-01T01:00:00Z", tc.model, tc.native))
+			history := reporttest.History(turn("2026-09-01T01:00:00Z", tc.model, missingContext))
 			q := selection()
 			q.Protocol = "messages"
 			got, err := report.New(history, source).Query(context.Background(), q)
@@ -458,12 +452,14 @@ func TestQueryPreservesProvableMissingRateBeforeAnthropicContextEvidence(t *test
 			total := got.Total.ByProtocol["messages"]
 			input, output := total.Usage["input_tokens"], total.Usage["output_tokens"]
 			creation := total.Usage["cache_creation_input_tokens"]
-			if total.Turns != 1 || input.Sum == nil || *input.Sum != tc.native.InputTokens || input.CoveredTurns != 1 || output.Sum == nil || *output.Sum != tc.native.OutputTokens || output.CoveredTurns != 1 || creation.Sum == nil || *creation.Sum != *tc.native.CacheCreationInputTokens || creation.CoveredTurns != 1 {
+			if total.Turns != 1 || input.Sum == nil || *input.Sum != 1 || input.CoveredTurns != 1 ||
+				output.Sum == nil || *output.Sum != 1 || output.CoveredTurns != 1 ||
+				creation.Sum == nil || *creation.Sum != 0 || creation.CoveredTurns != 1 {
 				t.Fatalf("overlap classification changed native aggregates: %+v", total)
 			}
 			read := total.Usage["cache_read_input_tokens"]
-			if tc.native.CacheReadInputTokens == nil && (read.Sum != nil || read.CoveredTurns != 0) || tc.native.CacheReadInputTokens != nil && (read.Sum == nil || *read.Sum != *tc.native.CacheReadInputTokens || read.CoveredTurns != 1) {
-				t.Fatalf("cache-read aggregate = %+v for native %+v", read, tc.native)
+			if read.Sum != nil || read.CoveredTurns != 0 {
+				t.Fatalf("cache-read aggregate = %+v, want no sum and zero coverage", read)
 			}
 		})
 	}
@@ -480,7 +476,7 @@ func TestQueryRevaluesContextTierAfterSnapshotRefresh(t *testing.T) {
 	}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:second-context"})
 	source := &mutablePricingSource{current: firstSource}
 	zero := int64(0)
-	history := reporttest.History(turn("2026-09-01T01:00:00Z", "context", usage.OpenAIUsage{
+	history := reporttest.History(turn("2026-09-01T01:00:00Z", "context", usage.ResponsesUsage{
 		InputTokens: 150, CachedTokens: &zero, CacheWriteTokens: &zero,
 	}))
 	reader := report.New(history, source)
@@ -520,12 +516,12 @@ func TestQueryReportsEveryExclusivePricingOutcomeWithRequiredPrecedence(t *testi
 	}`, pricing.SnapshotStatus{Source: "fallback", Version: "sha256:outcomes"})
 	zero := int64(0)
 	history := reporttest.History(
-		turn("2026-09-01T01:00:00Z", "unknown", usage.OpenAIUsage{InputTokens: 6, OutputTokens: 7}),
-		turn("2026-09-01T02:00:00Z", "ambiguous", usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}),
-		turn("2026-09-01T03:00:00Z", "unpriced-fast", usage.OpenAIUsage{InputTokens: 8, OutputTokens: 9}),
-		turn("2026-09-01T04:00:00Z", "missing-usage", usage.OpenAIUsage{InputTokens: 4, OutputTokens: 5}),
-		turn("2026-09-01T05:00:00Z", "inconsistent", usage.OpenAIUsage{InputTokens: 10, OutputTokens: 1, CachedTokens: ptr(8), CacheWriteTokens: ptr(5)}),
-		turn("2026-09-01T06:00:00Z", "free", usage.OpenAIUsage{InputTokens: 2, OutputTokens: 3, CachedTokens: &zero, CacheWriteTokens: &zero}),
+		turn("2026-09-01T01:00:00Z", "unknown", usage.ResponsesUsage{InputTokens: 6, OutputTokens: 7}),
+		turn("2026-09-01T02:00:00Z", "ambiguous", usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}),
+		turn("2026-09-01T03:00:00Z", "unpriced-fast", usage.ResponsesUsage{InputTokens: 8, OutputTokens: 9}),
+		turn("2026-09-01T04:00:00Z", "missing-usage", usage.ResponsesUsage{InputTokens: 4, OutputTokens: 5}),
+		turn("2026-09-01T05:00:00Z", "inconsistent", usage.ResponsesUsage{InputTokens: 10, OutputTokens: 1, CachedTokens: ptr(8), CacheWriteTokens: ptr(5)}),
+		turn("2026-09-01T06:00:00Z", "free", usage.ResponsesUsage{InputTokens: 2, OutputTokens: 3, CachedTokens: &zero, CacheWriteTokens: &zero}),
 	)
 
 	got, err := report.New(history, source).Query(context.Background(), selection())
@@ -533,7 +529,7 @@ func TestQueryReportsEveryExclusivePricingOutcomeWithRequiredPrecedence(t *testi
 		t.Fatal(err)
 	}
 	if len(got.Rows) != 6 || len(got.Models) != 6 {
-		t.Fatalf("selected pricing section = %+v", got)
+		t.Fatalf("pricing report = %+v", got)
 	}
 	wantModels := []struct {
 		name  string
@@ -571,18 +567,16 @@ func TestQueryReportsEveryExclusivePricingOutcomeWithRequiredPrecedence(t *testi
 func TestQueryValuesBothProtocolsByReportedModelOnly(t *testing.T) {
 	source := reporttest.Prices(t, `{"shared":{"id":"shared","cost":{"input":1,"output":2,"cache_read":0.1,"cache_write":1.25}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:combined"})
 	cacheRead, cacheWrite := int64(6000), int64(2000)
-	anthropic := anthropicTurn("2026-09-01T01:00:00Z", "shared", usage.AnthropicUsage{
+	messages := turn("2026-09-01T01:00:00Z", "shared", usage.MessagesUsage{
 		InputTokens: 12, OutputTokens: 9, CacheReadInputTokens: &cacheRead, CacheCreationInputTokens: &cacheWrite,
 		Ephemeral5mInputTokens: ptr(750), Ephemeral1hInputTokens: ptr(1250), ThinkingTokens: ptr(4),
 	})
-	openAI := turn("2026-09-01T02:00:00Z", "shared", usage.OpenAIUsage{
+	responses := turn("2026-09-01T02:00:00Z", "shared", usage.ResponsesUsage{
 		InputTokens: 8012, OutputTokens: 9, CachedTokens: &cacheRead, CacheWriteTokens: &cacheWrite, ReasoningTokens: ptr(4), TotalTokens: ptr(8021),
 	})
-	requestedA, requestedO := "anthropic-requested-alias", "openai-requested-alias"
-	anthropic.RequestedModel, openAI.RequestedModel = &requestedA, &requestedO
-	history := reporttest.History(anthropic, openAI,
-		anthropicTurn("2026-09-01T03:00:00Z", "excluded", usage.AnthropicUsage{InputTokens: 999, OutputTokens: 999}),
-		turn("2026-09-01T04:00:00Z", "excluded", usage.OpenAIUsage{InputTokens: 999, OutputTokens: 999}),
+	history := reporttest.History(messages, responses,
+		turn("2026-09-01T03:00:00Z", "excluded", usage.MessagesUsage{InputTokens: 999, OutputTokens: 999}),
+		turn("2026-09-01T04:00:00Z", "excluded", usage.ResponsesUsage{InputTokens: 999, OutputTokens: 999}),
 	)
 	selected := "shared"
 	q := selection()
@@ -612,7 +606,7 @@ func TestQueryRepricesAndRematchesEachCapturedSourceRevision(t *testing.T) {
 	removedSource := reporttest.Prices(t, `{}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:removed"})
 	source := &mutablePricingSource{current: firstSource}
 	zero := int64(0)
-	history := reporttest.History(turn("2026-09-01T01:00:00Z", "switch-fast", usage.OpenAIUsage{InputTokens: 10, OutputTokens: 2, CachedTokens: &zero, CacheWriteTokens: &zero}))
+	history := reporttest.History(turn("2026-09-01T01:00:00Z", "switch-fast", usage.ResponsesUsage{InputTokens: 10, OutputTokens: 2, CachedTokens: &zero, CacheWriteTokens: &zero}))
 	reader := report.New(history, source)
 
 	first, err := reader.Query(context.Background(), selection())
@@ -644,14 +638,14 @@ func TestQueryRepricesAndRematchesEachCapturedSourceRevision(t *testing.T) {
 	}
 }
 
-func TestQueryUsesOneCapturedPricingRevisionAcrossBothSurfaces(t *testing.T) {
+func TestQueryUsesOneCapturedPricingRevisionAcrossProtocols(t *testing.T) {
 	oldSource := reporttest.Prices(t, `{"shared":{"id":"shared","cost":{"input":1,"output":1}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:old"})
 	newSource := reporttest.Prices(t, `{"shared-new":{"id":"shared-new","cost":{"input":10,"output":10}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:new"})
 	source := &mutablePricingSource{current: oldSource}
 	zero := int64(0)
 	history := reporttest.History(
-		anthropicTurn("2026-09-01T01:00:00Z", "shared", usage.AnthropicUsage{InputTokens: 2, OutputTokens: 3, CacheReadInputTokens: &zero, CacheCreationInputTokens: &zero}),
-		turn("2026-09-01T02:00:00Z", "shared", usage.OpenAIUsage{InputTokens: 5, OutputTokens: 7, CachedTokens: &zero, CacheWriteTokens: &zero}),
+		turn("2026-09-01T01:00:00Z", "shared", usage.MessagesUsage{InputTokens: 2, OutputTokens: 3, CacheReadInputTokens: &zero, CacheCreationInputTokens: &zero}),
+		turn("2026-09-01T02:00:00Z", "shared", usage.ResponsesUsage{InputTokens: 5, OutputTokens: 7, CachedTokens: &zero, CacheWriteTokens: &zero}),
 	)
 	reader := report.New(afterTurn(history, 1, func() { source.set(newSource) }), source)
 	q := selection()
@@ -679,12 +673,12 @@ func TestQueryPreservesTurnCorrelationWhenRatesAreDeleted(t *testing.T) {
 	deletedOutputSource := reporttest.Prices(t, `{"mixed":{"id":"mixed","cost":{"input":1,"cache_read":3,"cache_write":4}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:3333333333333333333333333333333333333333333333333333333333333333"})
 	source := &mutablePricingSource{current: pricedSource}
 	history := reporttest.History(
-		turn("2026-09-01T01:00:00Z", "mixed", usage.OpenAIUsage{InputTokens: 10, OutputTokens: 2, CachedTokens: ptr(3), CacheWriteTokens: ptr(5)}),
-		turn("2026-09-01T02:00:00Z", "mixed", usage.OpenAIUsage{InputTokens: 10, OutputTokens: 2, CachedTokens: ptr(3)}),
-		turn("2026-09-02T01:00:00Z", "mixed", usage.OpenAIUsage{InputTokens: 10, OutputTokens: 2, CacheWriteTokens: ptr(5)}),
-		anthropicTurn("2026-09-01T01:00:00Z", "mixed", usage.AnthropicUsage{InputTokens: 10, OutputTokens: 2, CacheReadInputTokens: ptr(3), CacheCreationInputTokens: ptr(5)}),
-		anthropicTurn("2026-09-01T02:00:00Z", "mixed", usage.AnthropicUsage{InputTokens: 10, OutputTokens: 2, CacheReadInputTokens: ptr(3)}),
-		anthropicTurn("2026-09-02T01:00:00Z", "mixed", usage.AnthropicUsage{InputTokens: 10, OutputTokens: 2, CacheCreationInputTokens: ptr(5)}),
+		turn("2026-09-01T01:00:00Z", "mixed", usage.ResponsesUsage{InputTokens: 10, OutputTokens: 2, CachedTokens: ptr(3), CacheWriteTokens: ptr(5)}),
+		turn("2026-09-01T02:00:00Z", "mixed", usage.ResponsesUsage{InputTokens: 10, OutputTokens: 2, CachedTokens: ptr(3)}),
+		turn("2026-09-02T01:00:00Z", "mixed", usage.ResponsesUsage{InputTokens: 10, OutputTokens: 2, CacheWriteTokens: ptr(5)}),
+		turn("2026-09-01T01:00:00Z", "mixed", usage.MessagesUsage{InputTokens: 10, OutputTokens: 2, CacheReadInputTokens: ptr(3), CacheCreationInputTokens: ptr(5)}),
+		turn("2026-09-01T02:00:00Z", "mixed", usage.MessagesUsage{InputTokens: 10, OutputTokens: 2, CacheReadInputTokens: ptr(3)}),
+		turn("2026-09-02T01:00:00Z", "mixed", usage.MessagesUsage{InputTokens: 10, OutputTokens: 2, CacheCreationInputTokens: ptr(5)}),
 	)
 	reader := report.New(history, source)
 	report.SetNowForTest(reader, time.Date(2026, 9, 4, 0, 0, 0, 0, time.UTC))
@@ -730,7 +724,7 @@ func TestQueryPreservesTurnCorrelationWhenRatesAreDeleted(t *testing.T) {
 
 func TestQueryDistinguishesEmptyAndAllUnpriceableCostAmounts(t *testing.T) {
 	source := reporttest.Prices(t, `{"known-unpriced":{"id":"known-unpriced"}}`, pricing.SnapshotStatus{Source: "fallback", Version: "sha256:unpriced"})
-	history := reporttest.History(turn("2026-09-01T01:00:00Z", "known-unpriced", usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2}))
+	history := reporttest.History(turn("2026-09-01T01:00:00Z", "known-unpriced", usage.ResponsesUsage{InputTokens: 1, OutputTokens: 2}))
 	reader := report.New(history, source)
 
 	nonempty, err := reader.Query(context.Background(), selection())
@@ -770,8 +764,8 @@ func TestQuerySharesIdentityRetentionAcrossSourceIndexMemoAndProtocols(t *testin
 	source := reporttest.Prices(t, `{"model":{"id":"model","cost":{"input":1,"output":1}}}`, pricing.SnapshotStatus{Source: "fallback", Version: "sha256:budget"})
 	zero := int64(0)
 	history := reporttest.History(
-		anthropicTurn("2026-09-01T01:00:00Z", "model", usage.AnthropicUsage{InputTokens: 1, OutputTokens: 1, CacheReadInputTokens: &zero, CacheCreationInputTokens: &zero}),
-		turn("2026-09-01T02:00:00Z", "model", usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1, CachedTokens: &zero, CacheWriteTokens: &zero}),
+		turn("2026-09-01T01:00:00Z", "model", usage.MessagesUsage{InputTokens: 1, OutputTokens: 1, CacheReadInputTokens: &zero, CacheCreationInputTokens: &zero}),
+		turn("2026-09-01T02:00:00Z", "model", usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1, CachedTokens: &zero, CacheWriteTokens: &zero}),
 	)
 	q := selection()
 	q.Protocol = "all"

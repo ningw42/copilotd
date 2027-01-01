@@ -20,18 +20,14 @@ func TestCommandPricingJSONPreservesLiteralWireBytesIndependentOfDetails(t *test
 	}
 }
 
-func TestCommandExplainsOlderDaemonWithoutInventingCostCoverage(t *testing.T) {
-	assertFetchFailure(t, errors.New("upgrade the copilotd daemon to serve /usage/v2/report"))
-}
-
-func assertFetchFailure(t *testing.T, failure error) {
-	t.Helper()
+func TestCommandPropagatesFetchErrorWithoutOutput(t *testing.T) {
+	failure := errors.New("fetch failed")
+	client := stubClient{r: commandReport(t), raw: []byte("partial"), err: failure}
 	for _, jsonMode := range []bool{false, true} {
 		var out bytes.Buffer
-		client := stubClient{r: commandReport(t), raw: []byte("partial"), err: failure}
 		err := reportcli.Run(t.Context(), client, reportcli.Options{Timezone: new("UTC"), Timeout: time.Second, JSON: jsonMode}, &out)
-		if !errors.Is(err, failure) || out.Len() != 0 {
-			t.Fatalf("output=%s err=%v", out.String(), err)
+		if err != failure || out.Len() != 0 {
+			t.Errorf("JSON=%t: output=%q err=%v, want no output and the original fetch error", jsonMode, out.String(), err)
 		}
 	}
 }

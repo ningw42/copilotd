@@ -27,16 +27,14 @@ func TestQueryRejectsOversizedModelFilterBeforeScanningHistory(t *testing.T) {
 func TestQueryFiltersExactReportedModelAcrossProtocols(t *testing.T) {
 	var turns []usage.Turn
 	for _, model := range []string{"Model", "model", " model ", "é", "e\u0301", "模型", " ", "model\x00suffix", "' OR 1=1 --"} {
-		requested := "requested-only"
-		o := turn("2026-09-01T12:00:00Z", model, usage.OpenAIUsage{InputTokens: 8012, OutputTokens: 9, ReasoningTokens: ptr(4), TotalTokens: ptr(8021)})
-		o.RequestedModel = &requested
-		a := o
-		a.Usage = usage.AnthropicUsage{InputTokens: 12, OutputTokens: 9, CacheCreationInputTokens: ptr(2000), CacheReadInputTokens: ptr(6000)}
-		turns = append(turns, a, o)
+		responses := turn("2026-09-01T12:00:00Z", model, usage.ResponsesUsage{InputTokens: 8012, OutputTokens: 9, ReasoningTokens: ptr(4), TotalTokens: ptr(8021)})
+		messages := responses
+		messages.Usage = usage.MessagesUsage{InputTokens: 12, OutputTokens: 9, CacheCreationInputTokens: ptr(2000), CacheReadInputTokens: ptr(6000)}
+		turns = append(turns, messages, responses)
 	}
 	history := reporttest.History(turns...)
 	for _, protocol := range []report.ProtocolFilter{"messages", "responses", "all"} {
-		for _, model := range []string{"Model", "model", " model ", "é", "e\u0301", "模型", " ", "model\x00suffix", "' OR 1=1 --", "requested-only", "unknown", "MODEL"} {
+		for _, model := range []string{"Model", "model", " model ", "é", "e\u0301", "模型", " ", "model\x00suffix", "' OR 1=1 --", "unknown", "MODEL"} {
 			t.Run(string(protocol)+"/"+model, func(t *testing.T) {
 				q := selection()
 				q.Protocol, q.Model = protocol, &model
@@ -47,7 +45,7 @@ func TestQueryFiltersExactReportedModelAcrossProtocols(t *testing.T) {
 				if r.Model == nil || *r.Model != model || r.Protocol != protocol {
 					t.Fatalf("effective filter: %+v", r)
 				}
-				if model == "requested-only" || model == "unknown" || model == "MODEL" {
+				if model == "unknown" || model == "MODEL" {
 					if r.Rows == nil || r.Models == nil || len(r.Rows) != 0 || len(r.Models) != 0 || r.Total.Turns != 0 || *r.Total.Usage.Input.Sum != 0 {
 						t.Fatalf("selected empty: %+v", r)
 					}

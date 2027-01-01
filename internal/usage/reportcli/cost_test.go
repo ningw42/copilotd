@@ -33,7 +33,7 @@ func TestCommandRoundsExactUSDHalfUpToThreeFractionalDigits(t *testing.T) {
 
 // The server sums before rounding. Use deliberately distinct values at each
 // level so recomputing either total in the CLI would be visible.
-func TestCommandSumsExactServerAmountsBeforeRoundingPeriodTotals(t *testing.T) {
+func TestCommandDisplaysDaemonPeriodAndGrandTotalsWithoutRecomputing(t *testing.T) {
 	r := commandReport(t)
 	r.Buckets[0].Total.Cost.Amount = amount(t, "0.0101")
 	r.Buckets[0].Total.Usage.Input.Sum = new(int64(5000))
@@ -43,11 +43,6 @@ func TestCommandSumsExactServerAmountsBeforeRoundingPeriodTotals(t *testing.T) {
 	if !hasTableRow(text, "2026-09-01", "All", "$0.010", "2", "5,000", "12", "4", "6") || !hasTableRow(text, "Total", "All", "$1.996", "2", "9,007,199,254,740,993", "12", "4", "6") {
 		t.Fatal(text)
 	}
-}
-
-func TestCommandCostSubtotalOverflowEmitsNothingWhileJSONStaysOriginal(t *testing.T) {
-	// Overflow is now a daemon error, never a CLI-side calculation.
-	assertFetchFailure(t, &report.Error{Code: report.Overflow, Message: "aggregation_overflow"})
 }
 
 func TestCommandMarksAndExplainsPartialAndEntirelyUnpricedCosts(t *testing.T) {

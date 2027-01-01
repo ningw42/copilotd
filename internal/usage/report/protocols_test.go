@@ -11,12 +11,6 @@ import (
 	"github.com/ningw42/copilotd/internal/usage/reporttest"
 )
 
-func anthropicTurn(date, model string, counts usage.AnthropicUsage) usage.Turn {
-	t := turn(date, model, usage.OpenAIUsage{})
-	t.Usage = counts
-	return t
-}
-
 func TestQueryDefaultsToAllProtocols(t *testing.T) {
 	got, err := newReporter(t, reporttest.History()).Query(t.Context(), report.Query{Timezone: "UTC"})
 	if err != nil || got.SchemaVersion != 2 || got.Protocol != report.AllProtocols || len(got.Total.ByProtocol) != 0 || *got.Total.Usage.Input.Sum != 0 {
@@ -24,26 +18,26 @@ func TestQueryDefaultsToAllProtocols(t *testing.T) {
 	}
 }
 
-func TestQuerySharesRetainedModelIdentityAcrossNativeSections(t *testing.T) {
+func TestQuerySharesRetainedModelIdentityAcrossProtocols(t *testing.T) {
 	model := strings.Repeat("m", 600000)
 	history := reporttest.History(
-		anthropicTurn("2026-09-01T00:00:00Z", model, usage.AnthropicUsage{InputTokens: 12}),
-		anthropicTurn("2026-09-02T00:00:00Z", model, usage.AnthropicUsage{InputTokens: 10}),
-		turn("2026-09-01T00:00:00Z", model, usage.OpenAIUsage{InputTokens: 8012}))
+		turn("2026-09-01T00:00:00Z", model, usage.MessagesUsage{InputTokens: 12}),
+		turn("2026-09-02T00:00:00Z", model, usage.MessagesUsage{InputTokens: 10}),
+		turn("2026-09-01T00:00:00Z", model, usage.ResponsesUsage{InputTokens: 8012}))
 	q := selection()
 	q.Protocol = "all"
 	got, err := newReporter(t, history).Query(context.Background(), q)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, o := got.Total.ByProtocol["messages"], got.Total.ByProtocol["responses"]
-	if a.Turns != 2 || *a.Usage["input_tokens"].Sum != 22 || o.Turns != 1 || *o.Usage["input_tokens"].Sum != 8012 || len(got.Rows) != 2 || len(got.Models) != 1 || got.Models[0].Model != model {
+	messages, responses := got.Total.ByProtocol["messages"], got.Total.ByProtocol["responses"]
+	if messages.Turns != 2 || *messages.Usage["input_tokens"].Sum != 22 || responses.Turns != 1 || *responses.Usage["input_tokens"].Sum != 8012 || len(got.Rows) != 2 || len(got.Models) != 1 || got.Models[0].Model != model {
 		t.Fatal("shared exact model identity did not retain independent native groups")
 	}
 }
 
-func TestQueryDailyAnthropicNativeCounts(t *testing.T) {
-	history := reporttest.History(anthropicTurn("2026-09-01T00:00:00Z", "Claude", usage.AnthropicUsage{
+func TestQueryDailyMessagesNativeCounts(t *testing.T) {
+	history := reporttest.History(turn("2026-09-01T00:00:00Z", "Claude", usage.MessagesUsage{
 		InputTokens: 12, OutputTokens: 9, CacheCreationInputTokens: ptr(2000), CacheReadInputTokens: ptr(6000),
 		Ephemeral5mInputTokens: ptr(750), Ephemeral1hInputTokens: ptr(1250), ThinkingTokens: ptr(4),
 	}))

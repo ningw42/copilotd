@@ -20,7 +20,7 @@ func TestQueryUsesLiteralConfiguredPathPunctuation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writer.Record(turn("2026-09-01T00:00:00Z", "literal", usage.OpenAIUsage{InputTokens: 19}))
+	writer.Record(turn("2026-09-01T00:00:00Z", "literal", usage.ResponsesUsage{InputTokens: 19}))
 	writer.Close(context.Background())
 	result, err := newReporter(t, path).Query(context.Background(), selection())
 	if err != nil {

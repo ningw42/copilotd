@@ -89,12 +89,12 @@ not who served the Turn.
 A WebSocket session can contain many Turns.
 _Avoid_: request, session.
 
-**Reported service tier**: The tier stated by a completed OpenAI response,
-not the tier requested.
+**Reported service tier**: The tier stated by a Responses completion, not the
+tier requested.
 
-**Usage report**: A calendar aggregation of persisted Turns by Surface and
-Reported model. **Pricing coverage** accounts for priced and excluded Turns,
-not completeness of collection.
+**Usage report**: An aggregation of persisted Turns by calendar period and
+exact Reported model across Protocols and Transports. **Pricing coverage**
+accounts for priced and excluded Turns, not completeness of collection.
 
 **Estimated cost**: The current original-provider valuation of priceable Turns.
 _Avoid_: spend, billed cost, savings.

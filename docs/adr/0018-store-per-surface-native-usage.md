@@ -1,5 +1,7 @@
 # Preserve native usage evidence per Surface
 
+**Superseded by [ADR-0024](0024-account-by-protocol-report-by-model.md).**
+
 The same field can mean different things: OpenAI input includes cache counts;
 Anthropic input excludes them. Keep separate native counts, not a unified total.
 Missing is not zero. A new count requires a forward migration, documented field

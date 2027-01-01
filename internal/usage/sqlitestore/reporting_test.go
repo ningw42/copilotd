@@ -75,7 +75,7 @@ func fillRejectedRuntimeBatch(store *sqlitestore.Store) {
 		store.Record(usage.Turn{
 			At: time.UnixMilli(int64(index + 1)), CompletionID: fmt.Sprintf("rejected-%d", index),
 			Model: "m", Transport: usage.TransportBuffered,
-			Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1},
+			Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1},
 		})
 	}
 }
@@ -120,7 +120,7 @@ func TestStoreRecoveredWriteFailureDoesNotPoisonLaterOrFinalLevels(t *testing.T)
 		store.Record(usage.Turn{
 			At: time.UnixMilli(int64(index + 1000)), CompletionID: fmt.Sprintf("recovered-%d", index),
 			Model: "m", Transport: usage.TransportBuffered,
-			Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1},
+			Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1},
 		})
 	}
 	recovered := waitForStoreLog(t, handler, "usage storage recovered", 2*time.Second)
@@ -134,11 +134,11 @@ func TestStoreRecoveredWriteFailureDoesNotPoisonLaterOrFinalLevels(t *testing.T)
 		t.Fatal(err)
 	}
 	for index := range 128 {
-		store.Record(usage.Turn{At: time.UnixMilli(int64(index + 2000)), CompletionID: fmt.Sprintf("pressure-writer-%d", index), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+		store.Record(usage.Turn{At: time.UnixMilli(int64(index + 2000)), CompletionID: fmt.Sprintf("pressure-writer-%d", index), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	}
 	waitForStoreQueueToDrain(t, store)
 	for index := range 1025 {
-		store.Record(usage.Turn{At: time.UnixMilli(int64(index + 3000)), CompletionID: fmt.Sprintf("pressure-queue-%d", index), Model: "m", Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 1}})
+		store.Record(usage.Turn{At: time.UnixMilli(int64(index + 3000)), CompletionID: fmt.Sprintf("pressure-queue-%d", index), Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 1, OutputTokens: 1}})
 	}
 	if _, err := locker.Exec("ROLLBACK"); err != nil {
 		t.Fatal(err)

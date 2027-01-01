@@ -28,7 +28,7 @@ func assertTextExcludes(t *testing.T, text string, fragments ...string) {
 	}
 }
 
-func TestAnthropicAndCombinedUsageCommandThroughProductionListener(t *testing.T) {
+func TestUsageCommandFiltersAndCombinesProtocolsThroughProductionListener(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.Contains(r.URL.Path, "messages") {
@@ -56,7 +56,7 @@ func TestAnthropicAndCombinedUsageCommandThroughProductionListener(t *testing.T)
 	}
 	empty := invoke("")
 	if strings.Count(empty, "No stored Turns in the selected range.") != 1 || strings.Count(empty, "╭") != 1 {
-		t.Fatalf("selected empty sections: %s", empty)
+		t.Fatalf("empty report: %s", empty)
 	}
 	for _, path := range []string{"/anthropic/v1/messages", "/openai/v1/responses"} {
 		request, _ := http.NewRequest("POST", h.baseURL+path, strings.NewReader(`{"model":"requested-alias"}`))
@@ -110,7 +110,7 @@ func TestAnthropicAndCombinedUsageCommandThroughProductionListener(t *testing.T)
 	}
 }
 
-func TestDailyOpenAIUsageCommandThroughProductionListener(t *testing.T) {
+func TestDailyResponsesUsageCommandThroughProductionListener(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"report-turn","status":"completed","model":"reported-not-requested","usage":{"input_tokens":8012,"output_tokens":9,"input_tokens_details":{"cached_tokens":6000,"cache_write_tokens":2000},"output_tokens_details":{"reasoning_tokens":4},"total_tokens":8021}}`)
