@@ -337,11 +337,16 @@ func insertTurn(ctx context.Context, conn *sql.Conn, turn usage.Turn) error {
 	return nil
 }
 
-func insertStatement[U usage.Usage](table string, metadata []string, projection usage.Projection[U]) string {
-	columns := slices.Clone(metadata)
+func countColumns[U usage.Usage](projection usage.Projection[U]) []string {
+	columns := make([]string, 0, projection.Len())
 	for _, count := range projection.All() {
 		columns = append(columns, count.Name())
 	}
+	return columns
+}
+
+func insertStatement[U usage.Usage](table string, metadata []string, projection usage.Projection[U]) string {
+	columns := slices.Concat(metadata, countColumns(projection))
 	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(columns)), ", ")
 	return "INSERT INTO " + table + " (" + strings.Join(columns, ", ") + ") VALUES (" + placeholders + ")"
 }

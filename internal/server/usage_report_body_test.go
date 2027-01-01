@@ -213,7 +213,7 @@ func TestUsageIncompleteRequestBodiesReleaseReportSlotsWithinWriteBudget(t *test
 			// net/http's response buffer: Write must flush while holding its slot.
 			store.Record(usage.Turn{At: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), Model: strings.Repeat("m", 4096), Transport: usage.TransportBuffered, Usage: usage.OpenAIUsage{InputTokens: 1, OutputTokens: 2}})
 			closeReportBodyFixtureStore(t, store)
-			reader := report.New(path, reportBodyPricing(t))
+			reader := report.New(sqlitestore.NewReader(path), reportBodyPricing(t))
 			completed := make(chan struct{}, 2)
 			addr := startReportBodyServer(t, func(ctx context.Context, q report.Query) (report.Report, error) {
 				result, err := reader.Query(ctx, q)
@@ -342,7 +342,7 @@ func TestReportIncompleteBodiesBoundFinalFlushAndRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			closeReportBodyFixtureStore(t, store)
-			reader := report.New(path, reportBodyPricing(t))
+			reader := report.New(sqlitestore.NewReader(path), reportBodyPricing(t))
 			completed := make(chan struct{}, 2)
 			var query reporthttp.QueryFunc = func(ctx context.Context, q report.Query) (report.Report, error) {
 				defer func() { completed <- struct{}{} }()

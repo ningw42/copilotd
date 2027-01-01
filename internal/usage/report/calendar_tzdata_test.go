@@ -1,4 +1,4 @@
-package report
+package report_test
 
 import (
 	"bytes"
@@ -11,23 +11,25 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ningw42/copilotd/internal/usage/report"
 )
 
 // TZif fixtures are external operator data, not a fake calendar collaborator.
 // Run Query in a fresh process because time.LoadLocation caches ZONEINFO once.
 func TestQueryOperatorTimezoneData(t *testing.T) {
 	if os.Getenv("COPILOTD_TEST_CALENDAR_TZIF") == "1" {
-		path := filepath.Join(t.TempDir(), "absent", "usage.db")
+		reader := newReporter(t, unexpectedHistory(t))
 		for _, tc := range []struct {
 			zone, since, until string
-			code               Code
+			code               report.Code
 		}{
-			{"Test/Reversal", "2024-01-01", "2024-01-04", InvalidQuery},
-			{"Test/Excessive", "2024-01-01", "2024-01-02", TooLarge},
-			{"Test/Unrepresentable", "9998-12-31", "9999-01-01", InvalidQuery},
+			{"Test/Reversal", "2024-01-01", "2024-01-04", report.InvalidQuery},
+			{"Test/Excessive", "2024-01-01", "2024-01-02", report.TooLarge},
+			{"Test/Unrepresentable", "9998-12-31", "9999-01-01", report.InvalidQuery},
 		} {
-			got, err := newReporterForTest(path).Query(context.Background(), Query{Timezone: tc.zone, Since: tc.since, Until: tc.until})
-			var failure *Error
+			got, err := reader.Query(context.Background(), report.Query{Timezone: tc.zone, Since: tc.since, Until: tc.until})
+			var failure *report.Error
 			if !errors.As(err, &failure) || failure.Code != tc.code || got.OpenAI != nil {
 				t.Fatalf("%s: %+v %v", tc.zone, got, err)
 			}
@@ -36,22 +38,19 @@ func TestQueryOperatorTimezoneData(t *testing.T) {
 			}
 		}
 		ctx := &calendarCancelContext{Context: context.Background(), remaining: 30}
-		_, err := newReporterForTest(path).Query(ctx, Query{Timezone: "Test/Excessive", Since: "2024-01-01", Until: "2024-01-02"})
+		_, err := reader.Query(ctx, report.Query{Timezone: "Test/Excessive", Since: "2024-01-01", Until: "2024-01-02"})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("calendar cancellation: %v", err)
 		}
-		if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
-			t.Fatalf("invalid calendar touched DB: %v", err)
-		}
 		r := calendarReader(t, "2024-01-01T12:00:00Z")
-		got, err := r.Query(context.Background(), Query{Timezone: "Test/RangeReversal", Period: "year", Since: "2024-01-02", Until: "2024-01-03"})
-		var failure *Error
-		if !errors.As(err, &failure) || failure.Code != InvalidQuery || got.OpenAI != nil {
+		got, err := r.Query(context.Background(), report.Query{Timezone: "Test/RangeReversal", Period: "year", Since: "2024-01-02", Until: "2024-01-03"})
+		var failure *report.Error
+		if !errors.As(err, &failure) || failure.Code != report.InvalidQuery || got.OpenAI != nil {
 			t.Fatalf("nominal period edge after window start must not fabricate coverage: %+v %v", got, err)
 		}
 		for _, period := range []string{"week", "month", "year"} {
 			r := calendarReader(t, "2023-12-31T12:00:00Z")
-			got, err := r.Query(context.Background(), Query{Timezone: "Test/Calendar.v1-+_", Period: period, Since: "2023-12-31", Until: "2024-01-03"})
+			got, err := r.Query(context.Background(), report.Query{Timezone: "Test/Calendar.v1-+_", Period: period, Since: "2023-12-31", Until: "2024-01-03"})
 			if err != nil {
 				t.Fatal(err)
 			}

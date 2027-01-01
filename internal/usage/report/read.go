@@ -2,140 +2,36 @@ package report
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"fmt"
 	"math"
-	"path/filepath"
 	"sort"
-	"strconv"
-	"strings"
-	"time"
-	"unicode/utf8"
 
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/pricing"
-	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
 const (
-	MaxModelBytes         = 1 << 20
 	MaxRows               = 1000000
 	MaxGroups             = 10000
 	MaxDistinctModelBytes = 1 << 20
-	NativeBusyWait        = 100 * time.Millisecond
 )
 
 type readLimits struct {
-	maxModelBytes, maxRows, maxGroups, maxDistinctModelBytes int
+	maxRows, maxGroups, maxDistinctModelBytes int
 }
 
 func productionReadLimits() readLimits {
 	return readLimits{
-		maxModelBytes:         MaxModelBytes,
 		maxRows:               MaxRows,
 		maxGroups:             MaxGroups,
 		maxDistinctModelBytes: MaxDistinctModelBytes,
 	}
 }
 
-// Each call owns exactly one read-only connection and one snapshot, including
-// compatibility checks. No resource survives materialization, even on failure.
-func (r *Reporter) read(ctx context.Context, buckets []Bucket, surface string, model *string, budget *readBudget, valuation *pricing.Valuer) (_ map[string]*Section, err error) {
-	if !filepath.IsAbs(r.path) {
-		return nil, errors.New("database path is not absolute")
-	}
-	uri := sqlitestore.LiteralFileURL(r.path)
-	values := uri.Query()
-	values.Set("mode", "ro")
-	values.Set("_busy_timeout", strconv.FormatInt(remainingBusyMS(ctx), 10))
-	uri.RawQuery = values.Encode()
-	db, err := sql.Open("sqlite", uri.String())
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, r.closeDB(db)) }()
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, conn.Close()) }()
-	if err = capBusy(ctx, conn); err != nil {
-		return nil, err
-	}
-	if _, err = conn.ExecContext(ctx, "PRAGMA query_only=ON"); err != nil {
-		return nil, err
-	}
-	if err = capBusy(ctx, conn); err != nil {
-		return nil, err
-	}
-	if _, err = conn.ExecContext(ctx, "BEGIN"); err != nil {
-		return nil, err
-	}
-	defer func() {
-		// A read rollback does not acquire a writer lock. Remove native waiting
-		// before cleanup even after the work context is canceled.
-		_, capErr := conn.ExecContext(context.Background(), "PRAGMA busy_timeout=0")
-		_, closeErr := conn.ExecContext(context.Background(), "ROLLBACK")
-		err = errors.Join(err, capErr, closeErr)
-	}()
-	var version int
-	var encoding string
-	if err = capBusy(ctx, conn); err != nil {
-		return nil, err
-	}
-	if err = conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return nil, err
-	}
-	if err = capBusy(ctx, conn); err != nil {
-		return nil, err
-	}
-	if err = conn.QueryRowContext(ctx, "PRAGMA encoding").Scan(&encoding); err != nil {
-		return nil, err
-	}
-	if version != sqlitestore.SchemaVersion() || encoding != "UTF-8" {
-		return nil, errors.New("incompatible usage schema or encoding")
-	}
-	// Version alone is insufficient for a damaged or partially replaced schema.
-	// Both tables are probed whichever Surface is selected. Metadata columns
-	// stay literal; the count columns are each Surface's declared projection.
-	for _, statement := range []string{
-		nativeTableFor("openai").probe("at_ms,model,requested_model,service_tier"),
-		nativeTableFor("anthropic").probe("at_ms,model,requested_model"),
-	} {
-		if err = capBusy(ctx, conn); err != nil {
-			return nil, err
-		}
-		rows, e := conn.QueryContext(ctx, statement)
-		if e != nil {
-			return nil, e
-		}
-		if e = errors.Join(rows.Err(), rows.Close()); e != nil {
-			return nil, e
-		}
-	}
-	sections := map[string]*Section{}
-	for _, native := range []string{"anthropic", "openai"} {
-		if surface != "all" && surface != native {
-			continue
-		}
-		// Close each table's Rows before the next query, retaining the same
-		// transaction and request-wide budgets for both native sections.
-		sections[native], err = readSection(ctx, conn, buckets, native, model, budget, valuation)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return sections, ctx.Err()
-}
-
 type readBudget struct {
-	limits                          readLimits
-	afterExaminedTurn               func(int)
-	identities                      map[string]string
-	retainedBytes, examined, groups int
+	limits                readLimits
+	identities            map[string]string
+	retainedBytes, groups int
 }
 
 func (b *readBudget) remainingIdentityBytes() int {
@@ -150,199 +46,154 @@ func (b *readBudget) retainIdentityBytes(size int) error {
 	return nil
 }
 
-// nativeTable is one Surface's writer-owned table read through its declared
-// native count projection.
-type nativeTable struct {
-	name    string
+type groupKey struct{ bucket, model string }
+
+type valuedTurn struct {
+	key   groupKey
+	match PricingMatch
+	cost  pricing.Contribution
+}
+
+type sectionBuilder struct {
 	metrics []NativeMetric
-	// nativeUsage converts one nullable value per metric, in metric order, to
-	// an owned typed usage value, failing if a required count is missing.
-	nativeUsage func([]*int64) (usage.Usage, error)
+	models  map[string]*ModelTotal
+	groups  map[groupKey]*Total
+	section Section
 }
 
-func nativeTableFor(surface string) nativeTable {
-	if surface == "anthropic" {
-		return declaredTable(sqlitestore.AnthropicTable, usage.MessagesProjection())
-	}
-	return declaredTable(sqlitestore.OpenAITable, usage.ResponsesProjection())
-}
-
-func declaredTable[U usage.Usage](name string, projection usage.Projection[U]) nativeTable {
-	return nativeTable{
-		name:    name,
-		metrics: nativeMetrics(projection),
-		nativeUsage: func(values []*int64) (usage.Usage, error) {
-			native, err := projection.Usage(values)
-			if err != nil {
-				return nil, err
-			}
-			return native, nil
-		},
+func newSection(metrics []NativeMetric) *sectionBuilder {
+	return &sectionBuilder{
+		metrics: metrics,
+		models:  map[string]*ModelTotal{},
+		groups:  map[groupKey]*Total{},
+		section: Section{Rows: []Row{}, Models: []ModelTotal{}, Total: emptyTotal(metrics)},
 	}
 }
 
-func (t nativeTable) probe(metadata string) string {
-	return `SELECT ` + metadata + `,` + strings.Join(metricNames(t.metrics), ",") + ` FROM ` + t.name + ` LIMIT 0`
-}
-
-func readSection(ctx context.Context, conn *sql.Conn, buckets []Bucket, surface string, model *string, budget *readBudget, valuation *pricing.Valuer) (_ *Section, err error) {
-	if err = capBusy(ctx, conn); err != nil {
-		return nil, err
+// Keep the v1 Surface selection and split output here. History itself is one
+// chronological stream, with one set of request-wide budgets.
+func (r *Reporter) aggregate(ctx context.Context, result *Report, budget *readBudget, valuation *pricing.Valuer) error {
+	scan := HistoryScan{StartMS: result.WindowStart.UnixMilli(), EndMS: result.WindowEnd.UnixMilli(), Model: result.Model, MaxRows: budget.limits.maxRows}
+	var messages, responses *sectionBuilder
+	if result.Surface == "anthropic" {
+		scan.Protocol = usage.ProtocolMessages
+	} else if result.Surface == "openai" {
+		scan.Protocol = usage.ProtocolResponses
 	}
-	table := nativeTableFor(surface)
-	names := metricNames(table.metrics)
-	// Table and numeric columns are exclusively the frozen native projection,
-	// never caller-provided SQL. OpenAI appends bounded service-tier lookup
-	// evidence separately. Preserve timestamp-only indexed ordering and the lazy
-	// byte-length guard before transferring either Surface's identity.
-	tierProjection := ""
-	args := []any{budget.limits.maxModelBytes}
-	if surface == "openai" {
-		tierProjection = `,CASE WHEN typeof(service_tier)='text' AND octet_length(service_tier)<=? THEN service_tier ELSE NULL END`
-		args = append(args, pricing.MaxServiceTierLookupBytes)
+	if scan.Includes(usage.ProtocolMessages) {
+		messages = newSection(AnthropicNativeMetrics())
+		result.Anthropic = &messages.section
 	}
-	args = append(args, buckets[0].RangeStart.UnixMilli(), buckets[len(buckets)-1].RangeEnd.UnixMilli())
-	predicate := ""
-	if model != nil {
-		// CASE, not ordinary AND evaluation order, guards identity comparison.
-		predicate = ` AND CASE WHEN octet_length(model)=? THEN model=? COLLATE BINARY ELSE 0 END`
-		args = append(args, len(*model), *model)
-	}
-	rows, err := conn.QueryContext(ctx, `SELECT at_ms,octet_length(model),CASE WHEN octet_length(model)<=? THEN model ELSE NULL END,`+strings.Join(names, ",")+tierProjection+` FROM `+table.name+` WHERE at_ms>=? AND at_ms<?`+predicate+` ORDER BY at_ms`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, rows.Close()) }()
-	section := Section{Rows: []Row{}, Models: []ModelTotal{}, Total: emptyTotal(table.metrics)}
-	models := map[string]*ModelTotal{}
-	type groupKey struct{ bucket, model string }
-	groups := map[groupKey]*Total{}
-	// Reuse scan storage for the section, not one destination allocation per
-	// Turn. Accumulation copies numeric values and interns model identities.
-	var at, modelBytes int64
-	var safeModel, reportedTier sql.NullString
-	counts := make([]sql.NullInt64, len(names))
-	reported := make([]*int64, len(counts))
-	dest := []any{&at, &modelBytes, &safeModel}
-	for i := range counts {
-		dest = append(dest, &counts[i])
-	}
-	if surface == "openai" {
-		dest = append(dest, &reportedTier)
+	if scan.Includes(usage.ProtocolResponses) {
+		responses = newSection(OpenAINativeMetrics())
+		result.OpenAI = &responses.section
 	}
 	bucket := 0
-	for rows.Next() {
-		budget.examined++
-		if budget.examined > budget.limits.maxRows {
-			return nil, tooLarge()
-		}
-		if budget.afterExaminedTurn != nil {
-			budget.afterExaminedTurn(budget.examined)
-		}
+	buckets := result.Buckets
+	err := r.history.Scan(ctx, scan, func(turn StoredTurn) error {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		if modelBytes > int64(budget.limits.maxModelBytes) {
-			return nil, tooLarge()
-		}
-		if !safeModel.Valid || !utf8.ValidString(safeModel.String) || modelBytes != int64(len(safeModel.String)) {
-			return nil, errors.New("invalid stored model")
-		}
-		for i := range counts {
-			reported[i] = nil
-			if counts[i].Valid {
-				reported[i] = &counts[i].Int64
-			}
-		}
-		// Reject a missing required count before any pricing resolution; the
-		// typed usage owns copies, not pointers into the reused scan storage.
-		native, err := table.nativeUsage(reported)
-		if err != nil {
-			return nil, fmt.Errorf("stored native counts: %w", err)
-		}
-		for _, count := range counts {
-			if count.Valid && count.Int64 < 0 {
-				return nil, errors.New("negative stored count")
-			}
-		}
-		model, interned := budget.identities[safeModel.String]
-		if !interned {
-			if err := budget.retainIdentityBytes(len(safeModel.String)); err != nil {
-				return nil, err
-			}
-			model = safeModel.String
-			budget.identities[model] = model
-		}
-		evidence := usage.Evidence{ServiceTier: nullableString(reportedTier)}
-		contribution, match, err := valuation.Value(ctx, model, usage.Account(native, evidence), evidence)
-		if err != nil {
-			return nil, err
-		}
-		// Timestamp-ordered rows belong to the authoritative half-open UTC
-		// intervals, even when a historical clock reversal displays yesterday.
-		for bucket < len(buckets) && at >= buckets[bucket].RangeEnd.UnixMilli() {
+		// Use UTC intervals even when a historical clock reversal displays yesterday.
+		for bucket < len(buckets) && turn.AtMS >= buckets[bucket].RangeEnd.UnixMilli() {
 			bucket++
 		}
-		if bucket == len(buckets) || at < buckets[bucket].RangeStart.UnixMilli() {
-			return nil, errors.New("timestamp outside report intervals")
+		if bucket == len(buckets) || turn.AtMS < buckets[bucket].RangeStart.UnixMilli() {
+			return ErrHistoryUnavailable
 		}
-		key := groupKey{buckets[bucket].StartDate, model}
-		if groups[key] == nil {
-			// Surface is implicit in this section's map, but its groups count
-			// against the one request-wide limit.
-			budget.groups++
-			if budget.groups > budget.limits.maxGroups {
-				return nil, tooLarge()
+		model, interned := budget.identities[turn.Model]
+		if !interned {
+			if err := budget.retainIdentityBytes(len(turn.Model)); err != nil {
+				return err
 			}
-			total := emptyTotal(table.metrics)
-			groups[key] = &total
+			model = turn.Model
+			budget.identities[model] = model
 		}
-		if models[model] == nil {
-			models[model] = &ModelTotal{Model: model, PricingMatch: reportPricingMatch(match), Total: emptyTotal(table.metrics)}
+		contribution, match, err := valuation.Value(ctx, model, usage.Account(turn.Usage, turn.Evidence), turn.Evidence)
+		if err != nil {
+			return err
 		}
-		for _, total := range []*Total{groups[key], &models[model].Total, &section.Total} {
-			if total.Turns == math.MaxInt64 {
-				return nil, overflow()
-			}
-			total.Turns++
-			for i, name := range names {
-				if counts[i].Valid {
-					m := total.Usage[name]
-					sum := counts[i].Int64
-					if m.Sum != nil {
-						if sum > math.MaxInt64-*m.Sum {
-							return nil, overflow()
-						}
-						sum += *m.Sum
-					}
-					if m.ReportedTurns == math.MaxInt64 {
-						return nil, overflow()
-					}
-					m.Sum = &sum
-					m.ReportedTurns++
-					total.Usage[name] = m
-				}
-			}
-			if err := addCost(&total.Cost, contribution); err != nil {
-				return nil, err
+		valued := valuedTurn{key: groupKey{buckets[bucket].StartDate, model}, match: reportPricingMatch(match), cost: contribution}
+		switch native := turn.Usage.(type) {
+		case usage.MessagesUsage:
+			return addTurn(messages, budget, valued, usage.MessagesProjection(), native)
+		case usage.ResponsesUsage:
+			return addTurn(responses, budget, valued, usage.ResponsesProjection(), native)
+		default:
+			return ErrHistoryUnavailable
+		}
+	})
+	if err != nil {
+		return err
+	}
+	for _, section := range []*sectionBuilder{messages, responses} {
+		if section != nil {
+			if err := section.finish(ctx); err != nil {
+				return err
 			}
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	return ctx.Err()
+}
+
+func addTurn[U usage.Usage](s *sectionBuilder, budget *readBudget, turn valuedTurn, projection usage.Projection[U], native U) error {
+	if s == nil {
+		return ErrHistoryUnavailable
 	}
-	for key, total := range groups {
+	key := turn.key
+	if s.groups[key] == nil {
+		budget.groups++
+		if budget.groups > budget.limits.maxGroups {
+			return tooLarge()
+		}
+		total := emptyTotal(s.metrics)
+		s.groups[key] = &total
+	}
+	if s.models[key.model] == nil {
+		s.models[key.model] = &ModelTotal{Model: key.model, PricingMatch: turn.match, Total: emptyTotal(s.metrics)}
+	}
+	totals := [...]*Total{s.groups[key], &s.models[key.model].Total, &s.section.Total}
+	for _, total := range totals {
+		if total.Turns == math.MaxInt64 {
+			return overflow()
+		}
+		total.Turns++
+		if err := addCost(&total.Cost, turn.cost); err != nil {
+			return err
+		}
+	}
+	for _, count := range projection.All() {
+		value, ok := count.Value(native)
+		if !ok {
+			continue
+		}
+		for _, total := range totals {
+			m := total.Usage[count.Name()]
+			if m.Sum == nil {
+				m.Sum = new(int64)
+			}
+			if value > math.MaxInt64-*m.Sum || m.ReportedTurns == math.MaxInt64 {
+				return overflow()
+			}
+			*m.Sum += value
+			m.ReportedTurns++
+			total.Usage[count.Name()] = m
+		}
+	}
+	return nil
+}
+
+func (s *sectionBuilder) finish(ctx context.Context) error {
+	section := &s.section
+	for key, total := range s.groups {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
-		section.Rows = append(section.Rows, Row{BucketStart: key.bucket, ModelTotal: ModelTotal{Model: key.model, Total: *total, PricingMatch: models[key.model].PricingMatch}})
+		section.Rows = append(section.Rows, Row{BucketStart: key.bucket, ModelTotal: ModelTotal{Model: key.model, Total: *total, PricingMatch: s.models[key.model].PricingMatch}})
 	}
-	for _, model := range models {
+	for _, model := range s.models {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		section.Models = append(section.Models, *model)
 	}
@@ -351,14 +202,7 @@ func readSection(ctx context.Context, conn *sql.Conn, buckets []Bucket, surface 
 		return a.BucketStart < b.BucketStart || a.BucketStart == b.BucketStart && a.Model < b.Model
 	})
 	sort.Slice(section.Models, func(i, j int) bool { return section.Models[i].Model < section.Models[j].Model })
-	return &section, ctx.Err()
-}
-
-func nullableString(value sql.NullString) *string {
-	if !value.Valid {
-		return nil
-	}
-	return &value.String
+	return ctx.Err()
 }
 
 func addCost(cost *Cost, contribution pricing.Contribution) error {
@@ -401,23 +245,6 @@ func addCost(cost *Cost, contribution pricing.Contribution) error {
 	cost.PricedTurns++
 	cost.Amount = &total
 	return nil
-}
-
-// Floor, rather than round up: a sub-millisecond remainder means no native
-// wait. Conn acquisition uses the same cap in the escaped DSN before any SQL.
-func remainingBusyMS(ctx context.Context) int64 {
-	remaining := NativeBusyWait
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining = min(remaining, time.Until(deadline))
-	}
-	return max(0, remaining.Milliseconds())
-}
-func capBusy(ctx context.Context, conn *sql.Conn) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	_, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout=%d", remainingBusyMS(ctx)))
-	return err
 }
 
 func overflow() error {

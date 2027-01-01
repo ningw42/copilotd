@@ -1,4 +1,4 @@
-package report_test
+package sqlitestore_test
 
 import (
 	"context"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/ningw42/copilotd/internal/usage/report"
 	"github.com/ningw42/copilotd/internal/usage/reporthttp"
+	"github.com/ningw42/copilotd/internal/usage/reporttest"
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
@@ -26,7 +27,7 @@ func TestRealSQLiteFailuresUseGenericHTTPResponsesAndReleaseAdmission(t *testing
 				path = filepath.Join(t.TempDir(), "missing-parent", "private.db")
 				query = newReporter(t, path).Query
 			case "cleanup":
-				query = report.NewCleanupFailureForTest(path).Query
+				query = report.New(sqlitestore.NewCleanupFailureForTest(path), reporttest.EmptyPrices(t)).Query
 			default:
 				db, err := sql.Open("sqlite", sqlitestore.LiteralFileURL(path).String())
 				if err != nil {

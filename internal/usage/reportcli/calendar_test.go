@@ -64,7 +64,7 @@ func TestCommandAllPeriodsFromSQLiteThroughHTTPInExplicitNamedZone(t *testing.T)
 	if result := store.Close(context.Background()); !result.DriverCleanupCompleted || result.FinalFlushLosses != 0 {
 		t.Fatalf("fixture: %+v", result)
 	}
-	server := httptest.NewServer(reporthttp.Handler(report.New(path, calendarPricing(t)).Query))
+	server := httptest.NewServer(reporthttp.Handler(report.New(sqlitestore.NewReader(path), calendarPricing(t)).Query))
 	defer server.Close()
 	client, err := reporthttp.NewClient(server.URL)
 	if err != nil {

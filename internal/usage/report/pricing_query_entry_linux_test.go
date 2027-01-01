@@ -14,6 +14,7 @@ import (
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/pricing"
 	"github.com/ningw42/copilotd/internal/usage/report"
+	"github.com/ningw42/copilotd/internal/usage/reporttest"
 )
 
 func TestQueryCapturesPricingBeforeCalendarFilesystemWork(t *testing.T) {
@@ -43,14 +44,14 @@ func TestQueryCapturesPricingBeforeCalendarFilesystemWork(t *testing.T) {
 	}
 	t.Setenv("ZONEINFO", zoneRoot)
 
-	before := pricingSource(t, `{"mixed":{"id":"mixed","cost":{"input":1,"output":1}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:before-calendar"})
-	during := pricingSource(t, `{"mixed":{"id":"mixed","cost":{"input":10,"output":10}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:during-calendar"})
+	before := reporttest.Prices(t, `{"mixed":{"id":"mixed","cost":{"input":1,"output":1}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:before-calendar"})
+	during := reporttest.Prices(t, `{"mixed":{"id":"mixed","cost":{"input":10,"output":10}}}`, pricing.SnapshotStatus{Source: "fetched", Version: "sha256:during-calendar"})
 	source := &mutablePricingSource{current: before}
 	zero := int64(0)
-	path := stored(t, turn("2026-09-01T12:00:00Z", "mixed", usage.OpenAIUsage{
+	history := reporttest.History(turn("2026-09-01T12:00:00Z", "mixed", usage.OpenAIUsage{
 		InputTokens: 10, OutputTokens: 2, CachedTokens: &zero, CacheWriteTokens: &zero,
 	}))
-	reader := report.New(path, source)
+	reader := report.New(history, source)
 	q := selection()
 	q.Timezone = "Review/Calendar"
 

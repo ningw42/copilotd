@@ -41,6 +41,9 @@ func publicError(ctx context.Context, err error) error {
 		}
 		return &Error{Code: code, Message: "Report work was canceled or timed out.", cause: ctx.Err()}
 	}
+	if errors.Is(err, ErrRowTooLarge) {
+		return tooLarge()
+	}
 	if errors.Is(err, pricing.ErrOverflow) {
 		return overflow()
 	}

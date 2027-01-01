@@ -61,7 +61,7 @@ func localTimezoneCommand(t *testing.T) (*reporthttp.Client, Options, *[]string)
 		t.Fatalf("fixture: %+v", result)
 	}
 	var requested []string
-	handler := reporthttp.Handler(report.New(path, localTimezonePricing(t)).Query)
+	handler := reporthttp.Handler(report.New(sqlitestore.NewReader(path), localTimezonePricing(t)).Query)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requested = append(requested, r.URL.Query().Get("timezone"))
 		for _, key := range []string{"Authorization", "X-Api-Key", "Cookie"} {

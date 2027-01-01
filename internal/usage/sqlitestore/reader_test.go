@@ -1,0 +1,148 @@
+package sqlitestore_test
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ningw42/copilotd/internal/usage"
+	"github.com/ningw42/copilotd/internal/usage/report"
+	"github.com/ningw42/copilotd/internal/usage/reporttest"
+	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
+)
+
+type openHistory func(*testing.T, ...usage.Turn) report.HistoryReader
+
+func TestHistoryReaderContract(t *testing.T) {
+	for name, open := range map[string]openHistory{
+		"sqlite": func(t *testing.T, turns ...usage.Turn) report.HistoryReader {
+			return sqlitestore.NewReader(stored(t, turns...))
+		},
+		"memory": func(_ *testing.T, turns ...usage.Turn) report.HistoryReader { return reporttest.History(turns...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Run("stream", func(t *testing.T) { checkHistoryStream(t, open) })
+			t.Run("errors", func(t *testing.T) { checkHistoryErrors(t, open) })
+		})
+	}
+}
+
+func checkHistoryStream(t *testing.T, open openHistory) {
+	tier := "priority"
+	first := usage.Turn{At: time.UnixMilli(10), Transport: usage.TransportWebSocket, Model: "m\x00a", Usage: usage.ResponsesUsage{InputTokens: 2, CachedTokens: ptr(0)}, Evidence: usage.Evidence{ServiceTier: &tier}}
+	middle := usage.Turn{At: time.UnixMilli(11), Transport: usage.TransportSSE, Evidence: usage.Evidence{ServiceTier: &tier}, Model: "m\x00a", Usage: usage.MessagesUsage{OutputTokens: 3}}
+	last := usage.Turn{At: time.UnixMilli(12), Transport: usage.TransportBuffered, Model: "m\x00A", Usage: usage.ResponsesUsage{InputTokens: 4, CachedTokens: ptr(1)}}
+	overlong := "fast\x00tail"
+	last.Evidence.ServiceTier = &overlong
+	before, after := first, middle
+	before.At, after.At = time.UnixMilli(9), time.UnixMilli(13)
+	reader := open(t, last, before, middle, after, first)
+	scan := report.HistoryScan{StartMS: 10, EndMS: 13}
+	want := []report.StoredTurn{
+		{AtMS: 10, Transport: first.Transport, Model: "m\x00a", Usage: first.Usage, Evidence: first.Evidence},
+		{AtMS: 11, Transport: middle.Transport, Model: "m\x00a", Usage: middle.Usage},
+		{AtMS: 12, Transport: last.Transport, Model: "m\x00A", Usage: last.Usage},
+	}
+	check := func(s report.HistoryScan, want []report.StoredTurn) {
+		t.Helper()
+		var got []report.StoredTurn
+		err := reader.Scan(t.Context(), s, func(turn report.StoredTurn) error {
+			got = append(got, turn)
+			return nil
+		})
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("scan %+v = %#v, %v; want %#v", s, got, err, want)
+		}
+	}
+	check(scan, want)
+	scan.Model = &first.Model
+	check(scan, want[:2])
+	scan.Protocol = usage.ProtocolResponses
+	check(scan, want[:1])
+	scan.Protocol = usage.ProtocolMessages
+	check(scan, want[1:2])
+
+	scan = report.HistoryScan{StartMS: 10, EndMS: 13}
+	expired, release := context.WithDeadline(t.Context(), time.Unix(0, 0))
+	defer release()
+	if err := reader.Scan(expired, scan, func(report.StoredTurn) error { t.Fatal("visited after deadline"); return nil }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired deadline: %v", err)
+	}
+	stop := errors.New("stop aggregating")
+	visits := 0
+	err := reader.Scan(t.Context(), scan, func(report.StoredTurn) error { visits++; return stop })
+	if !errors.Is(err, stop) || visits != 1 {
+		t.Fatalf("visitor failure: %d visits, %v", visits, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	visits = 0
+	for range 2 { // Mid-scan, then already canceled.
+		err := reader.Scan(ctx, scan, func(report.StoredTurn) error { visits++; cancel(); return nil })
+		if !errors.Is(err, context.Canceled) || visits != 1 {
+			t.Fatalf("canceled: %d total visits, %v", visits, err)
+		}
+	}
+	check(scan, want)
+
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	err = reader.Scan(ctx, scan, func(report.StoredTurn) error { cancel(); return stop })
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, stop) {
+		t.Fatalf("simultaneous cancellation and visitor failure: %v", err)
+	}
+}
+
+func checkHistoryErrors(t *testing.T, open openHistory) {
+	reader := open(t)
+	scan := report.HistoryScan{StartMS: 10, EndMS: 13}
+	reject := func(t *testing.T, reader report.HistoryReader, scan report.HistoryScan, want error) {
+		t.Helper()
+		err := reader.Scan(t.Context(), scan, func(report.StoredTurn) error { t.Fatal("visited invalid row"); return nil })
+		if !errors.Is(err, want) {
+			t.Fatalf("scan error = %v, want %v", err, want)
+		}
+	}
+	huge := strings.Repeat("m", report.MaxModelBytes+1)
+	reject(t, reader, report.HistoryScan{StartMS: 10, EndMS: 13, Protocol: "unknown"}, report.ErrHistoryUnavailable)
+	reject(t, reader, report.HistoryScan{StartMS: 10, EndMS: 13, Model: &huge}, report.ErrRowTooLarge)
+	for _, tc := range []struct {
+		name  string
+		model string
+		count int64
+		want  error
+		code  report.Code
+	}{
+		{"oversized", huge, 0, report.ErrRowTooLarge, report.TooLarge},
+		{"invalid UTF-8", "\xff", 0, report.ErrHistoryUnavailable, report.Unavailable},
+		{"negative count", "m", -1, report.ErrHistoryUnavailable, report.Unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := usage.Turn{At: time.UnixMilli(11), Transport: usage.TransportSSE, Model: tc.model, Usage: usage.MessagesUsage{ThinkingTokens: ptr(tc.count)}}
+			first := usage.Turn{At: time.UnixMilli(10), Transport: usage.TransportBuffered, Model: "valid", Usage: usage.ResponsesUsage{}}
+			limited := scan
+			limited.MaxRows = 1
+			var failure *report.Error
+			err := open(t, first, bad).Scan(t.Context(), limited, func(report.StoredTurn) error { return nil })
+			if !errors.As(err, &failure) || failure.Code != report.TooLarge {
+				t.Fatalf("over-budget row: %v", err)
+			}
+			reader := open(t, bad)
+			reject(t, reader, scan, tc.want)
+			other := "unrelated"
+			filtered := scan
+			filtered.Model = &other
+			if err := reader.Scan(t.Context(), filtered, func(report.StoredTurn) error { t.Fatal("visited unrelated row"); return nil }); err != nil {
+				t.Fatalf("unselected bad row invalidated scan: %v", err)
+			}
+			q := report.Query{Since: "1970-01-01", Until: "1970-01-02", Timezone: "UTC"}
+			got, err := report.New(reader, reporttest.EmptyPrices(t)).Query(t.Context(), q)
+			if !errors.As(err, &failure) || failure.Code != tc.code || !reflect.DeepEqual(got, report.Report{}) {
+				t.Fatalf("Query = %+v, %v; want no report and %s", got, err, tc.code)
+			}
+		})
+	}
+}

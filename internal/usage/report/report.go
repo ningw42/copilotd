@@ -4,7 +4,6 @@ package report
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"time"
 	"unicode/utf8"
@@ -185,19 +184,16 @@ func metricNames(metrics []NativeMetric) []string {
 	return names
 }
 
-// Reporter captures the daemon's absolute path and immutable read policy. New
-// does not touch files.
+// Reporter aggregates committed history with one pricing snapshot per query.
 type Reporter struct {
-	path              string
-	pricingSource     pricing.Source
-	now               func() time.Time
-	closeDB           func(*sql.DB) error
-	limits            readLimits
-	afterExaminedTurn func(int)
+	history       HistoryReader
+	pricingSource pricing.Source
+	now           func() time.Time
+	limits        readLimits
 }
 
-func New(databasePath string, pricingSource pricing.Source) *Reporter {
-	return &Reporter{path: databasePath, pricingSource: pricingSource, now: time.Now, closeDB: (*sql.DB).Close, limits: productionReadLimits()}
+func New(history HistoryReader, pricingSource pricing.Source) *Reporter {
+	return &Reporter{history: history, pricingSource: pricingSource, now: time.Now, limits: productionReadLimits()}
 }
 
 func (r *Reporter) Query(ctx context.Context, q Query) (result Report, err error) {
@@ -210,7 +206,7 @@ func (r *Reporter) Query(ctx context.Context, q Query) (result Report, err error
 	if err = ctx.Err(); err != nil {
 		return Report{}, err
 	}
-	budget := readBudget{limits: r.limits, afterExaminedTurn: r.afterExaminedTurn, identities: map[string]string{}}
+	budget := readBudget{limits: r.limits, identities: map[string]string{}}
 	valuation, status, charged, captureErr := pricing.Capture(ctx, r.pricingSource, budget.remainingIdentityBytes())
 	if err = ctx.Err(); err != nil {
 		return Report{}, err
@@ -230,7 +226,7 @@ func (r *Reporter) Query(ctx context.Context, q Query) (result Report, err error
 	}
 	// Direct callers do not have the HTTP adapter's raw-query cap. Bounding the
 	// filter also ensures the lazy equality predicate cannot read a larger model.
-	if q.Model != nil && len(*q.Model) > r.limits.maxModelBytes {
+	if q.Model != nil && len(*q.Model) > MaxModelBytes {
 		return Report{}, tooLarge()
 	}
 	buckets, start, end, err := calendar(ctx, &q, now)
@@ -247,11 +243,9 @@ func (r *Reporter) Query(ctx context.Context, q Query) (result Report, err error
 		return Report{}, err
 	}
 	result = Report{SchemaVersion: 1, GeneratedAt: now, Timezone: q.Timezone, Period: q.Period, Since: q.Since, Until: q.Until, Surface: q.Surface, Model: q.Model, WindowStart: start, WindowEnd: end, Scope: "configured_database", Collection: "best_effort", Buckets: buckets, Pricing: pricingProvenance(status)}
-	sections, err := r.read(ctx, result.Buckets, q.Surface, q.Model, &budget, valuation)
-	if err != nil {
+	if err := r.aggregate(ctx, &result, &budget, valuation); err != nil {
 		return Report{}, err
 	}
-	result.Anthropic, result.OpenAI = sections["anthropic"], sections["openai"]
 	return result, ctx.Err()
 }
 
