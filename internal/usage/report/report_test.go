@@ -30,14 +30,6 @@ func (f historyFunc) Scan(ctx context.Context, scan report.HistoryScan, visit fu
 	return f(ctx, scan, visit)
 }
 
-func unexpectedHistory(t *testing.T) report.HistoryReader {
-	t.Helper()
-	return historyFunc(func(context.Context, report.HistoryScan, func(report.StoredTurn) error) error {
-		t.Fatal("scanned history before validating query")
-		return nil
-	})
-}
-
 func afterTurn(history report.HistoryReader, n int, notify func()) report.HistoryReader {
 	return historyFunc(func(ctx context.Context, scan report.HistoryScan, visit func(report.StoredTurn) error) error {
 		count := 0
@@ -127,7 +119,7 @@ func TestQueryLimitsExaminedTurnsBeforeDecoding(t *testing.T) {
 }
 
 func TestQueryRejectsUnsupportedSelectionsBeforeScanningHistory(t *testing.T) {
-	history := unexpectedHistory(t)
+	history := reporttest.UnexpectedHistory{T: t}
 	for _, change := range []func(*report.Query){
 		func(q *report.Query) { q.Surface = "invalid" },
 		func(q *report.Query) { q.Period = "fortnight" }, func(q *report.Query) { q.Timezone = "NoSuch/Zone" },

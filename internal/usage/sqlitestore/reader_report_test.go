@@ -141,13 +141,13 @@ func TestQueryCapsNativeLockWaitingByRemainingBudget(t *testing.T) {
 	t.Logf("native contention with 15ms work remaining returned in %s: %v", elapsed, err)
 }
 
-func mutateHistory(t *testing.T, path, statement string) {
+func mutateHistory(t *testing.T, path, statement string, args ...any) {
 	t.Helper()
 	db, err := sql.Open("sqlite", sqlitestore.LiteralFileURL(path).String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec(statement)
+	_, err = db.Exec(statement, args...)
 	if err := errors.Join(err, db.Close()); err != nil {
 		t.Fatal(err)
 	}
@@ -290,6 +290,17 @@ func TestHistoryReaderPreservesCleanupAndVisitorFailures(t *testing.T) {
 	err := reader.Scan(t.Context(), report.HistoryScan{EndMS: row.At.UnixMilli() + 1}, func(report.StoredTurn) error { return stop })
 	if !errors.Is(err, stop) || !errors.Is(err, report.ErrHistoryUnavailable) || strings.Contains(err.Error(), "private/path") {
 		t.Fatalf("visitor and cleanup failure: %v", err)
+	}
+}
+
+func TestHistoryReaderPreservesCleanupFailureOnCancellation(t *testing.T) {
+	row := turn("2026-09-01T12:00:00Z", "m", usage.MessagesUsage{})
+	reader := sqlitestore.NewCleanupFailureForTest(stored(t, row))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := reader.Scan(ctx, report.HistoryScan{EndMS: row.At.UnixMilli() + 1}, func(report.StoredTurn) error { cancel(); return nil })
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, report.ErrHistoryUnavailable) || strings.Contains(err.Error(), "private/path") {
+		t.Fatalf("cancellation and cleanup failure: %v", err)
 	}
 }
 

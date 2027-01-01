@@ -13,13 +13,14 @@ import (
 	"time"
 
 	"github.com/ningw42/copilotd/internal/usage/report"
+	"github.com/ningw42/copilotd/internal/usage/reporttest"
 )
 
 // TZif fixtures are external operator data, not a fake calendar collaborator.
 // Run Query in a fresh process because time.LoadLocation caches ZONEINFO once.
 func TestQueryOperatorTimezoneData(t *testing.T) {
 	if os.Getenv("COPILOTD_TEST_CALENDAR_TZIF") == "1" {
-		reader := newReporter(t, unexpectedHistory(t))
+		reader := newReporter(t, reporttest.UnexpectedHistory{T: t})
 		for _, tc := range []struct {
 			zone, since, until string
 			code               report.Code

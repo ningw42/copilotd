@@ -69,7 +69,9 @@ type StoredTurn struct {
 }
 
 // HistoryReader streams one committed snapshot in nondecreasing timestamp
-// order. Each visit receives an immutable Turn, independent of scan buffers.
+// order. Call HistoryScan.CheckRow with the one-based selected row number
+// before decoding each row. Exceeding a positive MaxRows returns *Error with
+// code TooLarge. Each visit receives an immutable Turn, independent of scan buffers.
 // Stop on a visitor or context error and preserve it for errors.Is. Storage
 // failures (including cleanup) invalidate the scan with ErrHistoryUnavailable;
 // oversized selected rows return ErrRowTooLarge instead.

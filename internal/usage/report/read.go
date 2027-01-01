@@ -58,7 +58,7 @@ type sectionBuilder struct {
 	metrics []NativeMetric
 	models  map[string]*ModelTotal
 	groups  map[groupKey]*Total
-	section Section
+	section *Section
 }
 
 func newSection(metrics []NativeMetric) *sectionBuilder {
@@ -66,7 +66,7 @@ func newSection(metrics []NativeMetric) *sectionBuilder {
 		metrics: metrics,
 		models:  map[string]*ModelTotal{},
 		groups:  map[groupKey]*Total{},
-		section: Section{Rows: []Row{}, Models: []ModelTotal{}, Total: emptyTotal(metrics)},
+		section: &Section{Rows: []Row{}, Models: []ModelTotal{}, Total: emptyTotal(metrics)},
 	}
 }
 
@@ -82,11 +82,11 @@ func (r *Reporter) aggregate(ctx context.Context, result *Report, budget *readBu
 	}
 	if scan.Includes(usage.ProtocolMessages) {
 		messages = newSection(AnthropicNativeMetrics())
-		result.Anthropic = &messages.section
+		result.Anthropic = messages.section
 	}
 	if scan.Includes(usage.ProtocolResponses) {
 		responses = newSection(OpenAINativeMetrics())
-		result.OpenAI = &responses.section
+		result.OpenAI = responses.section
 	}
 	bucket := 0
 	buckets := result.Buckets
@@ -184,7 +184,7 @@ func addTurn[U usage.Usage](s *sectionBuilder, budget *readBudget, turn valuedTu
 }
 
 func (s *sectionBuilder) finish(ctx context.Context) error {
-	section := &s.section
+	section := s.section
 	for key, total := range s.groups {
 		if err := ctx.Err(); err != nil {
 			return err

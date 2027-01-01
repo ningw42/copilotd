@@ -84,9 +84,9 @@ func TestQuerySkippedDateRejectsExplicitBoundsButOmitsCoincidentDailyBucket(t *t
 	if !reflect.DeepEqual(got.Buckets, want) || len(got.OpenAI.Rows) != 2 || got.OpenAI.Rows[0].BucketStart != "2011-12-29" || got.OpenAI.Rows[1].BucketStart != "2011-12-31" {
 		t.Fatalf("skipped internal date: %+v %+v", got, got.OpenAI)
 	}
-	missing := unexpectedHistory(t)
+	noScan := reporttest.UnexpectedHistory{T: t}
 	for _, q := range []report.Query{{Timezone: "Pacific/Apia", Since: "2011-12-30", Until: "2012-01-01"}, {Timezone: "Pacific/Apia", Since: "2011-12-29", Until: "2011-12-30"}} {
-		_, err := newReporter(t, missing).Query(context.Background(), q)
+		_, err := newReporter(t, noScan).Query(context.Background(), q)
 		var e *report.Error
 		if !errors.As(err, &e) || e.Code != report.InvalidQuery {
 			t.Fatalf("skipped explicit bound: %v", err)
@@ -125,15 +125,15 @@ func TestQueryDateStartsAcrossDSTAndMidnightChanges(t *testing.T) {
 
 // Regression evidence for the shared grammar/loading policy through Query.
 func TestQueryValidatesNamedTimezoneBeforeScanningHistory(t *testing.T) {
-	history := unexpectedHistory(t)
+	noScan := reporttest.UnexpectedHistory{T: t}
 	for _, zone := range []string{"", "Local", "local", "GMT", "CET", "Japan", "EST5EDT", "+05:00", "UTC+5", "EST5EDT,M3.2.0,M11.1.0", "/Europe/Berlin", "Europe/Berlin/", "Europe//Berlin", "Europe/./Berlin", "Europe/../Berlin", `Europe\Berlin`, "Europe/Ber lin", "Europe/Berlín", "Europe/Berlin\x00", "NoSuch/Zone", ":Europe/Berlin"} {
-		_, err := newReporter(t, history).Query(context.Background(), report.Query{Timezone: zone, Since: "2024-01-01", Until: "2024-01-02"})
+		_, err := newReporter(t, noScan).Query(context.Background(), report.Query{Timezone: zone, Since: "2024-01-01", Until: "2024-01-02"})
 		var failure *report.Error
 		if !errors.As(err, &failure) || failure.Code != report.InvalidQuery {
 			t.Errorf("zone %q: %v", zone, err)
 		}
 	}
-	history = reporttest.History()
+	history := reporttest.History()
 	for _, tc := range []struct{ zone, start string }{{"UTC", "2024-01-01T00:00:00Z"}, {"US/Eastern", "2024-01-01T05:00:00Z"}, {"Etc/UTC", "2024-01-01T00:00:00Z"}, {"Etc/GMT+5", "2024-01-01T05:00:00Z"}, {"Europe/Berlin", "2023-12-31T23:00:00Z"}} {
 		got, err := newReporter(t, history).Query(context.Background(), report.Query{Timezone: tc.zone, Since: "2024-01-01", Until: "2024-01-02"})
 		if err != nil || got.Timezone != tc.zone || got.WindowStart.Format(time.RFC3339) != tc.start {
@@ -144,7 +144,7 @@ func TestQueryValidatesNamedTimezoneBeforeScanningHistory(t *testing.T) {
 
 func TestQueryCalendarLimitsRemainBoundedForEveryPeriodAndNamedZone(t *testing.T) {
 	history := reporttest.History()
-	missing := unexpectedHistory(t)
+	noScan := reporttest.UnexpectedHistory{T: t}
 	for _, zone := range []string{"UTC", "Europe/Berlin", "US/Eastern", "Pacific/Apia"} {
 		for _, tc := range []struct {
 			period  string
@@ -157,7 +157,7 @@ func TestQueryCalendarLimitsRemainBoundedForEveryPeriodAndNamedZone(t *testing.T
 			}
 			for _, until := range []string{"1980-01-10", "9999-01-01"} {
 				q.Until = until
-				got, err := newReporter(t, missing).Query(context.Background(), q)
+				got, err := newReporter(t, noScan).Query(context.Background(), q)
 				var failure *report.Error
 				if !errors.As(err, &failure) || failure.Code != report.TooLarge || got.OpenAI != nil {
 					t.Fatalf("excessive nominal dates %s/%s/%s: %v", zone, tc.period, until, err)

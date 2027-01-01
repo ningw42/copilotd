@@ -21,6 +21,7 @@ import (
 	"github.com/ningw42/copilotd/internal/logging"
 	"github.com/ningw42/copilotd/internal/usage/report"
 	"github.com/ningw42/copilotd/internal/usage/reporthttp"
+	"github.com/ningw42/copilotd/internal/usage/reporttest"
 	"github.com/ningw42/copilotd/internal/usage/sqlitestore"
 )
 
@@ -109,7 +110,7 @@ func TestUsageExecutableDiscoversContainerSystemTimezone(t *testing.T) {
 		t.Fatalf("fixture: %+v", result)
 	}
 	requests := make(chan string, 10)
-	handler := reporthttp.Handler(report.New(sqlitestore.NewReader(path), mainTestPricingSource(t)).Query)
+	handler := reporthttp.Handler(report.New(sqlitestore.NewReader(path), reporttest.EmptyPrices(t)).Query)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests <- r.URL.Query().Get("timezone")
 		handler.ServeHTTP(w, r)
@@ -188,7 +189,7 @@ func TestUsageExecutableEmbeddedTimezoneWithoutHostData(t *testing.T) {
 		t.Fatalf("fixture: %+v", result)
 	}
 	var calls atomic.Int32
-	handler := reporthttp.Handler(report.New(sqlitestore.NewReader(path), mainTestPricingSource(t)).Query)
+	handler := reporthttp.Handler(report.New(sqlitestore.NewReader(path), reporttest.EmptyPrices(t)).Query)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); handler.ServeHTTP(w, r) }))
 	defer server.Close()
 	invoke := func(args ...string) (string, error) {

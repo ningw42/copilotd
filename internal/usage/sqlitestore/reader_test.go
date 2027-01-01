@@ -17,6 +17,19 @@ import (
 type openHistory func(*testing.T, ...usage.Turn) report.HistoryReader
 
 func TestHistoryReaderContract(t *testing.T) {
+	t.Run("oversized model and transport", func(t *testing.T) {
+		row := usage.Turn{At: time.UnixMilli(10), Model: strings.Repeat("m", report.MaxModelBytes+1), Transport: usage.TransportSSE, Usage: usage.MessagesUsage{}}
+		path := stored(t, row)
+		// v3 rejects this Transport at write time; simulate damaged history.
+		row.Transport = usage.Transport(strings.Repeat("t", report.MaxTransportBytes+1))
+		mutateHistory(t, path, "PRAGMA ignore_check_constraints=ON; UPDATE anthropic_turn SET transport=?", row.Transport)
+		for name, reader := range map[string]report.HistoryReader{"sqlite": sqlitestore.NewReader(path), "memory": reporttest.History(row)} {
+			err := reader.Scan(t.Context(), report.HistoryScan{EndMS: 11}, func(report.StoredTurn) error { t.Fatal("visited invalid row"); return nil })
+			if !errors.Is(err, report.ErrRowTooLarge) || errors.Is(err, report.ErrHistoryUnavailable) {
+				t.Errorf("%s: got %v, want only ErrRowTooLarge", name, err)
+			}
+		}
+	})
 	for name, open := range map[string]openHistory{
 		"sqlite": func(t *testing.T, turns ...usage.Turn) report.HistoryReader {
 			return sqlitestore.NewReader(stored(t, turns...))
@@ -68,12 +81,13 @@ func checkHistoryStream(t *testing.T, open openHistory) {
 	scan = report.HistoryScan{StartMS: 10, EndMS: 13}
 	expired, release := context.WithDeadline(t.Context(), time.Unix(0, 0))
 	defer release()
-	if err := reader.Scan(expired, scan, func(report.StoredTurn) error { t.Fatal("visited after deadline"); return nil }); !errors.Is(err, context.DeadlineExceeded) {
+	err := reader.Scan(expired, scan, func(report.StoredTurn) error { t.Fatal("visited after deadline"); return nil })
+	if err != context.DeadlineExceeded || errors.Is(err, report.ErrHistoryUnavailable) {
 		t.Fatalf("expired deadline: %v", err)
 	}
 	stop := errors.New("stop aggregating")
 	visits := 0
-	err := reader.Scan(t.Context(), scan, func(report.StoredTurn) error { visits++; return stop })
+	err = reader.Scan(t.Context(), scan, func(report.StoredTurn) error { visits++; return stop })
 	if !errors.Is(err, stop) || visits != 1 {
 		t.Fatalf("visitor failure: %d visits, %v", visits, err)
 	}
@@ -82,7 +96,7 @@ func checkHistoryStream(t *testing.T, open openHistory) {
 	visits = 0
 	for range 2 { // Mid-scan, then already canceled.
 		err := reader.Scan(ctx, scan, func(report.StoredTurn) error { visits++; cancel(); return nil })
-		if !errors.Is(err, context.Canceled) || visits != 1 {
+		if err != context.Canceled || errors.Is(err, report.ErrHistoryUnavailable) || visits != 1 {
 			t.Fatalf("canceled: %d total visits, %v", visits, err)
 		}
 	}
@@ -91,7 +105,7 @@ func checkHistoryStream(t *testing.T, open openHistory) {
 	ctx, cancel = context.WithCancel(t.Context())
 	defer cancel()
 	err = reader.Scan(ctx, scan, func(report.StoredTurn) error { cancel(); return stop })
-	if !errors.Is(err, context.Canceled) || !errors.Is(err, stop) {
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, stop) || errors.Is(err, report.ErrHistoryUnavailable) {
 		t.Fatalf("simultaneous cancellation and visitor failure: %v", err)
 	}
 }

@@ -17,7 +17,7 @@ func TestQueryRejectsOversizedModelFilterBeforeScanningHistory(t *testing.T) {
 	model := strings.Repeat("x", report.MaxModelBytes+1)
 	q := selection()
 	q.Model = &model
-	r, err := newReporter(t, unexpectedHistory(t)).Query(context.Background(), q)
+	r, err := newReporter(t, reporttest.UnexpectedHistory{T: t}).Query(context.Background(), q)
 	var failure *report.Error
 	if !errors.As(err, &failure) || failure.Code != report.TooLarge || r.OpenAI != nil {
 		t.Fatalf("oversized filter before scan: %+v %v", r, err)

@@ -42,7 +42,9 @@ func (r *Reader) Scan(ctx context.Context, scan report.HistoryScan, visit func(r
 	}
 	// Do not suppress a visitor error when cancellation or cleanup fails too.
 	defer func() {
-		if err := ctx.Err(); err != nil {
+		if result == nil {
+			result = ctx.Err()
+		} else if err := ctx.Err(); err != nil && !errors.Is(result, err) {
 			result = errors.Join(result, err)
 		}
 	}()
@@ -58,27 +60,27 @@ func (r *Reader) Scan(ctx context.Context, scan report.HistoryScan, visit func(r
 	uri.RawQuery = values.Encode()
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
-		return report.ErrHistoryUnavailable
+		return readFailure(ctx)
 	}
 	defer func() { cleanup(r.closeDB(db)) }()
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return report.ErrHistoryUnavailable
+		return readFailure(ctx)
 	}
 	defer func() { cleanup(conn.Close()) }()
 	if err := capBusy(ctx, conn); err != nil {
-		return report.ErrHistoryUnavailable
+		return readFailure(ctx)
 	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA query_only=ON"); err != nil {
-		return report.ErrHistoryUnavailable
+		return readFailure(ctx)
 	}
 	if err := capBusy(ctx, conn); err != nil {
-		return report.ErrHistoryUnavailable
+		return readFailure(ctx)
 	}
 	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
-		return report.ErrHistoryUnavailable
+		return readFailure(ctx)
 	}
 	defer func() {
 		// A read rollback does not acquire a writer lock. Remove native waiting
@@ -88,18 +90,27 @@ func (r *Reader) Scan(ctx context.Context, scan report.HistoryScan, visit func(r
 		cleanup(errors.Join(capErr, closeErr))
 	}()
 	if err := probeHistory(ctx, conn); err != nil {
-		return report.ErrHistoryUnavailable
+		return readFailure(ctx)
 	}
 	statement, args := historyQuery(scan)
 	if err := capBusy(ctx, conn); err != nil {
-		return report.ErrHistoryUnavailable
+		return readFailure(ctx)
 	}
 	rows, err := conn.QueryContext(ctx, statement, args...)
 	if err != nil {
-		return report.ErrHistoryUnavailable
+		return readFailure(ctx)
 	}
 	defer func() { cleanup(rows.Close()) }()
 	return visitRows(ctx, rows, scan, visit)
+}
+
+// A canceled driver operation is not evidence of broken history. Cleanup
+// failures are handled separately so they remain visible even on cancellation.
+func readFailure(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return report.ErrHistoryUnavailable
 }
 
 var (
@@ -183,8 +194,7 @@ func historyQuery(scan report.HistoryScan) (string, []any) {
 func visitRows(ctx context.Context, rows *sql.Rows, scan report.HistoryScan, visit func(report.StoredTurn) error) error {
 	var at, modelBytes int64
 	var protocol usage.Protocol
-	var transport usage.Transport
-	var model, tier sql.NullString
+	var transport, model, tier sql.NullString
 	counts := make([]sql.NullInt64, countWidth)
 	reported := make([]*int64, countWidth)
 	dest := []any{&at, &protocol, &transport, &modelBytes, &model, &tier}
@@ -201,12 +211,12 @@ func visitRows(ctx context.Context, rows *sql.Rows, scan report.HistoryScan, vis
 			return err
 		}
 		if err := rows.Scan(dest...); err != nil {
-			return report.ErrHistoryUnavailable
+			return readFailure(ctx)
 		}
 		if modelBytes > report.MaxModelBytes {
 			return report.ErrRowTooLarge
 		}
-		if !model.Valid || !utf8.ValidString(model.String) || modelBytes != int64(len(model.String)) {
+		if !transport.Valid || !model.Valid || !utf8.ValidString(model.String) || modelBytes != int64(len(model.String)) {
 			return report.ErrHistoryUnavailable
 		}
 		for i := range counts {
@@ -219,7 +229,7 @@ func visitRows(ctx context.Context, rows *sql.Rows, scan report.HistoryScan, vis
 			}
 		}
 		// Usage copies the nullable counts out of the reused scan buffers.
-		row := report.StoredTurn{AtMS: at, Model: model.String, Transport: transport}
+		row := report.StoredTurn{AtMS: at, Model: model.String, Transport: usage.Transport(transport.String)}
 		var err error
 		switch protocol {
 		case usage.ProtocolMessages:
@@ -241,7 +251,7 @@ func visitRows(ctx context.Context, rows *sql.Rows, scan report.HistoryScan, vis
 		}
 	}
 	if rows.Err() != nil {
-		return report.ErrHistoryUnavailable
+		return readFailure(ctx)
 	}
 	return nil
 }

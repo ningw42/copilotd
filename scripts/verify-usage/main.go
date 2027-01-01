@@ -586,6 +586,7 @@ func mandatoryTests(goos string) []string {
 			"TestOpenAIUsageMeterServiceTierEvidenceMatrixAcrossTransports", "TestOpenAIUsageMeterOwnsTierEvidenceAcrossInputReuseAndLaterCompletions",
 		},
 		"internal/usage/report": {
+			"TestReportProductionImports",
 			"TestQueryRepricesAndRematchesEachCapturedSourceRevision", "TestQueryUsesOneCapturedPricingRevisionAcrossBothSurfaces",
 			"TestQueryEnforcesWholeReportResourceLimits", "TestQueryValuesStoredOpenAIServiceTierEvidence", "TestQueryValuesGrokResponsesAtXAIRatesInV1",
 		},
@@ -609,7 +610,7 @@ func mandatoryTests(goos string) []string {
 		},
 		"internal/usage/sqlitestore": {
 			"TestHistoryReaderContract", "TestHistoryReaderMergesTimestampIndexesWithoutSorting", "TestHistoryReaderBoundsModelTransfer",
-			"TestHistoryReaderRejectsInvalidTransport", "TestHistoryReaderPreservesCleanupAndVisitorFailures",
+			"TestHistoryReaderRejectsInvalidTransport", "TestHistoryReaderPreservesCleanupAndVisitorFailures", "TestHistoryReaderPreservesCleanupFailureOnCancellation",
 			"TestQueryBoundsUnrecognizedOpenAIServiceTierBeforeLookup", "TestQueryIgnoresNonTextOpenAIServiceTierCandidate",
 			"TestPinnedDriverFirstReadOnlyWALConnections", "TestPinnedDriverReadOnlyGuardAndInterruptCleanup", "TestQueryCapsNativeLockWaitingByRemainingBudget",
 			"TestQueryBothNativeSectionsShareOneCommittedSnapshot", "TestQueryReadsCommittedHistoryWithoutFlushingOrRetainingWriter", "TestQueryRejectsReportWhenNativeCleanupFails",

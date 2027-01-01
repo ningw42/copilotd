@@ -6,11 +6,21 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"testing"
 	"unicode/utf8"
 
 	"github.com/ningw42/copilotd/internal/usage"
 	"github.com/ningw42/copilotd/internal/usage/report"
 )
+
+// UnexpectedHistory fails the test if validation reaches history scanning.
+type UnexpectedHistory struct{ T testing.TB }
+
+func (h UnexpectedHistory) Scan(context.Context, report.HistoryScan, func(report.StoredTurn) error) error {
+	h.T.Helper()
+	h.T.Error("scanned history before validating query")
+	return report.ErrHistoryUnavailable
+}
 
 type history []report.StoredTurn
 
