@@ -10,7 +10,7 @@ commit and tree. Copy the XML and entire license from that commit, verify Git
 blob IDs, byte sizes and SHA-256 values, then update the manifest. Builds and
 tests must work offline.
 
-Regenerate with `nix develop -c go generate ./internal/usage/reportcli/windowszonesdata`.
+Regenerate with `go generate ./internal/usage/reportcli/windowszonesdata`.
 Review territory changes, global `001` defaults and candidate order. The first
 candidate is a representative zone, not proof of the user's city. Never sort
-those candidates. Check with `nix develop -c go run ./scripts/generate-windows-zones -check`.
+those candidates. Check with `go run ./scripts/generate-windows-zones -check`.

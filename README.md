@@ -83,14 +83,33 @@ See [client setup](CONFIGURATION.md#client-setup) for per-surface notes.
 - [GitHub Issues](https://github.com/ningw42/copilotd/issues): proposed and
   planned work.
 
-Development uses the Nix shell (Linux x86-64 and macOS arm64):
+### Develop with Go
+
+On Windows, macOS or Linux, [install Go](https://go.dev/doc/install) for the
+series in [go.mod](go.mod). You don't need Nix or WSL. From the repository
+root, run:
 
 ```sh
-nix develop -c go test ./...
-nix develop -c go test -race ./... -count=1
-nix fmt
-nix flake check
+go build ./...
+go fmt ./...
+go test ./...
 ```
+
+To write a runnable binary, use `go build ./cmd/copilotd` (`copilotd.exe` on
+Windows). On a fresh checkout, [.gitattributes](.gitattributes) preserves
+vendored data and fixtures even with `core.autocrlf=true`. No global Git
+configuration change is needed.
+
+Run the [race detector](https://go.dev/doc/articles/race_detector#Requirements)
+separately on supported targets (see `go help build`):
+
+```sh
+go test -race ./... -count=1
+```
+
+Check that `go env CGO_ENABLED` prints `1`. Linux and Windows also need a C
+compiler. On Windows, `-race` supports x86-64 with mingw-w64 runtime libraries
+v8 or newer, not arm64. Ordinary tests don't require cgo.
 
 For Shim changes, check the [typed bindings](internal/shim/binding_test.go)
 and production imports as well as wire behavior. The served tests use local
@@ -99,5 +118,27 @@ and the [native verification inventory](scripts/verify-usage/main.go) in sync
 when moving tests or captures. A focused check before the full suite:
 
 ```sh
-nix develop -c go test ./internal/shim/... ./cmd/copilotd ./scripts/verify-usage -count=1
+go test ./internal/shim/... ./cmd/copilotd ./scripts/verify-usage -count=1
 ```
+
+### Optional Nix workflow
+
+On x86-64 Linux or Apple Silicon macOS, use Nix with flakes enabled. From this
+checkout, `nix profile add .` installs copilotd, `nix build` builds it under
+`result/bin/`, and `nix run . -- --help` runs it without installing.
+
+`nix develop` opens a reproducible shell and installs Git hooks. Run the same
+Go commands there, or prefix a single command with `nix develop -c`. The shell
+and package take the Go major/minor series from `go.mod` and the patch from
+locked nixpkgs. If that series is unavailable, update the lock rather than
+adding a separate version pin.
+
+```sh
+nix develop -c go test ./...
+nix fmt
+nix flake check
+```
+
+`nix fmt` formats Go and Nix files. `nix flake check` checks formatting, hooks
+and the package build with ordinary tests. It does **not** run the race
+detector; run `nix develop -c go test -race ./... -count=1` separately.

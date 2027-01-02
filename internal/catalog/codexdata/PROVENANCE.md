@@ -36,7 +36,7 @@ before the auth-dependent default in `model-provider/src/provider.rs`.
 2. Verify the release manifest and executable archive against GitHub's asset
    digests. Then update `release.json`, including the extracted executable's
    digest. Set `CODEX_CATALOG_AUDIT_BINARY` to that executable, ensure `printf`
-   is on PATH and run `nix develop -c go test ./internal/catalog -count=1 -v`.
+   is on PATH and run `go test ./internal/catalog -count=1 -v`.
    Confirm the opt-in checks ran. Explicit model selection alone does not
    prove the catalog merged; check the client's model list.
 3. Investigate failures as possible contract changes. Keep independent schema
