@@ -115,11 +115,11 @@ Ordinary tests don't require cgo on any of these hosts.
 For Shim changes, check the [typed bindings](internal/shim/binding_test.go)
 and production imports as well as wire behavior. The served tests use local
 upstreams. Keep [fixture provenance](internal/shim/testdata/usage/README.md)
-and the [native verification inventory](scripts/verify-usage/main.go) in sync
+and the [native verification inventory](scripts/verify/native.go) in sync
 when moving tests or captures. A focused check before the full suite:
 
 ```sh
-go test ./internal/shim/... ./cmd/copilotd ./scripts/verify-usage -count=1
+go test ./internal/shim/... ./cmd/copilotd ./scripts/verify -count=1
 ```
 
 ### Optional Nix workflow

@@ -25,6 +25,10 @@ func run(args []string) error {
 	flags := flag.NewFlagSet("verify", flag.ContinueOnError)
 	static := flags.Bool("static", false, "check formatting, vet and build only")
 	race := flags.Bool("race", false, "run the uncached race suite with JSON evidence")
+	native := flags.Bool("native", false, "verify local cgo-disabled executable and run native suite")
+	ci := flags.Bool("native-ci", false, "enable hosted-only checks on a disposable GitHub runner")
+	target := flags.String("target", "", "hosted native GOOS/GOARCH")
+	runner := flags.String("runner", "", "hosted runner label")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -33,7 +37,7 @@ func run(args []string) error {
 	}
 	command := "go run ./scripts/verify"
 	folder := "verify"
-	if *static && *race {
+	if (*static && *race) || (*native && (*static || *race)) {
 		return errors.New("select only one verification mode")
 	}
 	if *static {
@@ -42,6 +46,30 @@ func run(args []string) error {
 	if *race {
 		command += " -race"
 		folder = "race-evidence"
+	}
+	if *ci {
+		if !*native || *target == "" || *runner == "" {
+			return errors.New("-native-ci requires -native, -target and -runner together")
+		}
+	} else {
+		hostedOption := false
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "target" || f.Name == "runner" {
+				hostedOption = true
+			}
+		})
+		if hostedOption {
+			return errors.New("-target and -runner require -native -native-ci")
+		}
+		*target, *runner = replay.Host, "local"
+	}
+	if *native {
+		command += " -native"
+		folder = "native-usage"
+	}
+	// The hosted runner owns sibling host preparation and restoration logs.
+	if *ci {
+		folder = filepath.Join(folder, "verification")
 	}
 	dir, err := filepath.Abs(filepath.Join(".scratch", folder))
 	if err != nil {
@@ -57,10 +85,14 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	source.Print(command, replay.Host, dir)
+	source.Print(command, *target, dir)
 	v := verification{dir: dir, env: os.Environ()}
-	err = v.check(source, *static, *race)
-	result := map[string]any{"command": command, "target": replay.Host, "revision": source.Commit, "passed": err == nil, "error": fmt.Sprint(err)}
+	if *native {
+		err = v.native(*target, *runner, *ci)
+	} else {
+		err = v.check(source, *static, *race)
+	}
+	result := map[string]any{"command": command, "target": *target, "runner": *runner, "native_ci": *ci, "revision": source.Commit, "passed": err == nil, "error": fmt.Sprint(err)}
 	return errors.Join(err, v.json("result.json", result))
 }
 

@@ -70,7 +70,12 @@ jobs:
       - name: Preserve Git blob bytes on Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: git config --global core.autocrlf false
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted Windows only' }
+          $old = git config --global --default unset --get core.autocrlf
+          if ($LASTEXITCODE) { throw 'Cannot snapshot core.autocrlf' }
+          "original_autocrlf=$old" >> $env:GITHUB_ENV
+          git config --global core.autocrlf false
       - name: Checkout
         uses: actions/checkout@v7
       - name: Set up native Go
@@ -87,19 +92,34 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          status="$(git status --short)"
+          test -z "$status"
           mkdir -p .scratch/native-usage
           if test -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
             sysctl -n kernel.apparmor_restrict_unprivileged_userns > .scratch/native-usage/userns-original
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 | tee .scratch/native-usage/userns-setup.log
           fi
       - name: Execute native release-shaped acceptance and SQLite tests
-        run: go run ./scripts/verify-usage -target ${{ matrix.goos }}/${{ matrix.goarch }} -runner ${{ matrix.runner }} -native-ci
+        run: go run ./scripts/verify -native -native-ci -target ${{ matrix.goos }}/${{ matrix.goarch }} -runner ${{ matrix.runner }}
+      - name: Restore hosted Windows checkout configuration
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($env:original_autocrlf -eq 'unset') {
+            git config --global --unset core.autocrlf
+          } elseif ($env:original_autocrlf) {
+            git config --global core.autocrlf $env:original_autocrlf
+          }
       - name: Restore Linux namespace policy
         if: always() && runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          if test -f .scratch/native-usage/userns-original; then
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          if test -s .scratch/native-usage/userns-original; then
             original="$(< .scratch/native-usage/userns-original)"
             sudo sysctl -w "kernel.apparmor_restrict_unprivileged_userns=$original" | tee .scratch/native-usage/userns-restored.log
           fi

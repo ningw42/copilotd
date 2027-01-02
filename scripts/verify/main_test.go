@@ -90,7 +90,7 @@ func TestCheckFailures(t *testing.T) {
 
 func TestRejectFlagsBeforeVerification(t *testing.T) {
 	t.Chdir(t.TempDir())
-	for _, args := range []string{"-static -race", "-unknown", "-static extra"} {
+	for _, args := range []string{"-static -race", "-unknown", "-static extra", "-native -race", "-native -static", "-native-ci", "-native -runner local", "-native -target=", "-native -native-ci -target linux/amd64", "-native -target linux/amd64 -runner ubuntu-24.04"} {
 		if err := run(strings.Fields(args)); err == nil {
 			t.Errorf("accepted %s", args)
 		}
@@ -112,5 +112,24 @@ func TestRaceRequiresCgoOutsideDarwin(t *testing.T) {
 	}
 	if !strings.Contains(read(t, ".scratch/race-evidence/result.json"), "\"passed\": false") {
 		t.Fatal("no evidence for failed prerequisite")
+	}
+}
+
+func TestHostedNativeRequiresMatchingDisposableRunner(t *testing.T) {
+	checkout(t)
+	t.Setenv("GITHUB_ACTIONS", "true")
+	t.Setenv("RUNNER_ENVIRONMENT", "self-hosted")
+	for _, tc := range []struct{ target, want string }{
+		{"plan9/386", "not requested native"},
+		{runtime.GOOS + "/" + runtime.GOARCH, "disposable"},
+	} {
+		err := run([]string{"-native", "-native-ci", "-target", tc.target, "-runner", "ubuntu-24.04"})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("target %s: %v", tc.target, err)
+		}
+		result := read(t, ".scratch/native-usage/verification/result.json")
+		if !strings.Contains(result, "go run ./scripts/verify -native\"") || strings.Contains(result, "go run ./scripts/verify -native -native-ci") {
+			t.Fatalf("unsafe replay: %s", result)
+		}
 	}
 }
