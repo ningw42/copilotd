@@ -2,8 +2,9 @@
 
 - Use native Go from the series in [go.mod](go.mod): `go build ./...`,
   `go fmt ./...` and `go test ./...`. On supported targets, run
-  `go test -race ./... -count=1` separately (requires cgo; see
-  [race prerequisites](README.md#develop-with-go)).
+  `go test -race ./... -count=1` separately. Linux and Windows require cgo
+  and a C compiler for `-race`; macOS requires neither. See
+  [race prerequisites](README.md#develop-with-go).
 - [Nix is optional](README.md#optional-nix-workflow) on x86-64 Linux and
   Apple Silicon macOS. With Nix, prefix Go commands with `nix develop -c` and
   format with `nix fmt`. `nix flake check` does not run the race detector.

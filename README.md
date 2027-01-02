@@ -100,16 +100,17 @@ Windows). On a fresh checkout, [.gitattributes](.gitattributes) preserves
 vendored data and fixtures even with `core.autocrlf=true`. No global Git
 configuration change is needed.
 
-Run the [race detector](https://go.dev/doc/articles/race_detector#Requirements)
+Run the [race detector](https://go.dev/doc/articles/race_detector)
 separately on supported targets (see `go help build`):
 
 ```sh
 go test -race ./... -count=1
 ```
 
-Check that `go env CGO_ENABLED` prints `1`. Linux and Windows also need a C
-compiler. On Windows, `-race` supports x86-64 with mingw-w64 runtime libraries
-v8 or newer, not arm64. Ordinary tests don't require cgo.
+On Linux and Windows, `-race` requires a C compiler and cgo (`go env CGO_ENABLED`
+must print `1`). On Windows, it supports x86-64 with mingw-w64 runtime libraries
+v8 or newer, not arm64. On macOS, `-race` needs neither cgo nor a C compiler.
+Ordinary tests don't require cgo on any of these hosts.
 
 For Shim changes, check the [typed bindings](internal/shim/binding_test.go)
 and production imports as well as wire behavior. The served tests use local
