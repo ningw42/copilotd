@@ -21,8 +21,6 @@ import (
 
 const output = ".scratch/release"
 
-var targets = []string{"darwin/arm64", "linux/amd64", "windows/amd64", "windows/arm64"}
-
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "release:", err)
@@ -36,8 +34,8 @@ func run(args []string) error {
 	checksums := flags.Bool("checksums", false, "validate existing archives and write checksums.txt")
 	all := flags.Bool("all", false, "build all targets and write checksums.txt")
 	var target string
-	flags.Func("target", "build one of "+strings.Join(targets, ", "), func(value string) error {
-		if target != "" || !slices.Contains(targets, value) {
+	flags.Func("target", "build one of "+strings.Join(replay.Targets, ", "), func(value string) error {
+		if target != "" || !slices.Contains(replay.Targets, value) {
 			return fmt.Errorf("invalid or repeated target: %q", value)
 		}
 		target = value
@@ -73,7 +71,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	selected := targets
+	selected := replay.Targets
 	if target != "" {
 		selected = []string{target}
 	}
@@ -102,7 +100,7 @@ func run(args []string) error {
 		}
 		return os.Rename(filepath.Join(stage, name), filepath.Join(output, name))
 	}
-	for _, item := range targets {
+	for _, item := range replay.Targets {
 		if err := build(stage, item, *version, source); err != nil {
 			return err
 		}
@@ -141,7 +139,7 @@ func build(dir, target, version string, source replay.Source) error {
 	const inject = " -X github.com/ningw42/copilotd/internal/build."
 	flags := "-s -w" + inject + "Version=" + version + inject + "Commit=" + source.Commit[:7] + inject + "Date=" + source.Date
 	cmd := exec.Command("go", "build", "-trimpath", "-ldflags", flags, "-o", binary, "./cmd/copilotd")
-	cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+arch, "CGO_ENABLED=0")
+	cmd.Env = append(os.Environ(), "GOFLAGS= ", "GOOS="+goos, "GOARCH="+arch, "CGO_ENABLED=0")
 	cmd.Stderr, cmd.Stdout = os.Stderr, os.Stdout
 	fmt.Println("Building", target)
 	if err := cmd.Run(); err != nil {

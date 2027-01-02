@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,17 +38,16 @@ func (v *verification) native(target, runner string, ci bool) error {
 	if target != actual {
 		return fmt.Errorf("hosted-only: verification process %s, not requested native %s", actual, target)
 	}
-	labels := map[string]string{"linux/amd64": "ubuntu-24.04", "darwin/arm64": "macos-15", "windows/amd64": "windows-2025", "windows/arm64": "windows-11-arm"}
-	if labels[target] == "" {
+	if ci && (os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted") {
+		return errors.New("hosted-only: -native-ci is restricted to disposable GitHub Actions VMs")
+	}
+	if !slices.Contains(replay.Targets, target) {
 		return fmt.Errorf("unsupported native target: %s", target)
 	}
 	if ci {
-		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" {
-			return errors.New("hosted-only: -native-ci is restricted to disposable GitHub Actions VMs")
-		}
 		osName := map[string]string{"linux": "Linux", "darwin": "macOS", "windows": "Windows"}[runtime.GOOS]
 		arch := map[string]string{"amd64": "X64", "arm64": "ARM64"}[runtime.GOARCH]
-		if runner != labels[target] || os.Getenv("RUNNER_OS") != osName || os.Getenv("RUNNER_ARCH") != arch {
+		if runner != os.Getenv("COPILOTD_RUNNER_LABEL") || os.Getenv("RUNNER_OS") != osName || os.Getenv("RUNNER_ARCH") != arch {
 			return errors.New("hosted-only: runner label or OS/architecture mismatch")
 		}
 	}

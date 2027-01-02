@@ -13,12 +13,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/ningw42/copilotd/scripts/internal/replay"
 )
 
 func checksumsFor(dir, version string) error {
 	byName := make(map[string]string)
 	var names []string
-	for _, target := range targets {
+	for _, target := range replay.Targets {
 		name := archiveName(target, version)
 		byName[name] = target
 		names = append(names, name)

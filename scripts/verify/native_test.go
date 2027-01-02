@@ -191,3 +191,14 @@ func TestNativeAccountingRejectsMissingTestAndUnexpectedSkip(t *testing.T) {
 		t.Fatalf("accounting: %v", err)
 	}
 }
+
+func TestWindowsRestorationReportsBothTestAndCleanupFailure(t *testing.T) {
+	testFailure := errors.New("controlled case failed")
+	restoreFailure := errors.New("restore home location failed")
+	original := windowsHostTimezoneState{Timezone: "Tokyo Standard Time", HomeGeoID: 122}
+	host := &fakeWindowsTimezoneHost{current: original, homeErrors: map[string]error{"restore": restoreFailure}}
+	err := runControlledWindowsTimezoneCases(host, controlledWindowsTimezoneCases(), func(controlledWindowsTimezoneCase) error { return testFailure })
+	if !errors.Is(err, testFailure) || !errors.Is(err, restoreFailure) || host.current.Timezone != original.Timezone || !strings.Contains(err.Error(), "mismatch") {
+		t.Fatalf("test and restoration: %v, state: %+v", err, host.current)
+	}
+}

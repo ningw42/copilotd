@@ -86,7 +86,9 @@ func run(args []string) error {
 		return err
 	}
 	source.Print(command, *target, dir)
-	v := verification{dir: dir, env: os.Environ()}
+	// An empty GOFLAGS falls back to go env -w. Whitespace means no flags,
+	// so user test filters cannot silently turn a full suite into a pass.
+	v := verification{dir: dir, env: append(os.Environ(), "GOFLAGS= ")}
 	if *native {
 		err = v.native(*target, *runner, *ci)
 	} else {

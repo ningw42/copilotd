@@ -27,7 +27,12 @@ func read(t *testing.T, path string) string {
 }
 
 func TestStaticReplay(t *testing.T) {
+	index := filepath.Join(t.TempDir(), "caller-index")
+	t.Setenv("GIT_INDEX_FILE", index)
 	testrepo.Checkout(t)
+	if _, err := os.Stat(index); !os.IsNotExist(err) {
+		t.Fatal("checkout wrote caller's Git index")
+	}
 	const bad = "package check\n\nvar x=1\n"
 	write(t, "check.go", bad)
 	dir := filepath.Join(".scratch", "verify")
@@ -53,6 +58,7 @@ func TestStaticReplay(t *testing.T) {
 
 func TestCheckFailures(t *testing.T) {
 	testrepo.Checkout(t)
+	t.Setenv("GOFLAGS", "-run=^$")
 	for _, test := range []struct{ source, step string }{
 		{"package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Printf(\"%d\", \"bad\") }\n", "vet"},
 		{"package main\n", "build"},

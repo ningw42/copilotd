@@ -10,6 +10,9 @@ import (
 
 const Host = runtime.GOOS + "/" + runtime.GOARCH
 
+// Targets lists the platforms supported for native acceptance and releases.
+var Targets = []string{"darwin/arm64", "linux/amd64", "windows/amd64", "windows/arm64"}
+
 type Source struct {
 	Commit, Date string
 }

@@ -62,6 +62,7 @@ jobs:
           - { runner: windows-11-arm, goos: windows, goarch: arm64, setup_arch: arm64 }
     env:
       CGO_ENABLED: '0'
+      COPILOTD_RUNNER_LABEL: ${{ matrix.runner }}
       COPILOTD_WORKFLOW_SHA: ${{ github.workflow_sha }}
       COPILOTD_WORKFLOW_REF: ${{ github.workflow_ref }}
     steps:
@@ -71,11 +72,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $log = Join-Path $env:RUNNER_TEMP 'windows-checkout.log'
+          'Preparing hosted Windows checkout' > $log
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted Windows only' }
           $old = git config --global --default unset --get core.autocrlf
           if ($LASTEXITCODE) { throw 'Cannot snapshot core.autocrlf' }
           "original_autocrlf=$old" >> $env:GITHUB_ENV
+          "original core.autocrlf=$old" >> $log
           git config --global core.autocrlf false
+          "setup exit=$LASTEXITCODE" >> $log
       - name: Checkout
         uses: actions/checkout@v7
       - name: Set up native Go
@@ -108,11 +113,22 @@ jobs:
         if: always() && runner.os == 'Windows'
         shell: pwsh
         run: |
-          if ($env:original_autocrlf -eq 'unset') {
-            git config --global --unset core.autocrlf
-          } elseif ($env:original_autocrlf) {
-            git config --global core.autocrlf $env:original_autocrlf
+          $restore = 'No snapshot; setup did not run'
+          $status = 0
+          if ($env:original_autocrlf) {
+            if ($env:original_autocrlf -eq 'unset') {
+              git config --global --unset core.autocrlf
+            } else {
+              git config --global core.autocrlf $env:original_autocrlf
+            }
+            $status = $LASTEXITCODE
+            $restore = "restore exit=$status"
           }
+          New-Item -Force -ItemType Directory .scratch/native-usage | Out-Null
+          $log = '.scratch/native-usage/windows-checkout.log'
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'windows-checkout.log') $log
+          $restore >> $log
+          exit $status
       - name: Restore Linux namespace policy
         if: always() && runner.os == 'Linux'
         shell: bash
