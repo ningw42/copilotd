@@ -31,15 +31,20 @@ const (
 	ProtocolResponses Protocol = "responses"
 )
 
+func (p Protocol) Valid() bool {
+	_, ok := LookupProtocol(p)
+	return ok
+}
+
 // SupportsTransport reports whether this Protocol is metered on t.
 func (p Protocol) SupportsTransport(t Transport) bool {
-	switch t {
-	case TransportBuffered, TransportSSE:
-		return p == ProtocolMessages || p == ProtocolResponses
-	case TransportWebSocket:
-		return p == ProtocolResponses
-	}
-	return false
+	spec, ok := LookupProtocol(p)
+	return ok && spec.SupportsTransport(t)
+}
+
+func (p Protocol) SupportsServiceTier() bool {
+	spec, ok := LookupProtocol(p)
+	return ok && spec.SupportsServiceTier()
 }
 
 // Evidence holds optional facts reported by a completed response, not request
@@ -66,10 +71,11 @@ type Turn struct {
 	Usage          Usage
 }
 
-// Usage is a closed sum: only the two Protocol-native records satisfy it.
+// Usage is a closed sum of Protocol-native records.
 type Usage interface {
 	isUsage()
 	Protocol() Protocol
+	Account() Accounting
 }
 
 // MessagesUsage mirrors Messages API usage verbatim.

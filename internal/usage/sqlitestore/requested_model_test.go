@@ -13,10 +13,17 @@ func TestStoreRoundTripsNullableRequestedModelInBothProtocols(t *testing.T) {
 	path, store := openStore(t, io.Discard)
 	empty, exact := "", "  GPT.Alias\t雪\n  "
 	for _, requested := range []*string{nil, &empty, &exact} {
-		for _, native := range []usage.Usage{
-			usage.ResponsesUsage{InputTokens: 12, OutputTokens: 6},
-			usage.MessagesUsage{InputTokens: 12, OutputTokens: 6},
-		} {
+		for spec := range usage.Protocols() {
+			values := make([]*int64, spec.CountLen())
+			for i, c := range spec.Counts() {
+				if c.Required {
+					values[i] = ptr(0)
+				}
+			}
+			native, err := spec.Decode(values)
+			if err != nil {
+				t.Fatal(err)
+			}
 			store.Record(usage.Turn{
 				At: time.UnixMilli(1), RequestID: "reused", CompletionID: "reused",
 				Model: "reported", RequestedModel: requested, Transport: usage.TransportBuffered, Usage: native,
@@ -27,7 +34,8 @@ func TestStoreRoundTripsNullableRequestedModelInBothProtocols(t *testing.T) {
 		t.Fatal(report)
 	}
 	db := openExternal(t, path)
-	for _, protocol := range []string{"messages", "responses"} {
+	for spec := range usage.Protocols() {
+		protocol := spec.Protocol()
 		rows, err := db.Query("SELECT model, requested_model FROM turn WHERE protocol=? ORDER BY id", protocol)
 		if err != nil {
 			t.Fatal(err)

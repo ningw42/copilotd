@@ -507,7 +507,7 @@ func TestQueryReportsEveryExclusivePricingOutcomeWithRequiredPrecedence(t *testi
 			"ambiguous":{"id":"ambiguous","cost":{"input":1,"output":1}},
 			"free":{"id":"free","cost":{"input":0,"output":0}},
 			"inconsistent":{"id":"inconsistent","cost":{"input":1,"output":1,"cache_read":1,"cache_write":1}},
-			"missing-usage":{"id":"missing-usage","cost":{"input":1,"output":1}},
+			"missing-usage":{"id":"missing-usage","cost":{"input":1,"output":1,"cache_read":0}},
 			"unpriced":{"id":"unpriced","cost":{"input":9,"output":9}},
 			"unpriced-fast":{"id":"unpriced-fast"}
 		}},
@@ -698,20 +698,26 @@ func TestQueryPreservesTurnCorrelationWhenRatesAreDeleted(t *testing.T) {
 	assertCostEqual(t, priced.Rows[0].Cost, report.Cost{Amount: amount(t, "0.000078"), PricedTurns: 2, Unpriced: report.UnpricedCoverage{MissingUsage: 2}})
 	assertCostEqual(t, priced.Rows[1].Cost, report.Cost{Unpriced: report.UnpricedCoverage{MissingUsage: 2}})
 	for _, tc := range []struct {
-		source             pricing.Source
-		first, second, all report.UnpricedCoverage
+		source      pricing.Source
+		second, all report.Cost
 	}{
-		{deletedCacheReadSource, report.UnpricedCoverage{MissingRate: 4}, report.UnpricedCoverage{MissingUsage: 2}, report.UnpricedCoverage{MissingRate: 4, MissingUsage: 2}},
-		{deletedOutputSource, report.UnpricedCoverage{MissingRate: 4}, report.UnpricedCoverage{MissingRate: 2}, report.UnpricedCoverage{MissingRate: 6}},
+		// Only the inclusive Turn with omitted reads becomes priceable:
+		// 5 ordinary + 2*2 output + 5*4 writes, in millionths.
+		{deletedCacheReadSource,
+			report.Cost{Amount: amount(t, "0.000029"), PricedTurns: 1, Unpriced: report.UnpricedCoverage{MissingUsage: 1}},
+			report.Cost{Amount: amount(t, "0.000029"), PricedTurns: 1, Unpriced: report.UnpricedCoverage{MissingRate: 4, MissingUsage: 1}}},
+		{deletedOutputSource,
+			report.Cost{Unpriced: report.UnpricedCoverage{MissingRate: 2}},
+			report.Cost{Unpriced: report.UnpricedCoverage{MissingRate: 6}}},
 	} {
 		source.set(tc.source)
 		deleted, err := reader.Query(t.Context(), q)
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertCostEqual(t, deleted.Rows[0].Cost, report.Cost{Unpriced: tc.first})
-		assertCostEqual(t, deleted.Rows[1].Cost, report.Cost{Unpriced: tc.second})
-		assertCostEqual(t, deleted.Total.Cost, report.Cost{Unpriced: tc.all})
+		assertCostEqual(t, deleted.Rows[0].Cost, report.Cost{Unpriced: report.UnpricedCoverage{MissingRate: 4}})
+		assertCostEqual(t, deleted.Rows[1].Cost, tc.second)
+		assertCostEqual(t, deleted.Total.Cost, tc.all)
 		assertCostEqual(t, deleted.Models[0].Cost, deleted.Total.Cost)
 		if deleted.Models[0].PricingMatch != wantMatch || !reflect.DeepEqual(deleted.Total.ByProtocol, priced.Total.ByProtocol) || !reflect.DeepEqual(deleted.Total.Usage, priced.Total.Usage) {
 			t.Fatalf("rate deletion changed counts: %+v", deleted)

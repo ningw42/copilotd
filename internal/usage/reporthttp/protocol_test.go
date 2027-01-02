@@ -324,12 +324,16 @@ func TestClientValidatesCompleteWireContract(t *testing.T) {
 		invalidMutation("contradictory "+tc.key, func(root map[string]any) { root[tc.key] = tc.value })
 	}
 
-	for _, native := range []string{"messages", "responses"} {
+	var fixture map[string]any
+	if err := json.Unmarshal([]byte(base), &fixture); err != nil {
+		t.Fatal(err)
+	}
+	for native := range wireLevel(fixture, "total")["by_protocol"].(map[string]any) {
 		for _, level := range []string{"rows", "models", "total", "buckets"} {
 			getTotal := func(root map[string]any) map[string]any {
 				return wireLevel(root, level)["by_protocol"].(map[string]any)[native].(map[string]any)
 			}
-			for name := range nativeUsage(t, base, level, native) {
+			for name := range getTotal(fixture)["usage"].(map[string]any) {
 				for _, kind := range []string{"missing", "case variant", "NULL", "missing sum", "missing coverage", "coverage too high", "sum overflow"} {
 					invalidMutation(native+"/"+level+"/"+name+"/"+kind, func(root map[string]any) {
 						metrics := getTotal(root)["usage"].(map[string]any)
@@ -425,13 +429,4 @@ func wireLevel(root map[string]any, level string) map[string]any {
 		return a["total"].(map[string]any)
 	}
 	return a
-}
-
-func nativeUsage(t *testing.T, base, level, native string) map[string]any {
-	t.Helper()
-	var root map[string]any
-	if err := json.Unmarshal([]byte(base), &root); err != nil {
-		t.Fatal(err)
-	}
-	return wireLevel(root, level)["by_protocol"].(map[string]any)[native].(map[string]any)["usage"].(map[string]any)
 }

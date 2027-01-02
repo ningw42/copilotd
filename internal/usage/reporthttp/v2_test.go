@@ -172,6 +172,31 @@ func checkInvalidReports(t *testing.T, valid string, protocol report.ProtocolFil
 	}
 }
 
+func TestV2ClientAcceptsPricedInputWithoutCacheCoverage(t *testing.T) {
+	at := time.Date(2026, 9, 1, 1, 0, 0, 0, time.UTC)
+	history := reporttest.History(
+		usage.Turn{At: at, Model: "m", Transport: usage.TransportSSE, Usage: usage.MessagesUsage{InputTokens: 4}},
+		usage.Turn{At: at, Model: "m", Transport: usage.TransportBuffered, Usage: usage.ResponsesUsage{InputTokens: 10, CachedTokens: new(int64(2))}},
+	)
+	source := reporttest.Prices(t, `{"m":{"id":"m","cost":{"input":2,"output":8,"cache_read":1}}}`, pricing.SnapshotStatus{Version: "sha256:" + strings.Repeat("b", 64), Source: "fallback"})
+	srv := httptest.NewServer(reporthttp.Handler(report.New(history, source).Query))
+	defer srv.Close()
+	client, err := reporthttp.NewClient(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, filter := range []report.ProtocolFilter{"all", "responses"} {
+		got, _, err := client.FetchReport(t.Context(), report.Query{Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-02", Protocol: filter})
+		if err != nil {
+			t.Fatalf("%s: %v", filter, err)
+		}
+		a := got.Total
+		if a.Cost.PricedTurns != 1 || a.Cost.Amount.String() != "0.000018" || a.Usage.CacheWrite.Sum != nil || a.Usage.UncachedInput.CoveredTurns != a.Turns-1 {
+			t.Fatalf("%s: lost pricing or invented coverage: %+v", filter, a)
+		}
+	}
+}
+
 func TestV2ClientRejectsImpossibleAccounting(t *testing.T) {
 	// Keep the partition balanced so this tests the impossible priced count.
 	balanced := strings.Replace(v2Body(t, ""), `"missing_usage":"1"`, `"missing_usage":"0"`, 1)
@@ -183,6 +208,49 @@ func TestV2ClientRejectsImpossibleAccounting(t *testing.T) {
 	checkInvalidReports(t, v2Body(t, "&protocol=messages"), "messages",
 		invalidReport{"missing Messages remainder", `"uncached_input":{"sum":"4"`, `"uncached_input":{"sum":"5"`},
 	)
+}
+
+func TestV2ClientBoundsPricingByUnavoidableCacheOverlap(t *testing.T) {
+	at := time.Date(2026, 9, 1, 1, 0, 0, 0, time.UTC)
+	source := reporttest.Prices(t, `{"m":{"id":"m","cost":{"input":2,"output":8,"cache_read":1}}}`, pricing.SnapshotStatus{Version: "sha256:" + strings.Repeat("c", 64), Source: "fallback"})
+	turn := func(input int64, write *int64) usage.Turn {
+		return usage.Turn{At: at, Model: "m", Transport: usage.TransportSSE, Usage: usage.ResponsesUsage{
+			InputTokens: input, CachedTokens: new(int64(2)), CacheWriteTokens: write,
+		}}
+	}
+	fetch := newWireFetcher(t)
+	query := report.Query{Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-03"}
+	for _, tc := range []struct {
+		second usage.Turn
+		priced int64
+	}{
+		{turn(3, nil), 2},           // Legitimately priced without an uncached count.
+		{turn(1, new(int64(0))), 1}, // Both counts present, but the read exceeds input.
+	} {
+		history := reporttest.History(turn(3, new(int64(0))), tc.second)
+		rr := httptest.NewRecorder()
+		reporthttp.Handler(report.New(history, source).Query).ServeHTTP(rr, httptest.NewRequest("GET", v2Path+v2Range, nil))
+		body := rr.Body.String()
+		got, _, err := fetch(t, body, query)
+		if err != nil || got.Total.Cost.PricedTurns != tc.priced || got.Total.Usage.UncachedInput.CoveredTurns != 1 {
+			t.Fatalf("want %d priced, one uncached: %+v, %v", tc.priced, got.Total, err)
+		}
+		if tc.priced == 2 {
+			continue
+		}
+		// Both Turns report both counts but only one has consistent subsets.
+		body = strings.Replace(body, `"inconsistent_usage":"1"`, `"inconsistent_usage":"0"`, 1)
+		checkInvalidReports(t, body, "all", invalidReport{"both priced", `"priced_turns":"1"`, `"priced_turns":"2"`})
+	}
+}
+
+func TestV2ClientRejectsPricedImpossibleCacheSplit(t *testing.T) {
+	// Keep the native and comparable inputs equal, but below the one
+	// reported cache read. No tariff can price this inconsistent Turn.
+	body := v2Body(t, "&protocol=responses")
+	body = strings.ReplaceAll(body, `"sum":"9007199254740993"`, `"sum":"0"`)
+	body = strings.ReplaceAll(body, `"uncached_input":{"sum":"9007199254740992","covered_turns":"1"}`, `"uncached_input":{"sum":null,"covered_turns":"0"}`)
+	rejectV2(t, body, "responses")
 }
 
 func TestV2ClientRejectsImpossiblePartialSums(t *testing.T) {
@@ -204,8 +272,13 @@ func TestV2ClientRejectsImpossiblePartialSums(t *testing.T) {
 	r := usage.ResponsesUsage{InputTokens: 8, CachedTokens: new(int64(3)), CacheWriteTokens: new(int64(1))}
 	m := usage.MessagesUsage{InputTokens: 8, CacheReadInputTokens: new(int64(3)), CacheCreationInputTokens: new(int64(1))}
 	checkInvalidReports(t, body(r), "all", invalidReport{"absent uncached", `"uncached_input":{"sum":"4","covered_turns":"1"`, `"uncached_input":{"sum":null,"covered_turns":"0"`})
-	checkInvalidReports(t, body(r, usage.ResponsesUsage{InputTokens: 2}), "all", invalidReport{"partial uncached exceeds input", `"uncached_input":{"sum":"4"`, `"uncached_input":{"sum":"11"`})
-	checkInvalidReports(t, body(m, usage.MessagesUsage{InputTokens: 2}), "all", invalidReport{"partial input exceeds native sums", `"input":{"sum":"12"`, `"input":{"sum":"15"`})
+	// The one covered Turn accounts for every reported cache token.
+	checkInvalidReports(t, body(r, usage.ResponsesUsage{InputTokens: 2}), "all",
+		invalidReport{"partial uncached exceeds input", `"uncached_input":{"sum":"4"`, `"uncached_input":{"sum":"11"`},
+		invalidReport{"uncached includes known caches", `"uncached_input":{"sum":"4"`, `"uncached_input":{"sum":"7"`})
+	checkInvalidReports(t, body(m, usage.MessagesUsage{InputTokens: 2}), "all",
+		invalidReport{"partial input exceeds native sums", `"input":{"sum":"12"`, `"input":{"sum":"15"`},
+		invalidReport{"partial input below known caches", `"input":{"sum":"12"`, `"input":{"sum":"3"`})
 }
 
 func TestV2ClientRejectsOutOfOrderBucketLabels(t *testing.T) {

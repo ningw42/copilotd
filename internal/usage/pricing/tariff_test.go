@@ -106,8 +106,8 @@ func TestTariffRequiresOneCompleteRateVectorAndConsistentUsage(t *testing.T) {
 		{"zero output still needs rate", `{"input":1}`, 0, 0, zero, zero, "", pricing.ExclusionMissingRate},
 		{"positive cache read needs rate", base, 1, 0, one, zero, "", pricing.ExclusionMissingRate},
 		{"positive cache write needs rate", base, 1, 0, zero, one, "", pricing.ExclusionMissingRate},
-		{"missing read", base, 0, 0, nil, zero, "", pricing.ExclusionMissingUsage},
-		{"missing write", base, 0, 0, zero, nil, "", pricing.ExclusionMissingUsage},
+		{"missing read", full, 0, 0, nil, zero, "", pricing.ExclusionMissingUsage},
+		{"missing write", full, 0, 0, zero, nil, "", pricing.ExclusionMissingUsage},
 		{"negative input", full, -1, 0, zero, zero, "", pricing.ExclusionInconsistentUsage},
 		{"negative output", full, 0, -1, zero, zero, "", pricing.ExclusionInconsistentUsage},
 		{"negative cache read", base, 0, 0, negative, zero, "", pricing.ExclusionInconsistentUsage},
@@ -115,7 +115,7 @@ func TestTariffRequiresOneCompleteRateVectorAndConsistentUsage(t *testing.T) {
 		{"required rate before usage", `{}`, -1, -1, nil, nil, "", pricing.ExclusionMissingRate},
 		{"read rate before usage", base, -1, 0, one, nil, "", pricing.ExclusionMissingRate},
 		{"write rate before usage", base, 0, -1, nil, one, "", pricing.ExclusionMissingRate},
-		{"missing before inconsistent", base, -1, -1, nil, zero, "", pricing.ExclusionMissingUsage},
+		{"missing before inconsistent", full, -1, -1, nil, zero, "", pricing.ExclusionMissingUsage},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tariff := tariffFromCost(t, tc.cost)
@@ -129,6 +129,35 @@ func TestTariffRequiresOneCompleteRateVectorAndConsistentUsage(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestTariffUsesSelectedBandForOmittedCacheCounts(t *testing.T) {
+	tariff := tariffFromCost(t, `{"input":2,"output":8,"cache_write":0,
+		"tiers":[{"input":3,"output":10,"cache_read":1,"tier":{"type":"context","size":100}}]}`)
+	// Zero is a published price. Missing writes cannot be ignored below the threshold.
+	native := usage.ResponsesUsage{InputTokens: 100, CachedTokens: new(int64(0))}
+	assertContribution(t, valueNative(t, tariff, native, nil), "", pricing.ExclusionMissingUsage)
+	native.InputTokens, native.CachedTokens = 101, new(int64(11))
+	assertContribution(t, valueNative(t, tariff, native, nil), "0.000281", "")
+	// Conversely the base rate does not distinguish reads from ordinary input.
+	native = usage.ResponsesUsage{InputTokens: 100, CacheWriteTokens: new(int64(5))}
+	assertContribution(t, valueNative(t, tariff, native, nil), "0.00019", "")
+	flat := tariffFromCost(t, `{"input":2,"output":8}`)
+	assertContribution(t, valueNative(t, flat, usage.ResponsesUsage{InputTokens: 10}, nil), "0.00002", "")
+	assertContribution(t, valueNative(t, flat, usage.MessagesUsage{InputTokens: 10}, nil), "", pricing.ExclusionMissingUsage)
+}
+
+func TestTariffMissingContextUsesOnlyCoveringBands(t *testing.T) {
+	native := usage.ResponsesUsage{InputTokens: -1}
+	for _, tc := range []struct {
+		cost string
+		want pricing.ExclusionReason
+	}{
+		{`{"input":1,"tiers":[{"input":2,"output":2,"cache_read":1,"tier":{"type":"context","size":100}}]}`, pricing.ExclusionMissingUsage},
+		{`{"input":1,"cache_read":1,"tiers":[{"input":2,"output":2,"tier":{"type":"context","size":100}}]}`, pricing.ExclusionInconsistentUsage},
+	} {
+		assertContribution(t, valueNative(t, tariffFromCost(t, tc.cost), native, nil), "", tc.want)
 	}
 }
 
@@ -158,7 +187,11 @@ func TestTariffRejectsInvalidAccountingWithoutPartialCredit(t *testing.T) {
 	tariff := tariffFromCost(t, `{"input":2,"output":8}`)
 	for _, a := range []usage.Accounting{
 		usage.Account(nil, usage.Evidence{}),
-		{CompleteInput: new(uint64(1)), OrdinaryInput: new(int64(1)), CacheRead: new(int64(-1)), CacheWrite: new(int64(0))},
+		{CompleteInput: new(uint64(1)), OrdinaryInput: new(int64(1)), CacheRead: new(int64(0)), CacheWrite: new(int64(0))},
+		{InputBasis: usage.InputInclusive, CompleteInput: new(uint64(1)), CompleteInputInt64: new(int64(1)), CacheRead: new(int64(-1))},
+		{InputBasis: usage.InputInclusive, CompleteInput: new(uint64(1)), CompleteInputInt64: new(int64(2))},
+		{InputBasis: usage.InputExclusive, CompleteInput: new(uint64(1)), CompleteInputInt64: new(int64(1)), CompleteInputOverflow: true, OrdinaryInput: new(int64(1)), CacheRead: new(int64(0)), CacheWrite: new(int64(0))},
+		{InputBasis: usage.InputInclusive, CompleteInput: new(uint64(1)), CompleteInputInt64: new(int64(1)), OrdinaryInput: new(int64(2)), CacheRead: new(int64(0)), CacheWrite: new(int64(0))},
 	} {
 		got, err := tariff.Value(a, usage.Evidence{})
 		if err != nil {

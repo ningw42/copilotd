@@ -5,6 +5,7 @@ package report
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -20,7 +21,7 @@ type ProtocolFilter string
 const AllProtocols ProtocolFilter = "all"
 
 func (f ProtocolFilter) Valid() bool {
-	return f == AllProtocols || f == ProtocolFilter(usage.ProtocolMessages) || f == ProtocolFilter(usage.ProtocolResponses)
+	return f == AllProtocols || usage.Protocol(f).Valid()
 }
 
 // Query selects daemon-owned calendar aggregation in a named timezone.
@@ -138,20 +139,13 @@ type NativeMetric struct {
 
 // NativeMetrics returns the Protocol's complete projection or nil if unknown.
 func NativeMetrics(protocol usage.Protocol) []NativeMetric {
-	switch protocol {
-	case usage.ProtocolMessages:
-		return nativeMetrics(usage.MessagesProjection())
-	case usage.ProtocolResponses:
-		return nativeMetrics(usage.ResponsesProjection())
-	default:
+	spec, ok := usage.LookupProtocol(protocol)
+	if !ok {
 		return nil
 	}
-}
-
-func nativeMetrics[U usage.Usage](projection usage.Projection[U]) []NativeMetric {
-	metrics := make([]NativeMetric, 0, projection.Len())
-	for _, count := range projection.All() {
-		metrics = append(metrics, NativeMetric{Name: count.Name(), Required: count.Required()})
+	metrics := make([]NativeMetric, spec.CountLen())
+	for i, count := range spec.Counts() {
+		metrics[i] = NativeMetric{Name: count.Name, Required: count.Required}
 	}
 	return metrics
 }
@@ -194,7 +188,12 @@ func (r *Reporter) Query(ctx context.Context, q Query) (result Report, err error
 		q.Protocol = AllProtocols
 	}
 	if !q.Protocol.Valid() {
-		return Report{}, invalid("Select all, messages or responses.")
+		options := []string{string(AllProtocols)}
+		for spec := range usage.Protocols() {
+			options = append(options, string(spec.Protocol()))
+		}
+		last := len(options) - 1
+		return Report{}, invalid("Select " + strings.Join(options[:last], ", ") + " or " + options[last] + ".")
 	}
 	if q.Model != nil && (*q.Model == "" || !utf8.ValidString(*q.Model)) {
 		return Report{}, invalid("Supply a non-empty valid UTF-8 Reported model.")

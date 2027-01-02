@@ -385,6 +385,12 @@ func TestTariffMatchesAuditedFastContextMatrices(t *testing.T) {
 							assertContribution(t, valueNative(t, tariff, category.native, mode.tier), category.want, reason)
 						})
 					}
+					omitted := usage.ResponsesUsage{InputTokens: baseTokens, CachedTokens: &zero}
+					if mode.want.write == "" {
+						assertContribution(t, valueNative(t, tariff, omitted, mode.tier), mode.want.input, "")
+					} else {
+						assertContribution(t, valueNative(t, tariff, omitted, mode.tier), "", pricing.ExclusionMissingUsage)
+					}
 					// An absent cache-write rate is unnecessary for known-zero writes.
 					assertContribution(t, valueNative(t, tariff, usage.ResponsesUsage{CachedTokens: &zero, CacheWriteTokens: &zero}, mode.tier), "0", "")
 				})

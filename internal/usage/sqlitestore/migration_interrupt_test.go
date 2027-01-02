@@ -84,8 +84,12 @@ func TestStoreMigrationRollbackAndCleanRetry(t *testing.T) {
 			return strings.Contains(q, "FROM turn WHERE protocol=") && strings.Contains(q, "id>?")
 		}, "", context.Canceled, ""},
 		{"after drops", func(q string, _ int) bool { return q == "PRAGMA user_version=4" }, "", context.Canceled, ""},
-		// A count-only verification would miss all but the deletion.
 		{"wrong count", beforeVerification, "DELETE FROM turn WHERE id=1", nil, "expected"},
+		{"wrong Protocol, same total", beforeVerification, "UPDATE turn SET protocol='future' WHERE id=1", nil, "expected"},
+		{"extra Protocol, same legacy counts", beforeVerification, `INSERT INTO turn
+			(at_ms,protocol,transport,request_id,completion_id,turn_index,model,native_usage)
+			VALUES(0,'future','sse','','',0,'','{}')`, nil, "expected"},
+		// A count-only verification would miss these corruptions.
 		{"wrong metadata", beforeVerification, "UPDATE turn SET requested_model='' WHERE id=1", nil, "round-trip mismatch"},
 		{"wrong usage", beforeVerification, "UPDATE turn SET native_usage=json_remove(native_usage,'$.cache_creation_input_tokens') WHERE id=1", nil, "round-trip mismatch"},
 		{"wrong evidence", beforeVerification, "UPDATE turn SET evidence=NULL WHERE id=273", nil, "round-trip mismatch"},

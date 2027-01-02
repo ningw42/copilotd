@@ -34,25 +34,33 @@ func (t Tariff) Value(a usage.Accounting, evidence usage.Evidence) (Contribution
 	if t.fast != nil && useFastRates(evidence.ServiceTier) {
 		schedule = *t.fast
 	}
-	rates := schedule.base
-	if a.CompleteInput != nil {
-		rates = schedule.rates(*a.CompleteInput)
+	if a.CompleteInput == nil {
+		return Contribution{Reason: schedule.withoutContext(a)}, nil
 	}
-	if !rates.covers(a) && (a.CompleteInput != nil || !schedule.anyTierCovers(a)) {
-		return Contribution{Reason: ExclusionMissingRate}, nil
+	rates := schedule.rates(*a.CompleteInput)
+	if reason := rates.exclusion(a); reason != "" {
+		return Contribution{Reason: reason}, nil
 	}
-	if a.MissingUsage {
-		return Contribution{Reason: ExclusionMissingUsage}, nil
-	}
-	if a.InconsistentUsage || a.CompleteInput == nil {
+	ordinary, ok := a.InputLessKnownCache()
+	if !ok {
 		return Contribution{Reason: ExclusionInconsistentUsage}, nil
 	}
 	return sumPricedLines([]pricedLine{
-		{tokens: a.OrdinaryInput, rate: rates.Input},
+		{tokens: &ordinary, rate: rates.Input},
 		{tokens: &a.Output, rate: rates.Output},
 		{tokens: a.CacheRead, rate: rates.CacheRead},
 		{tokens: a.CacheWrite, rate: rates.CacheWrite},
 	})
+}
+
+func (r Rates) missingUsage(a usage.Accounting) bool {
+	switch a.InputBasis {
+	case usage.InputExclusive:
+		return a.CacheRead == nil || a.CacheWrite == nil
+	case usage.InputInclusive:
+		return a.CacheRead == nil && r.CacheRead != nil || a.CacheWrite == nil && r.CacheWrite != nil
+	}
+	return false // An unknown basis is inconsistent, not missing.
 }
 
 func (r Rates) covers(a usage.Accounting) bool {
@@ -61,15 +69,33 @@ func (r Rates) covers(a usage.Accounting) bool {
 		(a.CacheWrite == nil || *a.CacheWrite <= 0 || r.CacheWrite != nil)
 }
 
-// Without complete input, missing rates take precedence only if every
-// possible vector is insufficient. Never combine rates across bands.
-func (s rateSchedule) anyTierCovers(a usage.Accounting) bool {
+func (r Rates) exclusion(a usage.Accounting) ExclusionReason {
+	if !r.covers(a) {
+		return ExclusionMissingRate
+	}
+	if r.missingUsage(a) {
+		return ExclusionMissingUsage
+	}
+	return ""
+}
+
+// With no context we cannot price the Turn. Report a missing rate only
+// if no band covers the known counts, and missing usage only if every
+// covering band needs more counts. Never combine rates across bands.
+func (s rateSchedule) withoutContext(a usage.Accounting) ExclusionReason {
+	reason := s.base.exclusion(a)
 	for _, tier := range s.tiers {
-		if tier.rates.covers(a) {
-			return true
+		if reason == "" {
+			break
+		}
+		if candidate := tier.rates.exclusion(a); candidate != ExclusionMissingRate {
+			reason = candidate
 		}
 	}
-	return false
+	if reason == "" {
+		return ExclusionInconsistentUsage
+	}
+	return reason
 }
 
 type pricedLine struct {
@@ -80,7 +106,10 @@ type pricedLine struct {
 func sumPricedLines(lines []pricedLine) (Contribution, error) {
 	var total Amount
 	for _, line := range lines {
-		if line.tokens == nil || *line.tokens < 0 {
+		if line.tokens == nil {
+			continue
+		}
+		if *line.tokens < 0 {
 			return Contribution{Reason: ExclusionInconsistentUsage}, nil
 		}
 		if *line.tokens == 0 {

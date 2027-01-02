@@ -5,28 +5,34 @@ import (
 	"testing"
 
 	"github.com/ningw42/copilotd/internal/usage"
-	"github.com/ningw42/copilotd/internal/usage/report"
 )
 
 func TestDetailsCoverEveryNativeMetricExactlyOnce(t *testing.T) {
-	for _, protocol := range []usage.Protocol{usage.ProtocolMessages, usage.ProtocolResponses} {
-		want := make(map[string]bool)
-		for _, metric := range report.NativeMetrics(protocol) {
-			want[metric.Name] = true
+	want := make(map[usage.Protocol]map[string]bool)
+	for spec := range usage.Protocols() {
+		columns := make(map[string]bool)
+		for _, count := range spec.Counts() {
+			columns[count.Name] = true
 		}
-		for _, view := range nativeViews {
-			if view.protocol != protocol {
-				continue
+		want[spec.Protocol()] = columns
+	}
+	for _, view := range nativeViews {
+		columns, ok := want[view.protocol]
+		if !ok || strings.TrimSpace(view.title) == "" {
+			t.Fatalf("unexpected, duplicate or untitled view for %s", view.protocol)
+		}
+		delete(want, view.protocol)
+		for _, column := range view.columns {
+			if !columns[column.name] || strings.TrimSpace(column.label) == "" {
+				t.Errorf("%s: unexpected, duplicate or unlabeled column %+v", view.protocol, column)
 			}
-			for _, column := range view.columns {
-				if !want[column.name] || strings.TrimSpace(column.label) == "" {
-					t.Errorf("%s: unexpected, duplicate or unlabeled column %+v", protocol, column)
-				}
-				delete(want, column.name)
-			}
+			delete(columns, column.name)
 		}
-		if len(want) != 0 {
-			t.Errorf("%s: missing metrics %v", protocol, want)
+		if len(columns) != 0 {
+			t.Errorf("%s: missing metrics %v", view.protocol, columns)
 		}
+	}
+	for p := range want {
+		t.Errorf("missing view for %s", p)
 	}
 }

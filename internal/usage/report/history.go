@@ -45,9 +45,7 @@ func (s HistoryScan) Includes(protocol usage.Protocol) bool {
 
 // Validate rejects unknown Protocols and unbounded comparisons before a scan.
 func (s HistoryScan) Validate() error {
-	switch s.Protocol {
-	case "", usage.ProtocolMessages, usage.ProtocolResponses:
-	default:
+	if s.Protocol != "" && !s.Protocol.Valid() {
 		return ErrHistoryUnavailable
 	}
 	if s.Model != nil && len(*s.Model) > MaxModelBytes {
