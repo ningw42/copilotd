@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -37,7 +39,7 @@ func TestStaticReplay(t *testing.T) {
 	write(t, "check.go", bad)
 	dir := filepath.Join(".scratch", "verify")
 	for i := range 2 {
-		if err := run([]string{"-static"}); err == nil || !strings.Contains(err.Error(), "format") {
+		if err := run([]string{"-static"}, io.Discard); err == nil || !strings.Contains(err.Error(), "format") {
 			t.Fatalf("unformatted source: %v", err)
 		}
 		if read(t, "check.go") != bad || !strings.Contains(read(t, filepath.Join(dir, "format.log")), "check.go") {
@@ -51,7 +53,7 @@ func TestStaticReplay(t *testing.T) {
 		t.Fatal("retained stale evidence")
 	}
 	write(t, "check.go", "package check\n\nvar x = 1\n")
-	if err := run([]string{"-static"}); err != nil {
+	if err := run([]string{"-static"}, os.Stderr); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -66,8 +68,14 @@ func TestCheckFailures(t *testing.T) {
 	} {
 		write(t, "main.go", test.source)
 		write(t, "main_test.go", "package main\n\nimport \"testing\"\n\nfunc TestFailure(t *testing.T) { t.Fatal(\"fixture failed\") }\n")
-		if err := run(nil); err == nil || !strings.Contains(err.Error(), test.step+".log") {
+		// Keep expected diagnostics out of the outer go test -json stream:
+		// GitHub would annotate a successful job with the fixture vet error.
+		var diagnostics bytes.Buffer
+		if err := run(nil, &diagnostics); err == nil || !strings.Contains(err.Error(), test.step+".log") {
 			t.Fatalf("want failure in %s, got %v", test.step, err)
+		}
+		if test.step == "vet" && !strings.Contains(diagnostics.String(), "fmt.Printf") {
+			t.Fatalf("missing live vet diagnostic: %s", diagnostics.String())
 		}
 		if !strings.Contains(read(t, ".scratch/verify/commands.json"), "\"exit\": 1") {
 			t.Fatal("child status not retained")
@@ -81,7 +89,7 @@ func TestCheckFailures(t *testing.T) {
 func TestRejectFlagsBeforeVerification(t *testing.T) {
 	t.Chdir(t.TempDir())
 	for _, args := range []string{"-static -race", "-unknown", "-static extra", "-native -race", "-native -static", "-native-ci", "-native -runner local", "-native -target=", "-native -native-ci -target linux/amd64", "-native -target linux/amd64 -runner ubuntu-24.04"} {
-		if err := run(strings.Fields(args)); err == nil {
+		if err := run(strings.Fields(args), io.Discard); err == nil {
 			t.Errorf("accepted %s", args)
 		}
 		if _, err := os.Stat(".scratch"); !os.IsNotExist(err) {
@@ -97,7 +105,7 @@ func TestRaceRequiresCgoOutsideDarwin(t *testing.T) {
 	testrepo.Checkout(t)
 	t.Setenv("CGO_ENABLED", "0")
 	write(t, "check.go", "package check\n")
-	if err := run([]string{"-race"}); err == nil || !strings.Contains(err.Error(), "race") {
+	if err := run([]string{"-race"}, io.Discard); err == nil || !strings.Contains(err.Error(), "race") {
 		t.Fatalf("unsupported race: %v", err)
 	}
 	if !strings.Contains(read(t, ".scratch/race-evidence/result.json"), "\"passed\": false") {
@@ -113,7 +121,7 @@ func TestHostedNativeRequiresMatchingDisposableRunner(t *testing.T) {
 		{"plan9/386", "not requested native"},
 		{runtime.GOOS + "/" + runtime.GOARCH, "disposable"},
 	} {
-		err := run([]string{"-native", "-native-ci", "-target", tc.target, "-runner", "ubuntu-24.04"})
+		err := run([]string{"-native", "-native-ci", "-target", tc.target, "-runner", "ubuntu-24.04"}, io.Discard)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("target %s: %v", tc.target, err)
 		}

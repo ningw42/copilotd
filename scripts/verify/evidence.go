@@ -22,6 +22,7 @@ type commandResult struct {
 type verification struct {
 	dir      string
 	env      []string
+	stderr   io.Writer
 	commands []commandResult
 }
 
@@ -48,7 +49,7 @@ func (v *verification) execute(log string, argv ...string) error {
 	command := exec.Command(argv[0], argv[1:]...)
 	command.Env = v.env
 	command.Stdout = io.MultiWriter(file, os.Stdout)
-	command.Stderr = io.MultiWriter(stderr, os.Stderr)
+	command.Stderr = io.MultiWriter(stderr, v.stderr)
 	start := time.Now()
 	runErr := command.Run()
 	result := commandResult{Argv: argv, Exit: command.ProcessState.ExitCode(), Elapsed: time.Since(start).String(), Output: log}

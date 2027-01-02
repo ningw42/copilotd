@@ -170,7 +170,7 @@ func TestWindowsCheckoutBytes(t *testing.T) {
 			t.Fatalf("git %v: %v: %s", args, err, out)
 		}
 	}
-	v := verification{dir: t.TempDir(), env: os.Environ()}
+	v := verification{dir: t.TempDir(), env: os.Environ(), stderr: os.Stderr}
 	if err := v.checkoutBytes(false); err != nil {
 		t.Fatal(err)
 	}

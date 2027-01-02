@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,14 +16,15 @@ import (
 )
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := run(os.Args[1:], os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "verify:", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string) error {
+func run(args []string, stderr io.Writer) error {
 	flags := flag.NewFlagSet("verify", flag.ContinueOnError)
+	flags.SetOutput(stderr)
 	static := flags.Bool("static", false, "check formatting, vet and build only")
 	race := flags.Bool("race", false, "run the uncached race suite with JSON evidence")
 	native := flags.Bool("native", false, "verify local cgo-disabled executable and run native suite")
@@ -88,7 +90,7 @@ func run(args []string) error {
 	source.Print(command, *target, dir)
 	// An empty GOFLAGS falls back to go env -w. Whitespace means no flags,
 	// so user test filters cannot silently turn a full suite into a pass.
-	v := verification{dir: dir, env: append(os.Environ(), "GOFLAGS= ")}
+	v := verification{dir: dir, stderr: stderr, env: append(os.Environ(), "GOFLAGS= ")}
 	if *native {
 		err = v.native(*target, *runner, *ci)
 	} else {
