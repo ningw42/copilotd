@@ -14,4 +14,4 @@ the schema and MIT license, **not** which commit produced the response.
    label can conceal a higher threshold. Treat new explicit Fast context
    tiers as a policy change, not a routine refresh.
 4. Keep synthetic prices fixed. Check the embedded bytes and license with
-   `nix develop -c go test ./internal/usage/pricing/... ./cmd/copilotd -count=1`.
+   `go test ./internal/usage/pricing/... ./cmd/copilotd -count=1`.

@@ -32,8 +32,28 @@
       forSupportedSystems = nixpkgs.lib.genAttrs supportedSystems;
       pkgsFor = forSupportedSystems (system: import nixpkgs { inherit system; });
 
+      # go.mod selects the series; flake.lock selects the patch.
+      goSeries =
+        let
+          lines = nixpkgs.lib.splitString "\n" (builtins.readFile ./go.mod);
+          matchGo = builtins.match "[[:space:]]*go[[:space:]]+([0-9]+[.][0-9]+)([.][0-9]+)?[[:space:]]*(//.*)?";
+          invalid = throw "Missing or invalid go directive in go.mod";
+          directive = nixpkgs.lib.findFirst (m: m != null) invalid (map matchGo lines);
+        in
+        builtins.head directive;
+      goAttr = "go_${builtins.replaceStrings [ "." ] [ "_" ] goSeries}";
+      goFor = forSupportedSystems (
+        system:
+        pkgsFor.${system}.${goAttr}
+          or (throw "go.mod requires Go ${goSeries}, but locked nixpkgs does not provide ${goAttr}")
+      );
+
       treefmtEval = forSupportedSystems (
-        system: treefmt-nix.lib.evalModule pkgsFor.${system} ./treefmt.nix
+        system:
+        treefmt-nix.lib.evalModule pkgsFor.${system} {
+          imports = [ ./treefmt.nix ];
+          programs.gofmt.package = goFor.${system};
+        }
       );
 
       gitHooksCheck = forSupportedSystems (
@@ -52,15 +72,12 @@
       commit = self.shortRev or "dirty";
       date = self.lastModifiedDate or "unknown";
 
-      # The Go toolchain is pinned explicitly to 1.27 in BOTH the package build
-      # and the devShell, so `nix flake update` cannot silently change the Go
-      # minor. Bump this pin deliberately, once per Go release.
       copilotdFor = forSupportedSystems (
         system:
         let
           pkgs = pkgsFor.${system};
         in
-        (pkgs.buildGoModule.override { go = pkgs.go_1_27; }) {
+        (pkgs.buildGoModule.override { go = goFor.${system}; }) {
           pname = "copilotd";
           version = commit;
           src = ./.;
@@ -132,10 +149,12 @@
         {
           default = pkgs.mkShell {
             name = "copilotd";
+            # Like buildGoModule, don't download a different toolchain at runtime.
+            GOTOOLCHAIN = "local";
             inherit (gitHooksCheck.${system}) shellHook;
             buildInputs = gitHooksCheck.${system}.enabledPackages;
             packages = [
-              pkgs.go_1_27
+              goFor.${system}
               pkgs.gopls
               treefmtEval.${system}.config.build.wrapper
             ]

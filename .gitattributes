@@ -1,0 +1,20 @@
+# Match gofmt so formatting a fresh checkout doesn't rewrite every Go file.
+*.go text eol=lf
+
+# Writer validation compares the embedded DDL literally with sqlite_schema.sql.
+/internal/usage/sqlitestore/migrations/*.sql text eol=lf
+
+# Preserve vendored bytes and manifests.
+/internal/catalog/codexdata/*.json -text
+/internal/catalog/codexdata/LICENSE -text
+/internal/catalog/codexdata/NOTICE -text
+/internal/usage/pricing/modelsdevdata/*.json -text
+/internal/usage/pricing/modelsdevdata/LICENSE -text
+/internal/usage/reportcli/windowszonesdata/*.json -text
+/internal/usage/reportcli/windowszonesdata/LICENSE -text
+/internal/usage/reportcli/windowszonesdata/windowsZones.xml -text
+
+# Fixtures may intentionally contain CRLF. Don't normalize in either direction.
+**/testdata/**/*.json -text
+**/testdata/**/*.jsonl -text
+**/testdata/**/*.sse -text
