@@ -2,29 +2,13 @@ package main
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-)
 
-// Run the real tools on a tiny checkout, never on the enclosing test suite.
-func checkout(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("Git unavailable in package build")
-	}
-	t.Chdir(t.TempDir())
-	t.Setenv("GOWORK", "off")
-	t.Setenv("GOFLAGS", "")
-	write(t, "go.mod", "module example.org/check\n\ngo 1.27\n")
-	for _, args := range [][]string{{"init"}, {"add", "go.mod"}, {"-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", "commit", "-m", "fixture"}} {
-		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
-		}
-	}
-}
+	"github.com/ningw42/copilotd/scripts/internal/testrepo"
+)
 
 func write(t *testing.T, path, content string) {
 	t.Helper()
@@ -43,7 +27,7 @@ func read(t *testing.T, path string) string {
 }
 
 func TestStaticReplay(t *testing.T) {
-	checkout(t)
+	testrepo.Checkout(t)
 	const bad = "package check\n\nvar x=1\n"
 	write(t, "check.go", bad)
 	dir := filepath.Join(".scratch", "verify")
@@ -68,7 +52,7 @@ func TestStaticReplay(t *testing.T) {
 }
 
 func TestCheckFailures(t *testing.T) {
-	checkout(t)
+	testrepo.Checkout(t)
 	for _, test := range []struct{ source, step string }{
 		{"package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Printf(\"%d\", \"bad\") }\n", "vet"},
 		{"package main\n", "build"},
@@ -104,7 +88,7 @@ func TestRaceRequiresCgoOutsideDarwin(t *testing.T) {
 	if runtime.GOOS == "darwin" {
 		t.Skip("macOS race detector works without cgo")
 	}
-	checkout(t)
+	testrepo.Checkout(t)
 	t.Setenv("CGO_ENABLED", "0")
 	write(t, "check.go", "package check\n")
 	if err := run([]string{"-race"}); err == nil || !strings.Contains(err.Error(), "race") {
@@ -116,7 +100,7 @@ func TestRaceRequiresCgoOutsideDarwin(t *testing.T) {
 }
 
 func TestHostedNativeRequiresMatchingDisposableRunner(t *testing.T) {
-	checkout(t)
+	testrepo.Checkout(t)
 	t.Setenv("GITHUB_ACTIONS", "true")
 	t.Setenv("RUNNER_ENVIRONMENT", "self-hosted")
 	for _, tc := range []struct{ target, want string }{

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ningw42/copilotd/scripts/internal/testrepo"
 )
 
 type fakeWindowsTimezoneHost struct {
@@ -154,7 +156,7 @@ func TestWindowsTimezoneVerificationInventory(t *testing.T) {
 }
 
 func TestWindowsCheckoutBytes(t *testing.T) {
-	checkout(t)
+	testrepo.Checkout(t)
 	// A fresh checkout honors the protected attributes even with autocrlf on.
 	write(t, ".gitattributes", "* -text\n")
 	for _, path := range protectedPaths {
