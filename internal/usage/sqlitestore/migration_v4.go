@@ -24,20 +24,8 @@ func backfillV4(ctx context.Context, conn *sql.Conn) error {
 			return fmt.Errorf("copy %s: %w", source.table, err)
 		}
 	}
-	var total, expected int64
-	for _, source := range sources {
-		var copied, original int64
-		query := `SELECT count(*) FILTER (WHERE protocol=?), count(*), (SELECT count(*) FROM ` + source.table + `) FROM turn`
-		if err := conn.QueryRowContext(ctx, query, source.protocol).Scan(&copied, &total, &original); err != nil {
-			return fmt.Errorf("count copied Turns: %w", err)
-		}
-		if copied != original {
-			return fmt.Errorf("copied %d Turns from %s, expected %d", copied, source.table, original)
-		}
-		expected += original
-	}
-	if total != expected {
-		return fmt.Errorf("copied %d Turns, expected %d", total, expected)
+	if err := verifyCopyCounts(ctx, conn, sources); err != nil {
+		return err
 	}
 	for _, source := range sources {
 		if err := source.verify(ctx, conn); err != nil {
@@ -48,6 +36,34 @@ func backfillV4(ctx context.Context, conn *sql.Conn) error {
 		DROP TABLE anthropic_turn;
 		DROP TABLE openai_turn;`)
 	return err
+}
+
+// Count the unindexed destination once. Per-source counts catch misplaced
+// Turns; the unfiltered count also catches unexpected Protocols.
+func verifyCopyCounts(ctx context.Context, conn *sql.Conn, sources []legacySource) error {
+	var columns []string
+	var args, dest []any
+	counts := make([]struct{ copied, original int64 }, len(sources))
+	for i, source := range sources {
+		columns = append(columns, "count(*) FILTER (WHERE protocol=?)", "(SELECT count(*) FROM "+source.table+")")
+		args = append(args, source.protocol)
+		dest = append(dest, &counts[i].copied, &counts[i].original)
+	}
+	var total, expected int64
+	query := "SELECT " + strings.Join(columns, ", ") + ", count(*) FROM turn"
+	if err := conn.QueryRowContext(ctx, query, args...).Scan(append(dest, &total)...); err != nil {
+		return fmt.Errorf("count copied Turns: %w", err)
+	}
+	for i, count := range counts {
+		if count.copied != count.original {
+			return fmt.Errorf("copied %d Turns from %s, expected %d", count.copied, sources[i].table, count.original)
+		}
+		expected += count.original
+	}
+	if total != expected {
+		return fmt.Errorf("copied %d Turns, expected %d", total, expected)
+	}
+	return nil
 }
 
 type legacySource struct {

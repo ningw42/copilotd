@@ -65,48 +65,57 @@ func (u ResponsesUsage) Account() Accounting {
 	if input >= 0 {
 		a.CompleteInput, a.CompleteInputInt64 = new(uint64(input)), &input
 	}
-	if input < 0 || a.Output < 0 || negative(read) || negative(write) ||
-		read != nil && *read > input || write != nil && *write > input ||
-		read != nil && write != nil && *read > input-*write {
+	remainder, ok := a.subtractKnownCache()
+	if !ok || a.Output < 0 {
 		a.InconsistentUsage = true
 	} else if read != nil && write != nil {
-		a.OrdinaryInput = new(input - *read - *write)
+		a.OrdinaryInput = &remainder
 	}
 	return a
 }
 
 func negative(n *int64) bool { return n != nil && *n < 0 }
 
+// Subtract one count at a time: even two legal int64 counts can overflow
+// when added. An exclusive input can have an unsigned complete context,
+// but the remaining native input must always fit a signed count.
+func (a Accounting) subtractKnownCache() (int64, bool) {
+	if a.CompleteInput == nil {
+		return 0, false
+	}
+	remaining := *a.CompleteInput
+	for _, count := range []*int64{a.CacheRead, a.CacheWrite} {
+		if count == nil {
+			continue
+		}
+		if *count < 0 || uint64(*count) > remaining {
+			return 0, false
+		}
+		remaining -= uint64(*count)
+	}
+	if remaining > math.MaxInt64 {
+		return 0, false
+	}
+	return int64(remaining), true
+}
+
 // InputLessKnownCache checks the accounting identities and subtracts only
 // reported cache counts. The remainder may include unreported cache usage;
 // it is not a substitute for OrdinaryInput in comparable metrics.
 func (a Accounting) InputLessKnownCache() (int64, bool) {
-	if a.InconsistentUsage || a.CompleteInput == nil {
+	remaining, ok := a.subtractKnownCache()
+	if !ok || a.InconsistentUsage || a.Output < 0 || (a.InputBasis != InputExclusive && a.InputBasis != InputInclusive) {
 		return 0, false
 	}
-	remaining := *a.CompleteInput
-	if remaining > math.MaxInt64 {
-		// Only exclusive input can have a valid unsigned context larger
-		// than the largest signed report metric.
+	if *a.CompleteInput > math.MaxInt64 {
 		if a.InputBasis != InputExclusive || !a.CompleteInputOverflow || a.CompleteInputInt64 != nil {
 			return 0, false
 		}
-	} else if a.CompleteInputOverflow || a.CompleteInputInt64 == nil || *a.CompleteInputInt64 != int64(remaining) {
-		return 0, false
-	}
-	for _, count := range []*int64{a.CacheRead, a.CacheWrite} {
-		if count != nil {
-			if *count < 0 || uint64(*count) > remaining {
-				return 0, false
-			}
-			remaining -= uint64(*count)
-		}
-	}
-	if a.InputBasis != InputExclusive && a.InputBasis != InputInclusive {
+	} else if a.CompleteInputOverflow || a.CompleteInputInt64 == nil || *a.CompleteInputInt64 != int64(*a.CompleteInput) {
 		return 0, false
 	}
 	if a.CacheRead == nil || a.CacheWrite == nil {
-		return int64(remaining), a.InputBasis == InputInclusive && a.OrdinaryInput == nil
+		return remaining, a.InputBasis == InputInclusive && a.OrdinaryInput == nil
 	}
-	return int64(remaining), a.OrdinaryInput != nil && *a.OrdinaryInput >= 0 && uint64(*a.OrdinaryInput) == remaining
+	return remaining, a.OrdinaryInput != nil && *a.OrdinaryInput == remaining
 }

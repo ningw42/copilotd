@@ -210,6 +210,40 @@ func TestV2ClientRejectsImpossibleAccounting(t *testing.T) {
 	)
 }
 
+func TestV2ClientBoundsPricingByUnavoidableCacheOverlap(t *testing.T) {
+	at := time.Date(2026, 9, 1, 1, 0, 0, 0, time.UTC)
+	source := reporttest.Prices(t, `{"m":{"id":"m","cost":{"input":2,"output":8,"cache_read":1}}}`, pricing.SnapshotStatus{Version: "sha256:" + strings.Repeat("c", 64), Source: "fallback"})
+	turn := func(input int64, write *int64) usage.Turn {
+		return usage.Turn{At: at, Model: "m", Transport: usage.TransportSSE, Usage: usage.ResponsesUsage{
+			InputTokens: input, CachedTokens: new(int64(2)), CacheWriteTokens: write,
+		}}
+	}
+	fetch := newWireFetcher(t)
+	query := report.Query{Timezone: "UTC", Since: "2026-09-01", Until: "2026-09-03"}
+	for _, tc := range []struct {
+		second usage.Turn
+		priced int64
+	}{
+		{turn(3, nil), 2},           // Legitimately priced without an uncached count.
+		{turn(1, new(int64(0))), 1}, // Both counts present, but the read exceeds input.
+	} {
+		history := reporttest.History(turn(3, new(int64(0))), tc.second)
+		rr := httptest.NewRecorder()
+		reporthttp.Handler(report.New(history, source).Query).ServeHTTP(rr, httptest.NewRequest("GET", v2Path+v2Range, nil))
+		body := rr.Body.String()
+		got, _, err := fetch(t, body, query)
+		if err != nil || got.Total.Cost.PricedTurns != tc.priced || got.Total.Usage.UncachedInput.CoveredTurns != 1 {
+			t.Fatalf("want %d priced, one uncached: %+v, %v", tc.priced, got.Total, err)
+		}
+		if tc.priced == 2 {
+			continue
+		}
+		// Both Turns report both counts but only one has consistent subsets.
+		body = strings.Replace(body, `"inconsistent_usage":"1"`, `"inconsistent_usage":"0"`, 1)
+		checkInvalidReports(t, body, "all", invalidReport{"both priced", `"priced_turns":"1"`, `"priced_turns":"2"`})
+	}
+}
+
 func TestV2ClientRejectsPricedImpossibleCacheSplit(t *testing.T) {
 	// Keep the native and comparable inputs equal, but below the one
 	// reported cache read. No tariff can price this inconsistent Turn.

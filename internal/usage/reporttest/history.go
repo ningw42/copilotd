@@ -71,7 +71,7 @@ func (h history) Scan(ctx context.Context, scan report.HistoryScan, visit func(r
 			return report.ErrRowTooLarge
 		}
 		spec, ok := usage.SpecFor(row.Usage)
-		if !utf8.ValidString(row.Model) || len(row.Transport) > report.MaxTransportBytes || !ok || !spec.SupportsTransport(row.Transport) || !spec.ValidCounts(row.Usage) {
+		if !utf8.ValidString(row.Model) || !ok || !spec.SupportsTransport(row.Transport) || !spec.ValidCounts(row.Usage) {
 			return report.ErrHistoryUnavailable
 		}
 		if tier := row.Evidence.ServiceTier; tier != nil && !utf8.ValidString(*tier) {

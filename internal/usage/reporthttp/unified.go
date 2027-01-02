@@ -141,7 +141,7 @@ func (d *wireDecoder) aggregate(o object, filter report.ProtocolFilter) report.A
 	if d.err != nil {
 		return a
 	}
-	if remaining != 0 || !validCoverage(a) {
+	if remaining != 0 || !validCoverage(a, usage.LookupProtocol) {
 		d.invalid()
 		return a
 	}
