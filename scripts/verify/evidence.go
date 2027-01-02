@@ -26,8 +26,8 @@ type verification struct {
 	commands []commandResult
 }
 
-func (v *verification) run(name string, argv ...string) (string, error) {
-	log := name + ".log"
+// capture also returns stdout for commands whose output we inspect.
+func (v *verification) capture(log string, argv ...string) (string, error) {
 	if err := v.execute(log, argv...); err != nil {
 		return "", err
 	}

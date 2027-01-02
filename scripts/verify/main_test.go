@@ -88,7 +88,12 @@ func TestCheckFailures(t *testing.T) {
 
 func TestRejectFlagsBeforeVerification(t *testing.T) {
 	t.Chdir(t.TempDir())
-	for _, args := range []string{"-static -race", "-unknown", "-static extra", "-native -race", "-native -static", "-native-ci", "-native -runner local", "-native -target=", "-native -native-ci -target linux/amd64", "-native -target linux/amd64 -runner ubuntu-24.04"} {
+	for _, args := range []string{
+		"-static -race", "-unknown", "-static extra", "-native -race", "-native -static",
+		"-native-ci", "-native -runner local", "-native -target=", "-native -native-ci -target linux/amd64",
+		"-native -target linux/amd64 -runner ubuntu-24.04",
+		"-native-ci=false", "-static -native-ci=false", "-race -native-ci=false", "-native -native-ci=false",
+	} {
 		if err := run(strings.Fields(args), io.Discard); err == nil {
 			t.Errorf("accepted %s", args)
 		}

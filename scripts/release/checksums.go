@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"debug/buildinfo"
@@ -18,11 +19,12 @@ import (
 )
 
 func checksumsFor(dir, version string) error {
-	byName := make(map[string]string)
+	byName := make(map[string]releaseTarget)
 	var names []string
 	for _, target := range replay.Targets {
-		name := archiveName(target, version)
-		byName[name] = target
+		platform := describeTarget(target)
+		name := platform.archiveName(version)
+		byName[name] = platform
 		names = append(names, name)
 	}
 	slices.Sort(names)
@@ -32,14 +34,14 @@ func checksumsFor(dir, version string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() || byName[entry.Name()] == "" {
+		if _, ok := byName[entry.Name()]; !entry.Type().IsRegular() || !ok {
 			return fmt.Errorf("unexpected release entry %s", entry.Name())
 		}
 	}
 	var manifest strings.Builder
 	for _, name := range names {
 		path := filepath.Join(dir, name)
-		if err := validate(path, byName[name], version); err != nil {
+		if err := byName[name].validate(path, version); err != nil {
 			return fmt.Errorf("validate %s: %w", name, err)
 		}
 		f, err := os.Open(path)
@@ -69,8 +71,8 @@ func checksumsFor(dir, version string) error {
 
 // Never execute downloaded or cross-compiled binaries. Check the single
 // root entry, archive integrity and embedded build target before publication.
-func validate(path, target, version string) error {
-	if strings.HasSuffix(path, ".zip") {
+func (t releaseTarget) validate(path, version string) error {
+	if t.extension == ".zip" {
 		z, err := zip.OpenReader(path)
 		if err != nil {
 			return err
@@ -79,14 +81,14 @@ func validate(path, target, version string) error {
 		if z.Comment != version {
 			return fmt.Errorf("archive version mismatch: want %s", version)
 		}
-		if len(z.File) != 1 || z.File[0].Name != "copilotd.exe" || !z.File[0].Mode().IsRegular() {
-			return errors.New("expected only copilotd.exe")
+		if len(z.File) != 1 || z.File[0].Name != t.executable || !z.File[0].Mode().IsRegular() {
+			return fmt.Errorf("expected only %s", t.executable)
 		}
 		f, err := z.File[0].Open()
 		if err != nil {
 			return err
 		}
-		return errors.Join(checkBinary(target, f), f.Close())
+		return errors.Join(t.checkBinary(f), f.Close())
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -106,14 +108,14 @@ func validate(path, target, version string) error {
 	if err != nil {
 		return err
 	}
-	if h.Name != "copilotd" || h.Typeflag != tar.TypeReg || h.Mode&0111 == 0 {
-		return errors.New("expected executable copilotd")
+	if h.Name != t.executable || h.Typeflag != tar.TypeReg || h.Mode&0111 == 0 {
+		return fmt.Errorf("expected executable %s", t.executable)
 	}
-	if err := checkBinary(target, tr); err != nil {
+	if err := t.checkBinary(tr); err != nil {
 		return err
 	}
 	if _, err := tr.Next(); err != io.EOF {
-		return fmt.Errorf("expected end of tar after copilotd, got %v", err)
+		return fmt.Errorf("expected end of tar after %s, got %v", t.executable, err)
 	}
 	// Read through the gzip trailer to verify the CRC.
 	if n, err := io.Copy(io.Discard, gz); err != nil || n != 0 {
@@ -122,17 +124,12 @@ func validate(path, target, version string) error {
 	return nil
 }
 
-func checkBinary(target string, r io.Reader) error {
-	f, err := os.CreateTemp("", "copilotd-")
+func (t releaseTarget) checkBinary(r io.Reader) error {
+	data, err := io.ReadAll(r)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	if _, err := io.Copy(f, r); err != nil {
-		return err
-	}
-	info, err := buildinfo.Read(f)
+	info, err := buildinfo.Read(bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -140,7 +137,7 @@ func checkBinary(target string, r io.Reader) error {
 	for _, s := range info.Settings {
 		values[s.Key] = s.Value
 	}
-	if info.Path != "github.com/ningw42/copilotd/cmd/copilotd" || values["CGO_ENABLED"] != "0" || values["-trimpath"] != "true" || values["GOOS"]+"/"+values["GOARCH"] != target {
+	if info.Path != "github.com/ningw42/copilotd/cmd/copilotd" || values["CGO_ENABLED"] != "0" || values["-trimpath"] != "true" || values["GOOS"] != t.goos || values["GOARCH"] != t.arch {
 		return errors.New("executable metadata does not match release target")
 	}
 	return nil

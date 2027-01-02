@@ -56,12 +56,12 @@ func run(args []string, stderr io.Writer) error {
 	} else {
 		hostedOption := false
 		flags.Visit(func(f *flag.Flag) {
-			if f.Name == "target" || f.Name == "runner" {
+			if f.Name == "native-ci" || f.Name == "target" || f.Name == "runner" {
 				hostedOption = true
 			}
 		})
 		if hostedOption {
-			return errors.New("-target and -runner require -native -native-ci")
+			return errors.New("hosted options require -native -native-ci -target and -runner together")
 		}
 		*target, *runner = replay.Host, "local"
 	}
@@ -135,7 +135,7 @@ func (v *verification) static() error {
 			args = append(args, "./"+name)
 		}
 	}
-	out, err := v.run("format", args...)
+	out, err := v.capture("format.log", args...)
 	if err != nil {
 		return err
 	}

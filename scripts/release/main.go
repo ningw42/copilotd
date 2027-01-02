@@ -91,17 +91,18 @@ func run(args []string) error {
 		if err := os.MkdirAll(output, 0700); err != nil {
 			return err
 		}
-		name := archiveName(target, *version)
+		platform := describeTarget(target)
+		name := platform.archiveName(*version)
 		if err := remove(filepath.Join(output, name)); err != nil {
 			return err
 		}
-		if err := build(stage, target, *version, source); err != nil {
+		if err := platform.build(stage, *version, source); err != nil {
 			return err
 		}
 		return os.Rename(filepath.Join(stage, name), filepath.Join(output, name))
 	}
 	for _, item := range replay.Targets {
-		if err := build(stage, item, *version, source); err != nil {
+		if err := describeTarget(item).build(stage, *version, source); err != nil {
 			return err
 		}
 	}
@@ -121,25 +122,30 @@ func remove(path string) error {
 	return nil
 }
 
-func archiveName(target, version string) string {
-	ext := ".tar.gz"
-	if strings.HasPrefix(target, "windows/") {
-		ext = ".zip"
-	}
-	return "copilotd_" + version + "_" + strings.ReplaceAll(target, "/", "_") + ext
+type releaseTarget struct {
+	goos, arch            string
+	executable, extension string
 }
 
-func build(dir, target, version string, source replay.Source) error {
+func describeTarget(target string) releaseTarget {
 	goos, arch, _ := strings.Cut(target, "/")
-	name := "copilotd"
 	if goos == "windows" {
-		name += ".exe"
+		return releaseTarget{goos, arch, "copilotd.exe", ".zip"}
 	}
-	binary := filepath.Join(dir, name)
+	return releaseTarget{goos, arch, "copilotd", ".tar.gz"}
+}
+
+func (t releaseTarget) archiveName(version string) string {
+	return "copilotd_" + version + "_" + t.goos + "_" + t.arch + t.extension
+}
+
+func (t releaseTarget) build(dir, version string, source replay.Source) error {
+	target := t.goos + "/" + t.arch
+	binary := filepath.Join(dir, t.executable)
 	const inject = " -X github.com/ningw42/copilotd/internal/build."
 	flags := "-s -w" + inject + "Version=" + version + inject + "Commit=" + source.Commit[:7] + inject + "Date=" + source.Date
 	cmd := exec.Command("go", "build", "-trimpath", "-ldflags", flags, "-o", binary, "./cmd/copilotd")
-	cmd.Env = append(os.Environ(), "GOFLAGS= ", "GOOS="+goos, "GOARCH="+arch, "CGO_ENABLED=0")
+	cmd.Env = append(os.Environ(), "GOFLAGS= ", "GOOS="+t.goos, "GOARCH="+t.arch, "CGO_ENABLED=0")
 	cmd.Stderr, cmd.Stdout = os.Stderr, os.Stdout
 	fmt.Println("Building", target)
 	if err := cmd.Run(); err != nil {
@@ -149,12 +155,12 @@ func build(dir, target, version string, source replay.Source) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(dir, archiveName(target, version))
+	path := filepath.Join(dir, t.archiveName(version))
 	archive, err := os.Create(path)
 	if err != nil {
 		return errors.Join(err, file.Close())
 	}
-	if err := errors.Join(pack(archive, file, name, version), archive.Close(), file.Close(), os.Remove(binary)); err != nil {
+	if err := errors.Join(t.pack(archive, file, version), archive.Close(), file.Close(), os.Remove(binary)); err != nil {
 		return fmt.Errorf("archive %s: %w", target, err)
 	}
 	return nil
@@ -162,13 +168,13 @@ func build(dir, target, version string, source replay.Source) error {
 
 // A standard archive comment distinguishes a renamed stale release without
 // adding another member or executing the cross-compiled binary.
-func pack(dst io.Writer, src *os.File, name, version string) error {
-	if name == "copilotd.exe" {
+func (t releaseTarget) pack(dst io.Writer, src *os.File, version string) error {
+	if t.extension == ".zip" {
 		z := zip.NewWriter(dst)
 		if err := z.SetComment(version); err != nil {
 			return err
 		}
-		entry, err := z.Create(name)
+		entry, err := z.Create(t.executable)
 		if err == nil {
 			_, err = io.Copy(entry, src)
 		}
@@ -181,7 +187,7 @@ func pack(dst io.Writer, src *os.File, name, version string) error {
 	gz := gzip.NewWriter(dst)
 	gz.Comment = version
 	tr := tar.NewWriter(gz)
-	err = tr.WriteHeader(&tar.Header{Name: name, Mode: 0755, Size: stat.Size()})
+	err = tr.WriteHeader(&tar.Header{Name: t.executable, Mode: 0755, Size: stat.Size()})
 	if err == nil {
 		_, err = io.Copy(tr, src)
 	}
