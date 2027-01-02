@@ -1,12 +1,11 @@
-# Forward Responses WebSocket messages, not SSE events
+# Forward Responses WebSocket Messages, not SSE events
 
-A connection can carry multiple turns in both directions. Keep the transport
-independent of HTTP streaming and preserve each message's kind, boundaries and
-order without re-encoding its payload. The OpenAI Catalog requires HTTP
-`/responses` support; WebSocket support alone does not qualify a model.
+A session can contain multiple Turns. Forward Messages in both directions,
+preserving their kind, boundaries and order without re-encoding payloads. Keep
+this Transport independent of HTTP streaming.
 
-[ADR-0021](0021-protocol-specific-shim-contracts.md) supersedes the former
-directional transforms, not the transport. Forward Messages one for one.
+Forward Messages one for one under
+[protocol-specific Shim bindings](0021-protocol-specific-shim-contracts.md).
 Only a client Text `response.create` permits a model substitution. Server
 Text and Binary Messages allow usage observation only. Neither direction
 may hold, drop, split or coalesce Messages.

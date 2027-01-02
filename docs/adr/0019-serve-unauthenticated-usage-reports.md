@@ -8,9 +8,14 @@ at the network boundary.
 
 Report the configured database, not the lifetime of this process. Use bounded,
 consistent read-only access without forcing a flush or changing readiness.
-The daemon owns aggregation; the CLI supplies the user's named timezone.
-Ambiguous detection requires an explicit choice, never a silent UTC or daemon
-fallback. Disabled reporting is not empty history.
+Bound admission, history scans, retained identities, encoding and delivery.
+Shed excess report demand rather than queueing it. The CLI issues one request
+without redirects or transparent replay: retries can multiply expensive daemon
+work. Validate the complete report and its coverage before presenting it,
+without reconstructing the daemon's calendar, subtotals or pricing. See
+[ADR-0025](0025-cli-named-timezones-and-daemon-calendar-membership.md) for CLI
+timezone selection and daemon-owned calendar membership. Disabled reporting is
+not empty history.
 
 Serve [unified reports](0024-account-by-protocol-report-by-model.md) only at
 `GET`/`HEAD /usage/v2/report`, independently of readiness. Keep request and

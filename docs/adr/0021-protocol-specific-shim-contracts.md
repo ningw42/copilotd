@@ -20,7 +20,7 @@ aliases: a new capability must not silently extend another binding.
 | Count Tokens HTTP | Request | — | — |
 | Responses HTTP | Request | After substitution | Buffered, SSE |
 | Responses WebSocket | Client Text `response.create` | — | Server Text or Binary Message |
-| Chat Completions HTTP | Request | After substitution | Buffered, SSE (read-only) |
+| Chat Completions HTTP | Request | After substitution *(pending)* | Buffered, SSE (read-only, *pending*) |
 | Interactions HTTP | Request without top-level `agent` | — | — |
 
 Pass decoded model strings and owned, protocol-specific completion evidence,
@@ -53,8 +53,21 @@ capability.
 - Apply rewrites in registration order before observing the upstream-bound
   HTTP model. Observe completions in reverse order before downstream writes.
   Only an active buffered observer needs bounded inference response buffering,
-  and only for identity encoding. [SSE framing](0002-frame-aware-payload-opaque-sse-engine.md),
-  [terminal handling](0003-synthesized-stream-terminals-off-band-origin.md),
-  [passthrough and panic containment](0014-infallible-post-commit-shim-hooks.md)
-  and [per-registration monitoring](0016-observe-shim-hook-overruns-without-controlling-execution.md)
+  and only for identity encoding.
+- **Infallibility and panic containment**: An unrecognized event or Message is
+  not a transport failure. HTTP could render a rejection before commit, but
+  neither feature needs that power; request checks remain with the Forwarder.
+  After commit, HTTP cannot replace the response, and failing a WebSocket would
+  destroy unrelated Turns. Make every hook infallible and decline uncertain
+  input by passthrough. A hook panic is a bug. Before HTTP commit, ordinary
+  server recovery applies. After commit, contain hook panics at the pump
+  without exposing panic details. Before a written SSE terminal, attempt a
+  native failure and record `shim_error` if delivery succeeds; client
+  cancellation or a failed write takes precedence. After a written terminal,
+  warn and count the suppressed panic without synthesizing another terminal. On
+  WebSocket, close both peers with `1011` and record an error unless shutdown
+  already won.
+- [SSE framing](0002-frame-aware-payload-opaque-sse-engine.md),
+  [terminal handling](0003-synthesized-stream-terminals-off-band-origin.md) and
+  [per-registration monitoring](0016-observe-shim-hook-overruns-without-controlling-execution.md)
   remain transport and framework obligations.

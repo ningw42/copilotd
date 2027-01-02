@@ -1,5 +1,9 @@
 # Preserve complete Codex model entries
 
+Keep the provider-shaped Catalog as the default on `/openai/v1/models`.
+Select the Codex catalog only when enabled and the request contains the
+`client_version` query key.
+
 Codex replaces a model entry wholesale by slug. A partial patch can silently
 erase instructions or change behavior. Enabling this Catalog opts into all
 metadata from the [accepted release](0009-refresh-codex-models-from-latest-release-in-memory.md),

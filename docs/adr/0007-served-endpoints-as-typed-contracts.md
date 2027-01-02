@@ -6,6 +6,7 @@ clients, auth, logging and rendering so consumers share facts without sharing
 implementation.
 
 A fact belongs on the Surface if uniform across its dialect, otherwise on the
-Endpoint. Use distinct types to exclude invalid combinations. A new kind
-requires a decision explaining why existing kinds cannot express its facts;
-a new operation or rendering variant does not.
+Endpoint. Expose only inbound facts on the shared `Endpoint` interface; keep
+upstream facts on opaque concrete contract kinds to exclude invalid
+combinations. A new kind requires a decision explaining why existing kinds
+cannot express its facts; a new operation or rendering variant does not.

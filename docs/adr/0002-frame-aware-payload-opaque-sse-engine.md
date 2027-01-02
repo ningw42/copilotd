@@ -2,7 +2,8 @@
 
 The Endpoint's streaming policy and the upstream response determine whether
 SSE applies. Neither the request's `stream` flag nor a content type alone is
-sufficient: an error may be JSON, and raw passthrough must stay opaque.
+sufficient: an error may be JSON. Reject non-identity encoding before
+committing an eligible SSE response. Raw passthrough stays opaque.
 
 Parse just enough framing to recognize terminals and insert idle comments
 between events. Forward original bytes so new event types and unknown fields
