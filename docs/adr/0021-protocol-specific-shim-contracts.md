@@ -1,6 +1,6 @@
 # Bind Shims to protocol-specific capabilities
 
-**Accepted and implemented** ([Phase 1](https://github.com/ningw42/copilotd/issues/323)).
+**Accepted** ([Phase 1](https://github.com/ningw42/copilotd/issues/323) implemented; Chat Completions usage metering accepted, implementation pending).
 
 [PR #322](https://github.com/ningw42/copilotd/pull/322) retired the item-ID
 stabilizer ([historical ADR-0011](https://github.com/ningw42/copilotd/blob/bae9f7b90fbe33efcd8266a4633e5607e7f2ee9b/docs/adr/0011-responses-item-id-stabilization-policy.md))
@@ -20,7 +20,7 @@ aliases: a new capability must not silently extend another binding.
 | Count Tokens HTTP | Request | — | — |
 | Responses HTTP | Request | After substitution | Buffered, SSE |
 | Responses WebSocket | Client Text `response.create` | — | Server Text or Binary Message |
-| Chat Completions HTTP | Request | — | — |
+| Chat Completions HTTP | Request | After substitution | Buffered, SSE (read-only) |
 | Interactions HTTP | Request without top-level `agent` | — | — |
 
 Pass decoded model strings and owned, protocol-specific completion evidence,
@@ -46,7 +46,10 @@ capability.
   They neither import features nor decide policy. Skip decoding for absent
   hooks. Otherwise **share decoders, not decoded data**: each invocation reads
   the current bytes afresh. Repeated scans avoid stale evidence and shared
-  mutable state. Each Messages observer keeps its own stream accumulator.
+  mutable state. Each multi-frame streaming observer (Messages, Chat
+  Completions) keeps its own stream accumulator. Chat Completions SSE
+  observation never mutates requests to inject `stream_options.include_usage`;
+  streams without upstream usage decline by passthrough.
 - Apply rewrites in registration order before observing the upstream-bound
   HTTP model. Observe completions in reverse order before downstream writes.
   Only an active buffered observer needs bounded inference response buffering,
