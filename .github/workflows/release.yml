@@ -64,8 +64,13 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           pattern: dist-*
-          path: .scratch/release
-          merge-multiple: true
+          path: .scratch/downloads
+      # Do not let a merged download silently overwrite duplicate basenames.
+      - name: Stage downloaded artifacts without collisions
+        run: |
+          shopt -s dotglob failglob
+          mkdir .scratch/release
+          ln .scratch/downloads/*/* .scratch/release/
       - name: Validate archives and generate checksums
         run: go run ./scripts/release -checksums -version "$GITHUB_REF_NAME"
       - name: Publish release

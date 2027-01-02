@@ -154,15 +154,20 @@ func build(dir, target, version string, source replay.Source) error {
 	if err != nil {
 		return errors.Join(err, file.Close())
 	}
-	if err := errors.Join(pack(archive, file, name), archive.Close(), file.Close(), os.Remove(binary)); err != nil {
+	if err := errors.Join(pack(archive, file, name, version), archive.Close(), file.Close(), os.Remove(binary)); err != nil {
 		return fmt.Errorf("archive %s: %w", target, err)
 	}
 	return nil
 }
 
-func pack(dst io.Writer, src *os.File, name string) error {
+// A standard archive comment distinguishes a renamed stale release without
+// adding another member or executing the cross-compiled binary.
+func pack(dst io.Writer, src *os.File, name, version string) error {
 	if name == "copilotd.exe" {
 		z := zip.NewWriter(dst)
+		if err := z.SetComment(version); err != nil {
+			return err
+		}
 		entry, err := z.Create(name)
 		if err == nil {
 			_, err = io.Copy(entry, src)
@@ -174,6 +179,7 @@ func pack(dst io.Writer, src *os.File, name string) error {
 		return err
 	}
 	gz := gzip.NewWriter(dst)
+	gz.Comment = version
 	tr := tar.NewWriter(gz)
 	err = tr.WriteHeader(&tar.Header{Name: name, Mode: 0755, Size: stat.Size()})
 	if err == nil {

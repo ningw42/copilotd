@@ -39,7 +39,7 @@ func checksumsFor(dir, version string) error {
 	var manifest strings.Builder
 	for _, name := range names {
 		path := filepath.Join(dir, name)
-		if err := validate(path, byName[name]); err != nil {
+		if err := validate(path, byName[name], version); err != nil {
 			return fmt.Errorf("validate %s: %w", name, err)
 		}
 		f, err := os.Open(path)
@@ -69,13 +69,16 @@ func checksumsFor(dir, version string) error {
 
 // Never execute downloaded or cross-compiled binaries. Check the single
 // root entry, archive integrity and embedded build target before publication.
-func validate(path, target string) error {
+func validate(path, target, version string) error {
 	if strings.HasSuffix(path, ".zip") {
 		z, err := zip.OpenReader(path)
 		if err != nil {
 			return err
 		}
 		defer z.Close()
+		if z.Comment != version {
+			return fmt.Errorf("archive version mismatch: want %s", version)
+		}
 		if len(z.File) != 1 || z.File[0].Name != "copilotd.exe" || !z.File[0].Mode().IsRegular() {
 			return errors.New("expected only copilotd.exe")
 		}
@@ -95,6 +98,9 @@ func validate(path, target string) error {
 		return err
 	}
 	defer gz.Close()
+	if gz.Comment != version {
+		return fmt.Errorf("archive version mismatch: want %s", version)
+	}
 	tr := tar.NewReader(gz)
 	h, err := tr.Next()
 	if err != nil {
@@ -134,7 +140,7 @@ func checkBinary(target string, r io.Reader) error {
 	for _, s := range info.Settings {
 		values[s.Key] = s.Value
 	}
-	if values["CGO_ENABLED"] != "0" || values["-trimpath"] != "true" || values["GOOS"]+"/"+values["GOARCH"] != target {
+	if info.Path != "github.com/ningw42/copilotd/cmd/copilotd" || values["CGO_ENABLED"] != "0" || values["-trimpath"] != "true" || values["GOOS"]+"/"+values["GOARCH"] != target {
 		return errors.New("executable metadata does not match release target")
 	}
 	return nil

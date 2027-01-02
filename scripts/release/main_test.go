@@ -160,3 +160,22 @@ func TestRehearsalAndManifestOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestRejectsRenamedStaleRelease(t *testing.T) {
+	releaseFixture(t)
+	if err := run([]string{"-all", "-version", "v1"}); err != nil {
+		t.Fatal(err)
+	}
+	names, err := filepath.Glob(output + "/copilotd_v1_*")
+	if err != nil || len(names) != 4 {
+		t.Fatalf("archives: %v %v", names, err)
+	}
+	for _, name := range names {
+		if err := os.Rename(name, strings.Replace(name, "_v1_", "_v2_", 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run([]string{"-checksums", "-version", "v2"}); err == nil || !strings.Contains(err.Error(), "version") {
+		t.Fatalf("renamed release: %v", err)
+	}
+}
