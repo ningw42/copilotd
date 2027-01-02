@@ -3,8 +3,13 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ningw42/copilotd/scripts/internal/testrepo"
 )
 
 type fakeWindowsTimezoneHost struct {
@@ -147,5 +152,53 @@ func TestWindowsTimezoneVerificationInventory(t *testing.T) {
 	}
 	if strings.Join(got, ";") != want {
 		t.Fatalf("controlled Windows timezone cases = %s, want %s", strings.Join(got, ";"), want)
+	}
+}
+
+func TestWindowsCheckoutBytes(t *testing.T) {
+	testrepo.Checkout(t)
+	// A fresh checkout honors the protected attributes even with autocrlf on.
+	write(t, ".gitattributes", "* -text\n")
+	for _, path := range protectedPaths {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		write(t, path, "payload\n")
+	}
+	for _, args := range [][]string{{"config", "core.autocrlf", "true"}, {"add", "."}, {"-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", "commit", "-m", "payloads"}, {"checkout-index", "-f", "-a"}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	v := verification{dir: t.TempDir(), env: os.Environ(), stderr: os.Stderr}
+	if err := v.checkoutBytes(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.checkoutBytes(true); err == nil || !strings.Contains(err.Error(), "core.autocrlf=false") {
+		t.Fatalf("hosted check: %v", err)
+	}
+	write(t, protectedPaths[0], "payload\r\n")
+	if err := v.checkoutBytes(false); err == nil || !strings.Contains(err.Error(), protectedPaths[0]) {
+		t.Fatalf("converted payload: %v", err)
+	}
+}
+
+func TestNativeAccountingRejectsMissingTestAndUnexpectedSkip(t *testing.T) {
+	v := verification{dir: t.TempDir()}
+	write(t, filepath.Join(v.dir, "events"), "{\"Action\":\"skip\",\"Package\":\"internal/usage\",\"Test\":\"TestUnexpected\"}\n")
+	err := v.account("events", []string{"cmd/copilotd:TestUsageNativeRuntime"})
+	if err == nil || !strings.Contains(err.Error(), "unexpected mandatory-scope skip") || !strings.Contains(err.Error(), "required cmd/copilotd:TestUsageNativeRuntime") {
+		t.Fatalf("accounting: %v", err)
+	}
+}
+
+func TestWindowsRestorationReportsBothTestAndCleanupFailure(t *testing.T) {
+	testFailure := errors.New("controlled case failed")
+	restoreFailure := errors.New("restore home location failed")
+	original := windowsHostTimezoneState{Timezone: "Tokyo Standard Time", HomeGeoID: 122}
+	host := &fakeWindowsTimezoneHost{current: original, homeErrors: map[string]error{"restore": restoreFailure}}
+	err := runControlledWindowsTimezoneCases(host, controlledWindowsTimezoneCases(), func(controlledWindowsTimezoneCase) error { return testFailure })
+	if !errors.Is(err, testFailure) || !errors.Is(err, restoreFailure) || host.current.Timezone != original.Timezone || !strings.Contains(err.Error(), "mismatch") {
+		t.Fatalf("test and restoration: %v, state: %+v", err, host.current)
 	}
 }

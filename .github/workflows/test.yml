@@ -32,28 +32,20 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Build
-        run: go build ./...
-      - name: Test
+      - name: Check formatting, vet and build
+        run: go run ./scripts/verify -static
+      - name: Test with race detector
         env:
           CGO_ENABLED: '1'
-        run: |
-          set -o pipefail
-          mkdir -p .scratch/race-evidence
-          git rev-parse HEAD > .scratch/race-evidence/source-sha.txt
-          go version > .scratch/race-evidence/go-version.txt
-          go env -json GOHOSTOS GOHOSTARCH GOOS GOARCH CGO_ENABLED > .scratch/race-evidence/go-environment.json
-          set +e
-          go test -race -json ./... -count=1 | tee .scratch/race-evidence/tests.json
-          status=$?
-          printf 'go test -race -json ./... -count=1\nexit=%s\n' "$status" > .scratch/race-evidence/command-status.txt
-          exit "$status"
-      - name: Retain failed Linux full-race evidence
+        run: go run ./scripts/verify -race
+      - name: Retain failed Linux verification evidence
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: usage-linux-full-race-${{ github.run_attempt }}
-          path: .scratch/race-evidence/
+          path: |
+            .scratch/verify/
+            .scratch/race-evidence/
           include-hidden-files: true
           retention-days: 90
 
@@ -70,6 +62,7 @@ jobs:
           - { runner: windows-11-arm, goos: windows, goarch: arm64, setup_arch: arm64 }
     env:
       CGO_ENABLED: '0'
+      COPILOTD_RUNNER_LABEL: ${{ matrix.runner }}
       COPILOTD_WORKFLOW_SHA: ${{ github.workflow_sha }}
       COPILOTD_WORKFLOW_REF: ${{ github.workflow_ref }}
     steps:
@@ -78,7 +71,18 @@ jobs:
       - name: Preserve Git blob bytes on Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: git config --global core.autocrlf false
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'windows-checkout.log'
+          'Preparing hosted Windows checkout' > $log
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted Windows only' }
+          $old = git config --global --default unset --get core.autocrlf
+          if ($LASTEXITCODE) { throw 'Cannot snapshot core.autocrlf' }
+          "original core.autocrlf=$old" >> $log
+          git config --global core.autocrlf false
+          $status = $LASTEXITCODE
+          if ($status -eq 0) { "original_autocrlf=$old" >> $env:GITHUB_ENV }
+          "setup exit=$status" >> $log
+          exit $status
       - name: Checkout
         uses: actions/checkout@v7
       - name: Set up native Go
@@ -95,19 +99,45 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          status="$(git status --short)"
+          test -z "$status"
           mkdir -p .scratch/native-usage
           if test -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
             sysctl -n kernel.apparmor_restrict_unprivileged_userns > .scratch/native-usage/userns-original
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 | tee .scratch/native-usage/userns-setup.log
           fi
       - name: Execute native release-shaped acceptance and SQLite tests
-        run: go run ./scripts/verify-usage -target ${{ matrix.goos }}/${{ matrix.goarch }} -runner ${{ matrix.runner }} -native-ci
+        run: go run ./scripts/verify -native -native-ci -target ${{ matrix.goos }}/${{ matrix.goarch }} -runner ${{ matrix.runner }}
+      - name: Restore hosted Windows checkout configuration
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $restore = 'No snapshot; setup did not run'
+          $status = 0
+          if ($env:original_autocrlf) {
+            if ($env:original_autocrlf -eq 'unset') {
+              git config --global --unset core.autocrlf
+            } else {
+              git config --global core.autocrlf $env:original_autocrlf
+            }
+            $status = $LASTEXITCODE
+            $restore = "restore exit=$status"
+          }
+          New-Item -Force -ItemType Directory .scratch/native-usage | Out-Null
+          $log = '.scratch/native-usage/windows-checkout.log'
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'windows-checkout.log') $log
+          $restore >> $log
+          exit $status
       - name: Restore Linux namespace policy
         if: always() && runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          if test -f .scratch/native-usage/userns-original; then
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          if test -s .scratch/native-usage/userns-original; then
             original="$(< .scratch/native-usage/userns-original)"
             sudo sysctl -w "kernel.apparmor_restrict_unprivileged_userns=$original" | tee .scratch/native-usage/userns-restored.log
           fi

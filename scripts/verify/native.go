@@ -1,5 +1,3 @@
-// Command verify-usage retains native Usage release evidence. It is verification
-// tooling, not a copilotd runtime dependency. Run from the repository root.
 package main
 
 import (
@@ -9,59 +7,24 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ningw42/copilotd/scripts/internal/replay"
 )
 
-type commandResult struct {
-	Argv    []string `json:"argv"`
-	Exit    int      `json:"exit"`
-	Elapsed string   `json:"elapsed"`
-	Output  string   `json:"output_file"`
-	Error   string   `json:"error,omitempty"`
-}
-
-type verification struct {
-	dir      string
-	env      []string
-	commands []commandResult
-}
-
-func main() {
-	target := flag.String("target", "", "required native GOOS/GOARCH")
-	runner := flag.String("runner", "local", "actual runner label")
-	ci := flag.Bool("native-ci", false, "assert hosted-runner identity and exercise controlled disposable-VM system timezone")
-	flag.Parse()
-	dir, err := filepath.Abs(filepath.Join(".scratch", "native-usage"))
-	if err == nil {
-		err = os.MkdirAll(dir, 0700)
-	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	v := &verification{dir: dir, env: append(os.Environ(), "CGO_ENABLED=0")}
-	err = v.verify(*target, *runner, *ci)
-	status := map[string]any{"target": *target, "runner": *runner, "passed": err == nil, "error": fmt.Sprint(err), "native_ci": *ci}
-	writeErr := v.json("result.json", status)
-	fmt.Printf("Usage verification: %v; evidence: %s\n", status, dir)
-	if err != nil || writeErr != nil {
-		fmt.Fprintln(os.Stderr, errors.Join(err, writeErr))
-		os.Exit(1)
-	}
-}
-
-func (v *verification) verify(target, runner string, ci bool) error {
-	actual := runtime.GOOS + "/" + runtime.GOARCH
+func (v *verification) native(target, runner string, ci bool) error {
+	v.env = append(v.env, "CGO_ENABLED=0")
+	const actual = replay.Host
 	goPath, pathErr := exec.LookPath("go")
 	metadata := map[string]any{"requested_target": target, "runner_label": runner, "verification_process": actual, "runtime_version": runtime.Version(), "started_utc": time.Now().UTC(), "go_executable": goPath, "go_path_error": fmt.Sprint(pathErr)}
 	// Deliberately selected public metadata only: never dump the environment.
@@ -73,34 +36,37 @@ func (v *verification) verify(target, runner string, ci bool) error {
 		return err
 	}
 	if target != actual {
-		return fmt.Errorf("verification process %s, not requested native %s", actual, target)
+		return fmt.Errorf("hosted-only: verification process %s, not requested native %s", actual, target)
+	}
+	if ci && (os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted") {
+		return errors.New("hosted-only: -native-ci is restricted to disposable GitHub Actions VMs")
+	}
+	if !slices.Contains(replay.Targets, target) {
+		return fmt.Errorf("unsupported native target: %s", target)
 	}
 	if ci {
-		if os.Getenv("GITHUB_ACTIONS") != "true" {
-			return errors.New("--native-ci is restricted to disposable GitHub Actions VMs")
-		}
 		osName := map[string]string{"linux": "Linux", "darwin": "macOS", "windows": "Windows"}[runtime.GOOS]
 		arch := map[string]string{"amd64": "X64", "arm64": "ARM64"}[runtime.GOARCH]
-		if os.Getenv("RUNNER_OS") != osName || os.Getenv("RUNNER_ARCH") != arch {
-			return errors.New("runner OS/architecture mismatch")
+		if runner != os.Getenv("COPILOTD_RUNNER_LABEL") || os.Getenv("RUNNER_OS") != osName || os.Getenv("RUNNER_ARCH") != arch {
+			return errors.New("hosted-only: runner label or OS/architecture mismatch")
 		}
 	}
-	source, err := v.run("source", "git", "rev-parse", "HEAD")
+	source, err := v.capture("source.log", "git", "rev-parse", "HEAD")
 	if err != nil {
 		return err
 	}
-	status, err := v.run("source-status", "git", "status", "--short")
+	status, err := v.capture("source-status.log", "git", "status", "--short")
 	if err != nil {
 		return err
 	}
 	if ci && (strings.TrimSpace(source) != os.Getenv("GITHUB_SHA") || strings.TrimSpace(status) != "") {
-		return errors.New("checked-out source is not the clean workflow source SHA")
+		return errors.New("hosted-only: checked-out source is not the clean workflow source SHA")
 	}
-	if err := v.checkoutBytes(); err != nil {
+	if err := v.checkoutBytes(ci && runtime.GOOS == "windows"); err != nil {
 		return err
 	}
 	if runtime.GOOS == "windows" {
-		out, err := v.run("native-os", "pwsh", "-NoProfile", "-Command", "[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant(); [System.Runtime.InteropServices.RuntimeInformation]::OSDescription")
+		out, err := v.capture("native-os.log", "pwsh", "-NoProfile", "-Command", "[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant(); [System.Runtime.InteropServices.RuntimeInformation]::OSDescription")
 		want := map[string]string{"amd64": "x64", "arm64": "arm64"}[runtime.GOARCH]
 		if err != nil {
 			return err
@@ -109,7 +75,7 @@ func (v *verification) verify(target, runner string, ci bool) error {
 			return fmt.Errorf("native Windows architecture mismatch: %q", out)
 		}
 	} else {
-		out, err := v.run("native-architecture", "uname", "-m")
+		out, err := v.capture("native-architecture.log", "uname", "-m")
 		if err != nil {
 			return err
 		}
@@ -117,7 +83,7 @@ func (v *verification) verify(target, runner string, ci bool) error {
 		if strings.TrimSpace(out) != want {
 			return fmt.Errorf("native architecture mismatch: %q", out)
 		}
-		if _, err := v.run("native-os", "uname", "-a"); err != nil {
+		if err := v.execute("native-os.log", "uname", "-a"); err != nil {
 			return err
 		}
 		if runtime.GOOS == "linux" {
@@ -130,16 +96,16 @@ func (v *verification) verify(target, runner string, ci bool) error {
 			}
 		}
 		if runtime.GOOS == "darwin" {
-			if _, err := v.run("macos-version", "sw_vers"); err != nil {
+			if err := v.execute("macos-version.log", "sw_vers"); err != nil {
 				return err
 			}
-			out, err := v.run("native-apple-silicon", "sysctl", "-n", "hw.optional.arm64")
+			out, err := v.capture("native-apple-silicon.log", "sysctl", "-n", "hw.optional.arm64")
 			if err != nil || strings.TrimSpace(out) != "1" {
 				return fmt.Errorf("Apple Silicon preflight: %v %q", err, out)
 			}
 		}
 	}
-	out, err := v.run("go-environment", "go", "env", "-json", "GOHOSTOS", "GOHOSTARCH", "GOOS", "GOARCH", "GOVERSION", "CGO_ENABLED", "GOROOT", "GOTOOLCHAIN")
+	out, err := v.capture("go-environment.log", "go", "env", "-json", "GOHOSTOS", "GOHOSTARCH", "GOOS", "GOARCH", "GOVERSION", "CGO_ENABLED", "GOROOT", "GOTOOLCHAIN")
 	if err != nil {
 		return err
 	}
@@ -150,17 +116,17 @@ func (v *verification) verify(target, runner string, ci bool) error {
 	if goenv["GOHOSTOS"]+"/"+goenv["GOHOSTARCH"] != target || goenv["GOOS"]+"/"+goenv["GOARCH"] != target || goenv["CGO_ENABLED"] != "0" {
 		return errors.New("Go host/target/CGO mismatch; do not mask this by setting GOOS/GOARCH")
 	}
-	if _, err := v.run("go-version", "go", "version"); err != nil {
+	if err := v.execute("go-version.log", "go", "version"); err != nil {
 		return err
 	}
-	if _, err := v.run("selected-modules", "go", "list", "-m", "all"); err != nil {
+	if err := v.execute("selected-modules.log", "go", "list", "-m", "all"); err != nil {
 		return err
 	}
 	binary := filepath.Join(v.dir, "copilotd")
 	if runtime.GOOS == "windows" {
 		binary += ".exe"
 	}
-	if _, err := v.run("build", "go", "build", "-trimpath", "-o", binary, "./cmd/copilotd"); err != nil {
+	if err := v.execute("build.log", "go", "build", "-trimpath", "-o", binary, "./cmd/copilotd"); err != nil {
 		return err
 	}
 	file, err := os.Open(binary)
@@ -176,7 +142,7 @@ func (v *verification) verify(target, runner string, ci bool) error {
 	if err := v.json("executable.json", map[string]string{"path": binary, "sha256": hex.EncodeToString(hash.Sum(nil))}); err != nil {
 		return err
 	}
-	if _, err := v.run("build-metadata", "go", "version", "-m", binary); err != nil {
+	if err := v.execute("build-metadata.log", "go", "version", "-m", binary); err != nil {
 		return err
 	}
 	info, err := buildinfo.ReadFile(binary)
@@ -192,56 +158,62 @@ func (v *verification) verify(target, runner string, ci bool) error {
 	}
 	v.env = append(v.env, "COPILOTD_TEST_GO_VERSION="+goenv["GOVERSION"], "COPILOTD_TEST_BINARY="+binary, "COPILOTD_TEST_EVIDENCE="+filepath.Join(v.dir, "cli"), "COPILOTD_TEST_NATIVE_TARGET="+target, "COPILOTD_TEST_SYSTEM_CONFIGURATION=untouched image")
 	if runtime.GOOS == "linux" {
-		if _, err := v.run("namespace-preflight", "unshare", "-Ur", "true"); err != nil {
+		if err := v.execute("namespace-preflight.log", "unshare", "-Ur", "true"); err != nil {
 			return fmt.Errorf("mandatory static-isolation preflight: %w", err)
 		}
 		v.env = append(v.env, "COPILOTD_TEST_STATIC_BINARY="+binary)
 	}
-	if _, err := v.run("runtime-preflight", "go", "test", "-json", "./cmd/copilotd", "-run", "^TestUsageNativeRuntime$", "-count=1"); err != nil {
+	if err := v.execute("runtime-preflight.log", "go", "test", "-json", "./cmd/copilotd", "-run", "^TestUsageNativeRuntime$", "-count=1"); err != nil {
 		return err
 	}
-	_, testErr := v.run("tests", "go", "test", "-json", "./...", "-count=1")
+	testErr := v.execute("tests.log", "go", "test", "-json", "./...", "-count=1")
 	accountErr := v.account("tests.log", mandatoryTests(runtime.GOOS))
 	// Preserve original-image results even when unsupported; independently prove
 	// controlled supported configurations without weakening resolver policy.
 	var systemErr error
 	if ci {
+		fmt.Println("Hosted-only: controlled system timezone tests and restoration")
 		if runtime.GOOS == "windows" {
 			systemErr = v.controlledWindowsTimezones()
 		} else {
 			systemErr = v.controlledSystemTimezone()
 		}
 	}
+	if systemErr != nil {
+		systemErr = fmt.Errorf("hosted-only: controlled timezone: %w", systemErr)
+	}
 	return errors.Join(testErr, accountErr, systemErr)
+}
+
+var protectedPaths = []string{
+	"internal/catalog/codexdata/models.json",
+	"internal/usage/pricing/modelsdevdata/api.json",
+	"internal/usage/reportcli/windowszonesdata/LICENSE",
+	"internal/usage/reportcli/windowszonesdata/identity.json",
+	"internal/usage/reportcli/windowszonesdata/windowsZones.xml",
+	"internal/usage/reportcli/windowszonesdata/zones_generated.go",
+	"internal/shim/testdata/usage/openai-responses-sse.recorded.sse",
+	"internal/shim/testdata/usage/anthropic-messages-sse-cumulative.synthetic.sse",
 }
 
 // Compare the real working-tree payloads with their committed Git blobs, without
 // text conversion. A clean git status alone can hide core.autocrlf conversion.
-func (v *verification) checkoutBytes() error {
-	setting, err := v.run("checkout-autocrlf", "git", "config", "--default", "unspecified", "--get", "core.autocrlf")
+func (v *verification) checkoutBytes(hostedWindows bool) error {
+	setting, err := v.capture("checkout-autocrlf.log", "git", "config", "--default", "unspecified", "--get", "core.autocrlf")
 	if err != nil {
 		return err
 	}
-	if runtime.GOOS == "windows" && strings.TrimSpace(setting) != "false" {
-		return errors.New("Windows verification requires core.autocrlf=false before checkout")
+	if hostedWindows && strings.TrimSpace(setting) != "false" {
+		return errors.New("hosted-only: Windows verification requires core.autocrlf=false before checkout")
 	}
 	var evidence []map[string]any
 	var mismatches []error
-	for i, path := range []string{
-		"internal/catalog/codexdata/models.json",
-		"internal/usage/pricing/modelsdevdata/api.json",
-		"internal/usage/reportcli/windowszonesdata/LICENSE",
-		"internal/usage/reportcli/windowszonesdata/identity.json",
-		"internal/usage/reportcli/windowszonesdata/windowsZones.xml",
-		"internal/usage/reportcli/windowszonesdata/zones_generated.go",
-		"internal/shim/testdata/usage/openai-responses-sse.recorded.sse",
-		"internal/shim/testdata/usage/anthropic-messages-sse-cumulative.synthetic.sse",
-	} {
-		blob, err := v.run(fmt.Sprintf("checkout-blob-%d", i), "git", "rev-parse", "HEAD:"+path)
+	for i, path := range protectedPaths {
+		blob, err := v.capture(fmt.Sprintf("checkout-blob-%d.log", i), "git", "rev-parse", "HEAD:"+path)
 		if err != nil {
 			return err
 		}
-		actual, err := v.run(fmt.Sprintf("checkout-bytes-%d", i), "git", "hash-object", "--no-filters", path)
+		actual, err := v.capture(fmt.Sprintf("checkout-bytes-%d.log", i), "git", "hash-object", "--no-filters", path)
 		if err != nil {
 			return err
 		}
@@ -340,9 +312,9 @@ type commandWindowsTimezoneHost struct {
 }
 
 func (h commandWindowsTimezoneHost) state(label string) (windowsHostTimezoneState, error) {
-	timezone, timezoneErr := h.verification.run("windows-timezone-"+label, "tzutil.exe", "/g")
-	homeGeoID, homeErr := h.verification.run("windows-home-location-"+label, "pwsh", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; [int](Get-WinHomeLocation).GeoId")
-	localID, localIDErr := h.verification.run("windows-timezoneinfo-local-id-"+label, "pwsh", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; [TimeZoneInfo]::Local.Id")
+	timezone, timezoneErr := h.verification.capture("windows-timezone-"+label+".log", "tzutil.exe", "/g")
+	homeGeoID, homeErr := h.verification.capture("windows-home-location-"+label+".log", "pwsh", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; [int](Get-WinHomeLocation).GeoId")
+	localID, localIDErr := h.verification.capture("windows-timezoneinfo-local-id-"+label+".log", "pwsh", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; [TimeZoneInfo]::Local.Id")
 	if err := errors.Join(timezoneErr, homeErr, localIDErr); err != nil {
 		return windowsHostTimezoneState{}, err
 	}
@@ -371,14 +343,12 @@ func (h commandWindowsTimezoneHost) state(label string) (windowsHostTimezoneStat
 }
 
 func (h commandWindowsTimezoneHost) setTimezone(label, timezone string) error {
-	_, err := h.verification.run("windows-timezone-"+label, "tzutil.exe", "/s", timezone)
-	return err
+	return h.verification.execute("windows-timezone-"+label+".log", "tzutil.exe", "/s", timezone)
 }
 
 func (h commandWindowsTimezoneHost) setHomeGeoID(label string, geoID int) error {
 	command := fmt.Sprintf("$ErrorActionPreference = 'Stop'; Set-WinHomeLocation -GeoId %d", geoID)
-	_, err := h.verification.run("windows-home-location-"+label, "pwsh", "-NoProfile", "-NonInteractive", "-Command", command)
-	return err
+	return h.verification.execute("windows-home-location-"+label+".log", "pwsh", "-NoProfile", "-NonInteractive", "-Command", command)
 }
 
 func (v *verification) controlledWindowsTimezones() error {
@@ -393,20 +363,20 @@ func (v *verification) controlledWindowsTimezones() error {
 			"COPILOTD_TEST_WINDOWS_TERRITORY":      controlledWindowsTerritory,
 			"COPILOTD_TEST_WINDOWS_MAPPING_SOURCE": test.wantMapping,
 		})
-		logName := "controlled-windows-" + test.name
-		_, testErr := v.run(logName, "go", "test", "-json", "./cmd/copilotd", "-run", "^TestUsageExecutableAcceptance$/^system_timezone$", "-count=1")
-		accountErr := v.account(logName+".log", []string{"cmd/copilotd:TestUsageExecutableAcceptance/system_timezone"})
+		logName := "controlled-windows-" + test.name + ".log"
+		testErr := v.execute(logName, "go", "test", "-json", "./cmd/copilotd", "-run", "^TestUsageExecutableAcceptance$/^system_timezone$", "-count=1")
+		accountErr := v.account(logName, []string{"cmd/copilotd:TestUsageExecutableAcceptance/system_timezone"})
 		nativeTests := []string{"TestWindowsNativeTimezoneAdapterUsesRealAPIs"}
 		if test.wantError == "" {
 			nativeTests = append(nativeTests, "TestWindowsNativeTimezoneTransitionEvidenceUsesRealAPIs")
 		}
-		nativeLogName := "controlled-windows-native-" + test.name
-		_, nativeTestErr := v.run(nativeLogName, "go", "test", "-json", "./internal/usage/reportcli", "-run", "^("+strings.Join(nativeTests, "|")+")$", "-count=1")
+		nativeLogName := "controlled-windows-native-" + test.name + ".log"
+		nativeTestErr := v.execute(nativeLogName, "go", "test", "-json", "./internal/usage/reportcli", "-run", "^("+strings.Join(nativeTests, "|")+")$", "-count=1")
 		requiredNativeTests := make([]string, 0, len(nativeTests))
 		for _, name := range nativeTests {
 			requiredNativeTests = append(requiredNativeTests, "internal/usage/reportcli:"+name)
 		}
-		nativeAccountErr := v.account(nativeLogName+".log", requiredNativeTests)
+		nativeAccountErr := v.account(nativeLogName, requiredNativeTests)
 		return errors.Join(testErr, accountErr, nativeTestErr, nativeAccountErr)
 	})
 }
@@ -440,55 +410,21 @@ func (v *verification) controlledSystemTimezone() (err error) {
 		return fmt.Errorf("controlled native zone absent: %w", err)
 	}
 	backup := filepath.Join(v.dir, "original-localtime")
-	if _, err := v.run("timezone-backup", "sudo", "cp", "-P", "/etc/localtime", backup); err != nil {
+	if err := v.execute("timezone-backup.log", "sudo", "cp", "-P", "/etc/localtime", backup); err != nil {
 		return err
 	}
 	defer func() {
-		_, removeErr := v.run("timezone-remove-controlled", "sudo", "rm", "-f", "/etc/localtime")
-		_, restoreErr := v.run("timezone-restore", "sudo", "cp", "-P", backup, "/etc/localtime")
+		removeErr := v.execute("timezone-remove-controlled.log", "sudo", "rm", "-f", "/etc/localtime")
+		restoreErr := v.execute("timezone-restore.log", "sudo", "cp", "-P", backup, "/etc/localtime")
 		err = errors.Join(err, removeErr, restoreErr)
 		_ = os.Remove(backup) // Do not upload a platform symlink or zone asset.
 	}()
-	if _, err := v.run("timezone-controlled-link", "sudo", "ln", "-sfn", zone, "/etc/localtime"); err != nil {
+	if err := v.execute("timezone-controlled-link.log", "sudo", "ln", "-sfn", zone, "/etc/localtime"); err != nil {
 		return err
 	}
 	v.env = append(v.env, "COPILOTD_TEST_SYSTEM_CONFIGURATION=controlled disposable VM; restored after test", "COPILOTD_TEST_SYSTEM_ZONE=Europe/Berlin")
-	_, testErr := v.run("controlled-system-tests", "go", "test", "-json", "./cmd/copilotd", "-run", "^TestUsageExecutableAcceptance$/^system_timezone$", "-count=1")
+	testErr := v.execute("controlled-system-tests.log", "go", "test", "-json", "./cmd/copilotd", "-run", "^TestUsageExecutableAcceptance$/^system_timezone$", "-count=1")
 	return errors.Join(testErr, v.account("controlled-system-tests.log", []string{"cmd/copilotd:TestUsageExecutableAcceptance/system_timezone"}))
-}
-
-func (v *verification) run(name string, argv ...string) (string, error) {
-	path := filepath.Join(v.dir, name+".log")
-	file, err := os.Create(path)
-	if err != nil {
-		return "", err
-	}
-	command := exec.Command(argv[0], argv[1:]...)
-	command.Env = v.env
-	command.Stdout, command.Stderr = file, file
-	start := time.Now()
-	runErr := command.Run()
-	closeErr := file.Close()
-	code := 0
-	if runErr != nil {
-		code = -1
-		if exit, ok := runErr.(*exec.ExitError); ok {
-			code = exit.ExitCode()
-		}
-	}
-	v.commands = append(v.commands, commandResult{Argv: argv, Exit: code, Elapsed: time.Since(start).String(), Output: filepath.Base(path), Error: fmt.Sprint(runErr)})
-	recordErr := v.json("commands.json", v.commands)
-	fmt.Printf("%s: exit %d (%s)\n", name, code, time.Since(start))
-	data, readErr := os.ReadFile(path)
-	return string(data), errors.Join(runErr, closeErr, recordErr, readErr)
-}
-
-func (v *verification) json(name string, value any) error {
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(v.dir, name), append(data, '\n'), 0600)
 }
 
 type testEvent struct {
