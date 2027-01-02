@@ -30,7 +30,8 @@ func History(turns ...usage.Turn) report.HistoryReader {
 	h := make(history, 0, len(turns))
 	for _, turn := range turns {
 		row := report.StoredTurn{AtMS: turn.At.UnixMilli(), Model: turn.Model, Transport: turn.Transport, Usage: turn.Usage}
-		if tier := turn.Evidence.ServiceTier; turn.Usage.Protocol() == usage.ProtocolResponses && tier != nil && len(*tier) <= report.MaxEvidenceBytes {
+		spec, ok := usage.SpecFor(turn.Usage)
+		if tier := turn.Evidence.ServiceTier; ok && spec.SupportsServiceTier() && tier != nil && len(*tier) <= report.MaxEvidenceBytes {
 			// Match the v1 reader’s 64-byte encoded evidence bound, including
 			// escaping. Retain malformed text so only a selected row fails Scan.
 			quoted, err := jsontext.AppendQuote(nil, *tier)
@@ -59,7 +60,7 @@ func (h history) Scan(ctx context.Context, scan report.HistoryScan, visit func(r
 		if row.AtMS >= scan.EndMS {
 			break
 		}
-		if row.AtMS < scan.StartMS || !scan.Includes(row.Usage.Protocol()) || scan.Model != nil && *scan.Model != row.Model {
+		if row.AtMS < scan.StartMS || scan.Model != nil && *scan.Model != row.Model || row.Usage != nil && !scan.Includes(row.Usage.Protocol()) {
 			continue
 		}
 		examined++
@@ -69,7 +70,8 @@ func (h history) Scan(ctx context.Context, scan report.HistoryScan, visit func(r
 		if len(row.Model) > report.MaxModelBytes {
 			return report.ErrRowTooLarge
 		}
-		if !utf8.ValidString(row.Model) || len(row.Transport) > report.MaxTransportBytes || !validCounts(row.Usage) {
+		spec, ok := usage.SpecFor(row.Usage)
+		if !utf8.ValidString(row.Model) || len(row.Transport) > report.MaxTransportBytes || !ok || !spec.SupportsTransport(row.Transport) || !spec.ValidCounts(row.Usage) {
 			return report.ErrHistoryUnavailable
 		}
 		if tier := row.Evidence.ServiceTier; tier != nil && !utf8.ValidString(*tier) {
@@ -80,24 +82,4 @@ func (h history) Scan(ctx context.Context, scan report.HistoryScan, visit func(r
 		}
 	}
 	return ctx.Err()
-}
-
-func validCounts(native usage.Usage) bool {
-	switch u := native.(type) {
-	case usage.MessagesUsage:
-		return nonnegative(usage.MessagesProjection(), u)
-	case usage.ResponsesUsage:
-		return nonnegative(usage.ResponsesProjection(), u)
-	default:
-		return false
-	}
-}
-
-func nonnegative[U usage.Usage](projection usage.Projection[U], native U) bool {
-	for _, count := range projection.All() {
-		if value, ok := count.Value(native); ok && value < 0 {
-			return false
-		}
-	}
-	return true
 }

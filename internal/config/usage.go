@@ -1,7 +1,10 @@
 package config
 
 import (
+	"strings"
 	"time"
+
+	"github.com/ningw42/copilotd/internal/usage"
 
 	"github.com/peterbourgon/ff/v4"
 )
@@ -27,6 +30,10 @@ type UsageFlags struct {
 }
 
 func RegisterUsage(fs *ff.FlagSet) *UsageFlags {
+	protocols := []string{"all"}
+	for spec := range usage.Protocols() {
+		protocols = append(protocols, string(spec.Protocol()))
+	}
 	path := &configPathField[UsageConfig]{}
 	specs := []spec[UsageConfig]{
 		stringField("endpoint", "http://127.0.0.1:8080", func(c *UsageConfig) *string { return &c.Endpoint }, required, "daemon HTTP(S) base URL (path prefix preserved)"),
@@ -34,7 +41,7 @@ func RegisterUsage(fs *ff.FlagSet) *UsageFlags {
 		stringField("since", "", func(c *UsageConfig) *string { return &c.Since }, nil, "inclusive YYYY-MM-DD (omitted: current month's first day in requested zone)"),
 		stringField("until", "", func(c *UsageConfig) *string { return &c.Until }, nil, "exclusive YYYY-MM-DD (omitted: next month's first day in requested zone)"),
 		optionalStringField("timezone", func(c *UsageConfig) **string { return &c.Timezone }, "named Area/City or UTC (omitted: terminal-local Unix or representative Windows CLDR mapping; exact territory then 001; dynamic-timezone API failure, empty/custom/unmapped key, disabled DST, missing default, or unloadable mapping requires explicit)"),
-		stringField("protocol", "all", func(c *UsageConfig) *string { return &c.Protocol }, oneOf([]string{"all", "messages", "responses"}), "Protocol selection: all, messages, responses"),
+		stringField("protocol", "all", func(c *UsageConfig) *string { return &c.Protocol }, oneOf(protocols), "Protocol selection: "+strings.Join(protocols, ", ")),
 		optionalStringField("model", func(c *UsageConfig) **string { return &c.Model }, "exact non-empty UTF-8 Reported model (case/whitespace preserved; no aliases)"),
 		boolField("details", false, func(c *UsageConfig) *bool { return &c.Details }, "Protocol and Transport mix, native counts and Pricing model resolutions"),
 		boolField("json", false, func(c *UsageConfig) *bool { return &c.JSON }, "original validated JSON plus newline (complete report; unaffected by --details)"),

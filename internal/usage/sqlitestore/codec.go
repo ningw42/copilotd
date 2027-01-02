@@ -49,17 +49,6 @@ func (row encodedTurn) insert(ctx context.Context, conn *sql.Conn) error {
 	return err
 }
 
-func validTransport(protocol usage.Protocol, transport usage.Transport) bool {
-	switch transport {
-	case usage.TransportBuffered, usage.TransportSSE:
-		return true
-	case usage.TransportWebSocket:
-		return protocol == usage.ProtocolResponses
-	default:
-		return false
-	}
-}
-
 // One encoder per writer (or backfill). Only owned strings leave the scratch buffer.
 type turnEncoder struct{ buf []byte }
 
@@ -75,24 +64,21 @@ func (e *turnEncoder) encode(turn unencodedTurn) (encodedTurn, error) {
 	if !utf8.ValidString(fields.model) || !utf8.ValidString(fields.requestID) || !utf8.ValidString(fields.completionID) || fields.requested != nil && !utf8.ValidString(*fields.requested) {
 		return row, errors.New("invalid UTF-8 in Turn metadata")
 	}
-	var err error
-	switch u := turn.native.(type) {
-	case usage.MessagesUsage:
-		e.buf, err = appendNative(e.buf[:0], usage.MessagesProjection(), u)
-	case usage.ResponsesUsage:
-		e.buf, err = appendNative(e.buf[:0], usage.ResponsesProjection(), u)
-	default:
+	spec, ok := usage.SpecFor(turn.native)
+	if !ok {
 		return row, errors.New("unsupported native usage")
 	}
+	if !spec.SupportsTransport(fields.transport) {
+		return row, errors.New("invalid Protocol and Transport pair")
+	}
+	row.protocol = spec.Protocol()
+	var err error
+	e.buf, err = appendNative(e.buf[:0], spec, turn.native)
 	if err != nil {
 		return row, err
 	}
-	row.protocol = turn.native.Protocol()
-	if !validTransport(row.protocol, fields.transport) {
-		return row, errors.New("invalid Protocol and Transport pair")
-	}
 	row.native = string(e.buf)
-	if row.protocol == usage.ProtocolResponses && !turn.evidence.IsEmpty() {
+	if spec.SupportsServiceTier() && !turn.evidence.IsEmpty() {
 		e.buf, err = jsontext.AppendQuote(append(e.buf[:0], `{"service_tier":`...), *turn.evidence.ServiceTier)
 		if err != nil {
 			return row, errors.New("invalid UTF-8 in service_tier")
@@ -103,20 +89,16 @@ func (e *turnEncoder) encode(turn unencodedTurn) (encodedTurn, error) {
 	return row, nil
 }
 
-func appendNative[U usage.Usage](buf []byte, projection usage.Projection[U], native U) ([]byte, error) {
+func appendNative(buf []byte, spec usage.ProtocolSpec, native usage.Usage) ([]byte, error) {
 	buf = append(buf, '{')
-	for _, count := range projection.All() {
-		value, ok := count.Value(native)
-		if !ok {
-			continue
-		}
+	for name, value := range spec.VisitReported(native) {
 		if value < 0 {
-			return buf, fmt.Errorf("negative %s", count.Name())
+			return buf, fmt.Errorf("negative %s", name)
 		}
 		if len(buf) > 1 {
 			buf = append(buf, ',')
 		}
-		buf = strconv.AppendQuote(buf, count.Name())
+		buf = strconv.AppendQuote(buf, name)
 		buf = append(buf, ':')
 		buf = strconv.AppendInt(buf, value, 10)
 	}
@@ -127,25 +109,20 @@ func appendNative[U usage.Usage](buf []byte, projection usage.Projection[U], nat
 // report SELECT bounds optional evidence; migration verifies it in full.
 func (row encodedUsage) decode(transport usage.Transport) (usage.Usage, usage.Evidence, error) {
 	var evidence usage.Evidence
-	if row.version != 1 || !validTransport(row.protocol, transport) {
-		return nil, evidence, errors.New("unsupported Turn format or Transport")
-	}
-	var native usage.Usage
-	var err error
-	switch row.protocol {
-	case usage.ProtocolMessages:
-		native, err = decodeNative(row.native, usage.MessagesProjection())
-	case usage.ProtocolResponses:
-		native, err = decodeNative(row.native, usage.ResponsesProjection())
-	default:
+	spec, ok := usage.LookupProtocol(row.protocol)
+	if !ok {
 		return nil, evidence, errors.New("unknown Protocol")
 	}
+	if row.version != 1 || !spec.SupportsTransport(transport) {
+		return nil, evidence, errors.New("unsupported Turn format or Transport")
+	}
+	native, err := decodeNative(row.native, spec)
 	if err != nil {
 		return nil, evidence, err
 	}
 	if row.evidence != nil {
 		err = readObject(*row.evidence, func(name string, value jsontext.Token) error {
-			if row.protocol != usage.ProtocolResponses || name != "service_tier" || value.Kind() != '"' {
+			if !spec.SupportsServiceTier() || name != "service_tier" || value.Kind() != '"' {
 				return errors.New("invalid Turn evidence")
 			}
 			tier := value.String()
@@ -159,8 +136,8 @@ func (row encodedUsage) decode(transport usage.Transport) (usage.Usage, usage.Ev
 	return native, evidence, err
 }
 
-func decodeNative[U usage.Usage](raw string, projection usage.Projection[U]) (usage.Usage, error) {
-	values := make([]*int64, projection.Len())
+func decodeNative(raw string, spec usage.ProtocolSpec) (usage.Usage, error) {
+	values := make([]*int64, spec.CountLen())
 	err := readObject(raw, func(name string, value jsontext.Token) error {
 		if value.Kind() != '0' {
 			return errors.New("expected integer native count")
@@ -170,18 +147,17 @@ func decodeNative[U usage.Usage](raw string, projection usage.Projection[U]) (us
 		if err != nil || digits[0] == '-' {
 			return errors.New("invalid native count")
 		}
-		for i, count := range projection.All() {
-			if name == count.Name() {
-				values[i] = &n
-				return nil
-			}
+		i, ok := spec.CountIndex(name)
+		if !ok {
+			return errors.New("unknown native count")
 		}
-		return errors.New("unknown native count")
+		values[i] = &n
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return projection.Usage(values)
+	return spec.Decode(values)
 }
 
 // jsontext rejects duplicate (including escaped) names and malformed UTF-8.

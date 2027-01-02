@@ -324,7 +324,11 @@ func TestClientValidatesCompleteWireContract(t *testing.T) {
 		invalidMutation("contradictory "+tc.key, func(root map[string]any) { root[tc.key] = tc.value })
 	}
 
-	for _, native := range []string{"messages", "responses"} {
+	var fixture map[string]any
+	if err := json.Unmarshal([]byte(base), &fixture); err != nil {
+		t.Fatal(err)
+	}
+	for native := range wireLevel(fixture, "total")["by_protocol"].(map[string]any) {
 		for _, level := range []string{"rows", "models", "total", "buckets"} {
 			getTotal := func(root map[string]any) map[string]any {
 				return wireLevel(root, level)["by_protocol"].(map[string]any)[native].(map[string]any)

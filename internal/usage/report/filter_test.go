@@ -26,14 +26,30 @@ func TestQueryRejectsOversizedModelFilterBeforeScanningHistory(t *testing.T) {
 
 func TestQueryFiltersExactReportedModelAcrossProtocols(t *testing.T) {
 	var turns []usage.Turn
-	for _, model := range []string{"Model", "model", " model ", "é", "e\u0301", "模型", " ", "model\x00suffix", "' OR 1=1 --"} {
-		responses := turn("2026-09-01T12:00:00Z", model, usage.ResponsesUsage{InputTokens: 8012, OutputTokens: 9, ReasoningTokens: ptr(4), TotalTokens: ptr(8021)})
-		messages := responses
-		messages.Usage = usage.MessagesUsage{InputTokens: 12, OutputTokens: 9, CacheCreationInputTokens: ptr(2000), CacheReadInputTokens: ptr(6000)}
-		turns = append(turns, messages, responses)
+	filters := []report.ProtocolFilter{report.AllProtocols}
+	for spec := range usage.Protocols() {
+		filters = append(filters, report.ProtocolFilter(spec.Protocol()))
+		counts := make([]*int64, spec.CountLen())
+		for i, count := range spec.Counts() {
+			switch count.Role {
+			case usage.RoleInput:
+				counts[i] = ptr(8012)
+			case usage.RoleOutput:
+				counts[i] = ptr(9)
+			case usage.RoleCacheRead, usage.RoleCacheWrite:
+				counts[i] = ptr(0)
+			}
+		}
+		native, err := spec.Decode(counts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, model := range []string{"Model", "model", " model ", "é", "e\u0301", "模型", " ", "model\x00suffix", "' OR 1=1 --"} {
+			turns = append(turns, turn("2026-09-01T12:00:00Z", model, native))
+		}
 	}
 	history := reporttest.History(turns...)
-	for _, protocol := range []report.ProtocolFilter{"messages", "responses", "all"} {
+	for _, protocol := range filters {
 		for _, model := range []string{"Model", "model", " model ", "é", "e\u0301", "模型", " ", "model\x00suffix", "' OR 1=1 --", "unknown", "MODEL"} {
 			t.Run(string(protocol)+"/"+model, func(t *testing.T) {
 				q := selection()
@@ -56,7 +72,7 @@ func TestQueryFiltersExactReportedModelAcrossProtocols(t *testing.T) {
 				}
 				want := int64(1)
 				if protocol == "all" {
-					want = 2
+					want = int64(len(filters) - 1)
 				}
 				for _, a := range []report.Aggregate{r.Rows[0].Aggregate, r.Models[0].Aggregate, r.Total} {
 					if a.Turns != want || *a.Usage.Input.Sum != 8012*want || *a.Usage.Output.Sum != 9*want {

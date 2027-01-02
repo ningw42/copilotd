@@ -13,32 +13,38 @@ import (
 // The SQL migration creates only the destination. Defer indexing and dropping
 // the sources until both copies have been independently read back and verified.
 func backfillV4(ctx context.Context, conn *sql.Conn) error {
+	// These are the source tables frozen in v3, not the set of metered
+	// Protocols. A newly registered Protocol has no legacy table to copy.
 	sources := []legacySource{
-		legacy("anthropic_turn", "message_id", "NULL", usage.MessagesProjection()),
-		legacy("openai_turn", "response_id", "service_tier", usage.ResponsesProjection()),
+		legacy("anthropic_turn", "message_id", "NULL", usage.ProtocolMessages),
+		legacy("openai_turn", "response_id", "service_tier", usage.ProtocolResponses),
 	}
 	for _, source := range sources {
 		if err := source.copy(ctx, conn); err != nil {
 			return fmt.Errorf("copy %s: %w", source.table, err)
 		}
 	}
-	var messages, responses, total, oldMessages, oldResponses int64
-	err := conn.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE protocol='messages'),
-		count(*) FILTER (WHERE protocol='responses'), count(*),
-		(SELECT count(*) FROM anthropic_turn), (SELECT count(*) FROM openai_turn) FROM turn`).
-		Scan(&messages, &responses, &total, &oldMessages, &oldResponses)
-	if err != nil {
-		return fmt.Errorf("count copied Turns: %w", err)
+	var total, expected int64
+	for _, source := range sources {
+		var copied, original int64
+		query := `SELECT count(*) FILTER (WHERE protocol=?), count(*), (SELECT count(*) FROM ` + source.table + `) FROM turn`
+		if err := conn.QueryRowContext(ctx, query, source.protocol).Scan(&copied, &total, &original); err != nil {
+			return fmt.Errorf("count copied Turns: %w", err)
+		}
+		if copied != original {
+			return fmt.Errorf("copied %d Turns from %s, expected %d", copied, source.table, original)
+		}
+		expected += original
 	}
-	if messages != oldMessages || responses != oldResponses || total != oldMessages+oldResponses {
-		return fmt.Errorf("copied %d Turns (%d Messages, %d Responses), expected %d Messages and %d Responses", total, messages, responses, oldMessages, oldResponses)
+	if total != expected {
+		return fmt.Errorf("copied %d Turns, expected %d", total, expected)
 	}
 	for _, source := range sources {
 		if err := source.verify(ctx, conn); err != nil {
 			return fmt.Errorf("verify %s: %w", source.table, err)
 		}
 	}
-	_, err = conn.ExecContext(ctx, `CREATE INDEX turn_at ON turn(at_ms);
+	_, err := conn.ExecContext(ctx, `CREATE INDEX turn_at ON turn(at_ms);
 		DROP TABLE anthropic_turn;
 		DROP TABLE openai_turn;`)
 	return err
@@ -51,19 +57,22 @@ type legacySource struct {
 	scan       func(*sql.Rows, *int64) (unencodedTurn, error)
 }
 
-func legacy[U usage.Usage](table, completion, tier string, projection usage.Projection[U]) legacySource {
-	var native U
-	columns := make([]string, projection.Len())
-	for i, count := range projection.All() {
-		columns[i] = count.Name()
+func legacy(table, completion, tier string, protocol usage.Protocol) legacySource {
+	spec, ok := usage.LookupProtocol(protocol)
+	if !ok {
+		panic("unregistered legacy Protocol: " + protocol)
+	}
+	columns := make([]string, spec.CountLen())
+	for i, count := range spec.Counts() {
+		columns[i] = count.Name
 	}
 	return legacySource{
-		table: table, protocol: native.Protocol(),
+		table: table, protocol: protocol,
 		selectRows: "SELECT id,at_ms,transport,request_id," + completion + ",turn_index,model,requested_model," + tier + "," + strings.Join(columns, ",") + " FROM " + table,
 		scan: func(rows *sql.Rows, id *int64) (unencodedTurn, error) {
 			var row unencodedTurn
 			args := []any{id, &row.atMS, &row.transport, &row.requestID, &row.completionID, &row.turnIndex, &row.model, &row.requested, &row.evidence.ServiceTier}
-			values := make([]*int64, projection.Len())
+			values := make([]*int64, spec.CountLen())
 			for i := range values {
 				args = append(args, &values[i])
 			}
@@ -71,7 +80,7 @@ func legacy[U usage.Usage](table, completion, tier string, projection usage.Proj
 				return row, err
 			}
 			var err error
-			row.native, err = projection.Usage(values)
+			row.native, err = spec.Decode(values)
 			return row, err
 		},
 	}

@@ -39,12 +39,14 @@ func testValuer(t *testing.T) *pricing.Valuer {
 	snapshot, err := pricing.ParseSnapshot(t.Context(), []byte(`{
 		"openai":{"id":"openai","models":{
 			"shared":{"id":"shared"},
+			"gpt-5.6":{"id":"gpt-5.6","cost":{"input":4,"output":20,"cache_read":0.4,"cache_write":5}},
 			"gpt":{"id":"gpt","cost":{"input":1,"output":2,"cache_read":0.5,
 				"tiers":[{"tier":{"type":"context","size":100},"input":3,"output":5,"cache_read":1}]},
 				"experimental":{"modes":{"fast":{"cost":{"input":2,"output":4,"cache_read":1}}}}}
 		}},
-		"anthropic":{"id":"anthropic","models":{"shared":{"id":"shared"}}},
-		"google":{"id":"google","models":{}},
+		"anthropic":{"id":"anthropic","models":{"shared":{"id":"shared"},
+			"claude":{"id":"claude","cost":{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75}}}},
+		"google":{"id":"google","models":{"gemini":{"id":"gemini","cost":{"input":2,"output":10,"cache_read":0.5}}}},
 		"xai":{"id":"xai","models":{
 			"grok":{"id":"grok","cost":{"input":4,"output":7,"cache_read":1,
 				"tiers":[{"tier":{"type":"context","size":110},"input":8,"output":14,"cache_read":2}]},
@@ -71,13 +73,14 @@ func TestValuerUsesOriginalProviderAndPerTurnContextForResponses(t *testing.T) {
 	}{
 		// 90 ordinary + 20 cached + 10 output, not 110 ordinary.
 		{"grok", "xai", 110, new("priority"), "0.00045"},
+		{"gemini", "google", 110, nil, "0.00029"},
 		// Above 110: 100 ordinary at 8, 20 cached at 2, 10 output at 14.
 		{"grok", "xai", 120, new("priority"), "0.00098"},
 		{"gpt-fast", "openai", 110, nil, "0.00034"},
 		{"gpt", "openai", 100, new("FAST"), "0.00022"},
 		{"gpt", "openai", 110, new("PrIoRiTy"), "0.00068"},
 	} {
-		native := usage.ResponsesUsage{InputTokens: tc.input, OutputTokens: 10, CachedTokens: new(int64(20)), CacheWriteTokens: new(int64(0))}
+		native := usage.ResponsesUsage{InputTokens: tc.input, OutputTokens: 10, CachedTokens: new(int64(20))}
 		evidence := usage.Evidence{ServiceTier: tc.tier}
 		got, match, err := v.Value(t.Context(), tc.model, usage.Account(native, evidence), evidence)
 		if err != nil || match.Status != modelmatch.StatusMatched || match.Identity.Provider != tc.provider {
@@ -101,7 +104,9 @@ func TestValuerExcludesWholeTurnByFirstApplicableReason(t *testing.T) {
 		{"openai/shared", invalid, pricing.ExclusionMissingRate},
 		{"grok", usage.ResponsesUsage{InputTokens: -1, CacheWriteTokens: one}, pricing.ExclusionMissingRate},
 		{"grok", invalid, pricing.ExclusionMissingUsage},
-		{"grok", usage.ResponsesUsage{CachedTokens: zero}, pricing.ExclusionMissingUsage},
+		{"grok", usage.ResponsesUsage{CachedTokens: one}, pricing.ExclusionInconsistentUsage},
+		{"gpt-5.6", usage.ResponsesUsage{CachedTokens: zero}, pricing.ExclusionMissingUsage},
+		{"claude", usage.ResponsesUsage{CachedTokens: zero}, pricing.ExclusionMissingUsage},
 		{"grok", usage.ResponsesUsage{CachedTokens: one, CacheWriteTokens: zero}, pricing.ExclusionInconsistentUsage},
 	} {
 		got, _, err := v.Value(t.Context(), tc.model, usage.Account(tc.native, usage.Evidence{}), usage.Evidence{})

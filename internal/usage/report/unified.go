@@ -99,7 +99,14 @@ func (b *unifiedBuilder) add(ctx context.Context, bucket int, turn StoredTurn) e
 	} else if err := b.budget.retainIdentityBytes(len(model)); err != nil {
 		return err
 	}
-	accounting := usage.Account(turn.Usage, turn.Evidence)
+	spec, ok := usage.SpecFor(turn.Usage)
+	if !ok || !spec.SupportsTransport(turn.Transport) {
+		return ErrHistoryUnavailable
+	}
+	accounting := turn.Usage.Account()
+	if accounting.CompleteInputOverflow {
+		return overflow()
+	}
 	cost, match, err := b.valuation.Value(ctx, model, accounting, turn.Evidence)
 	if err != nil {
 		return err
@@ -120,35 +127,20 @@ func (b *unifiedBuilder) add(ctx context.Context, bucket int, turn StoredTurn) e
 	}
 	valued := valuedTurn{cost: cost, accounting: accounting}
 	totals := [...]*Aggregate{&r.Rows[pos.latestRow].Aggregate, &r.Buckets[bucket].Total, &r.Models[pos.rollup].Aggregate, &r.Total}
-	switch native := turn.Usage.(type) {
-	case usage.MessagesUsage:
-		// HistoryReader has ruled out negative counts. With both cache
-		// counts known, a missing signed sum means overflow, not a gap.
-		if !accounting.MissingUsage && accounting.CompleteInputInt64 == nil {
-			return overflow()
-		}
-		return accumulate(totals[:], valued, turn.Transport, usage.MessagesProjection(), native)
-	case usage.ResponsesUsage:
-		return accumulate(totals[:], valued, turn.Transport, usage.ResponsesProjection(), native)
-	default:
-		return ErrHistoryUnavailable
-	}
+	return accumulate(totals[:], valued, turn.Transport, spec, turn.Usage)
 }
 
-func accumulate[U usage.Usage](totals []*Aggregate, turn valuedTurn, transport usage.Transport, projection usage.Projection[U], native U) error {
-	protocol := native.Protocol()
-	if !protocol.SupportsTransport(transport) {
-		return ErrHistoryUnavailable
-	}
+func accumulate(totals []*Aggregate, turn valuedTurn, transport usage.Transport, spec usage.ProtocolSpec, native usage.Usage) error {
+	protocol := spec.Protocol()
 	for _, total := range totals {
 		if total.ByProtocol == nil {
 			total.ByProtocol = make(map[usage.Protocol]*NativeTotal)
 		}
 		n := total.ByProtocol[protocol]
 		if n == nil {
-			n = &NativeTotal{Usage: make(map[string]Count, projection.Len())}
-			for _, field := range projection.All() {
-				n.Usage[field.Name()] = Count{}
+			n = &NativeTotal{Usage: make(map[string]Count, spec.CountLen())}
+			for _, field := range spec.Counts() {
+				n.Usage[field.Name] = Count{}
 			}
 			total.ByProtocol[protocol] = n
 		}
@@ -163,18 +155,14 @@ func accumulate[U usage.Usage](totals []*Aggregate, turn valuedTurn, transport u
 			return err
 		}
 	}
-	for _, field := range projection.All() {
-		value, ok := field.Value(native)
-		if !ok {
-			continue
-		}
+	for name, value := range spec.VisitReported(native) {
 		for _, total := range totals {
 			counts := total.ByProtocol[protocol].Usage
-			count := counts[field.Name()]
+			count := counts[name]
 			if !count.add(&value) {
 				return overflow()
 			}
-			counts[field.Name()] = count
+			counts[name] = count
 		}
 	}
 	return nil

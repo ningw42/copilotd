@@ -44,6 +44,34 @@ func TestHistoryReaderContract(t *testing.T) {
 			rejectScan(t, reader, report.HistoryScan{StartMS: 10, EndMS: 13, Model: &huge}, report.ErrRowTooLarge)
 		})
 	}
+	t.Run("filter before decoding", func(t *testing.T) {
+		row := usage.Turn{At: time.UnixMilli(10), Transport: usage.TransportSSE, Usage: usage.ResponsesUsage{}}
+		path := stored(t, row)
+		// Neither adapter can decode this row. A disjoint Protocol filter
+		// must still allow a scan over the same time range.
+		mutateHistory(t, path, "UPDATE turn SET format_version=99")
+		type unsupported struct{ usage.ResponsesUsage }
+		row.Usage = unsupported{}
+		for _, reader := range []report.HistoryReader{sqlitestore.NewReader(path), reporttest.History(row)} {
+			rejectScan(t, reader, report.HistoryScan{EndMS: 11}, report.ErrHistoryUnavailable)
+			err := reader.Scan(t.Context(), report.HistoryScan{EndMS: 11, Protocol: usage.ProtocolMessages}, func(report.StoredTurn) error {
+				t.Fatal("visited filtered row")
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	t.Run("unsupported transport", func(t *testing.T) {
+		row := usage.Turn{At: time.UnixMilli(10), Model: "m", Transport: usage.TransportSSE, Usage: usage.MessagesUsage{}}
+		path := stored(t, row)
+		row.Transport = usage.TransportWebSocket
+		mutateHistory(t, path, "UPDATE turn SET transport=?", row.Transport)
+		for _, reader := range []report.HistoryReader{sqlitestore.NewReader(path), reporttest.History(row)} {
+			rejectScan(t, reader, report.HistoryScan{EndMS: 11}, report.ErrHistoryUnavailable)
+		}
+	})
 	t.Run("damaged rows", checkHistoryErrors)
 }
 
